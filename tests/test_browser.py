@@ -6915,3 +6915,27 @@ def test_find_and_replace_in_a_chosen_number_column_is_enabled_and_says_it_match
     page.wait_for_selector(".backdrop", state="detached")
     assert app.session["sales"]["price"].iloc[0] == 1
     assert app.errors == []
+
+
+def test_run_on_a_new_file_keeps_the_choices_of_two_sheets_apart(app, tmp_path):
+    """Both sheets of the new file have "qty": the quantity in one, the pieces in the other."""
+    import pandas as pd
+    page = app.page
+    for name, one, two in (("a.xlsx", "quantity", "pieces"), ("b.xlsx", "qty", "qty")):
+        with pd.ExcelWriter(tmp_path / name) as w:
+            pd.DataFrame({"id": [1, 2], one: [10, 20]}).to_excel(w, sheet_name="Orders", index=False)
+            pd.DataFrame({"id": [1, 2, 3], two: [7, 8, 9]}).to_excel(w, sheet_name="Boxes", index=False)
+    app.session.open("a.xlsx")
+    app.session.add_op("add_column", "a_Orders", {"name": "double", "formula": "=quantity * 2"})
+    app.session.add_op("add_column", "a_Boxes", {"name": "half", "formula": "=pieces / 2"})
+    page.reload(); page.wait_for_selector(".cell")
+    _open_new_file_from_menu(app)
+    page.get_by_label("The file to replace").select_option(label="a.xlsx")
+    _choose_new_file(app, "b.xlsx")
+    page.get_by_label("Use instead of “quantity”").select_option("qty")
+    page.get_by_label("Use instead of “pieces”").select_option("qty")
+    page.get_by_role("button", name=re.compile("^Run .* on b.xlsx")).click()
+    page.wait_for_selector(".backdrop", state="detached", timeout=10000)
+    frames = app.session.frames()
+    assert list(frames["a_Orders"]["double"]) == [20, 40] and list(frames["a_Boxes"]["half"]) == [3.5, 4.0, 4.5]
+    assert app.errors == []

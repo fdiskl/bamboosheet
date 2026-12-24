@@ -169,8 +169,8 @@ export async function openNewFile({ step, goStep }) {
     repaint();
     run.focus();
     run.onclick = async () => {
-      const rename = {};
-      for (const f of fixes) if (f.sel.value) rename[f.sel.value] = f.old;
+      const rename = {}; // for each sheet its own: a name can stand for one column here and for another there
+      for (const f of fixes) if (f.sel.value) (rename[f.sheet] ||= {})[f.sel.value] = f.old;
       run.disabled = true; err.textContent = ''; clear(err);
       // the new name of the sheet goes with the run: one action, one Undo
       const st = await mutation('replace_source', { id: src.id, path, ...(Object.keys(rename).length ? { rename } : {}), ...(nameBox?.checked ? { sheet_name: newName } : {}) }, { onError: (e) => showFailure(e) });
