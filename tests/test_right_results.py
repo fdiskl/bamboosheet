@@ -282,7 +282,7 @@ def test_json_and_xlsx_say_what_they_lose_and_read_booleans_back(tmp_path):
     s.open(str(tmp_path / "a.parquet"))
     name = list(s.frames())[0]
     assert "infinite" in s.save_data(name, str(tmp_path / "o.json"))["notice"]
-    assert "9,007,199,254,740,992" in s.save_data(name, str(tmp_path / "o.xlsx"))["notice"]
+    assert '"i" has more than 15 digits' in s.save_data(name, str(tmp_path / "o.xlsx"))["notice"]
     assert s.save_data(name, str(tmp_path / "o.parquet"))["notice"] is None
     for ext in ("json", "xlsx"):
         s2 = Session(cwd=tmp_path, autosave=False)
@@ -462,6 +462,24 @@ def test_durations_in_json_and_excel_are_said_to_become_numbers(tmp_path):
 def test_json_whole_numbers_with_blanks_above_2_53_say_what_is_lost(tmp_path):
     _, notice = saved_and_opened(tmp_path, pd.DataFrame({"x": pd.array([2**62 + 1, None], dtype="Int64")}), "g.json")
     assert "lose the last digits" in notice
+
+
+def test_excel_save_says_which_long_numbers_lose_digits(tmp_path):
+    df = pd.DataFrame({"account": [4611686018427387905, 1234567890123456], "round": [10**18, 999_999_999_999_999]})
+    _, notice = saved_and_opened(tmp_path, df, "h.xlsx")
+    assert '2 numbers in "account" have more than 15 digits' in notice and '"round"' not in notice
+    for name in ("h.csv", "h.parquet", "h.json"):
+        assert not saved_and_opened(tmp_path, df, name)[1], name
+
+
+@pytest.mark.full
+def test_long_numbers_in_other_kinds_of_columns_are_said(tmp_path):
+    df = pd.DataFrame({"mixed": np.array([2**62 + 1, "x"], dtype=object), "low": [-(2**63), 0], "cat": pd.Categorical([2**53 + 1, 1])},
+                      index=pd.Index([2**60 + 1, 2], name="id"))
+    notice = loaders.save_notice(df, ".xlsx")
+    for name in ("id", "mixed", "low", "cat"):
+        assert f'1 number in "{name}"' in notice, name
+    assert loaders.save_notice(pd.DataFrame({"x": pd.array([2**62, None], dtype="Int64")}), ".json") is None  # a float holds 2**62 exactly
 
 
 def test_replace_source_with_a_dropped_date_column_gives_a_script_that_runs(tmp_path):

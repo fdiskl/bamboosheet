@@ -3298,3 +3298,34 @@ def test_histogram_by_class_with_density_has_the_area_one_for_every_class():
     assert "density=True" in draw({"kind": "hist", "x": 0, "y": [0], "density": True}, df)[0].code
     assert "Stacked" in error_of({"kind": "hist", "x": 0, "y": [0], "group": 1, "density": True, "stacked": True}, df)
     assert "numbers on the bars" in error_of({"kind": "hist", "x": 0, "y": [0], "density": True, "labels": True}, df)
+
+
+# ---- settings that once ended in a traceback ----------------------------------------------------------------------------
+
+
+def test_a_split_line_adds_up_rows_that_share_an_x_and_a_group():
+    df = pd.DataFrame({"c": ["a", "a", "b"], "g": ["u", "u", "v"], "v": [1.0, 2, 3]})
+    g, fig, ax = draw({"kind": "line", "x": 0, "y": [2], "group": 1}, df)
+    assert "pivot_table" in g.code and ax.get_ylabel() == "sum of v"
+    assert np.nanmax(ax.lines[0].get_ydata()) == 3
+
+
+def test_a_split_line_leaves_out_rows_without_an_x():
+    df = pd.DataFrame({"x": [1.0, nan, nan], "g": ["u", "u", "u"], "v": [1.0, 2, 3]})
+    ax = draw({"kind": "line", "x": 0, "y": [2], "group": 1}, df)[2]
+    assert list(ax.lines[0].get_ydata()) == [1]
+
+
+def test_a_heatmap_of_a_sheet_with_a_blank_name():
+    draw({"kind": "heatmap"}, pd.DataFrame({"c": ["a", None], "v": [1.0, 2], "w": [2.0, 1]}))
+
+
+def test_a_blank_value_is_no_slice_of_a_pie():
+    ax = draw({"kind": "pie", "x": 0, "y": [1]}, pd.DataFrame({"a": ["a", "b"], "v": [nan, 1.0]}))[2]
+    assert len(ax.patches) == 1
+
+
+@pytest.mark.parametrize("extra", [{}, {"group": 1}])
+def test_a_trend_line_of_a_column_against_itself(extra):
+    df = pd.DataFrame({"a": [1.0, 2, 3, 4], "g": ["u", "v", "u", "v"]})
+    draw({"kind": "scatter", "x": 0, "y": [0], "trend": "linear", **extra}, df)

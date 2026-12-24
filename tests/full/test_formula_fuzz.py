@@ -1,4 +1,4 @@
-"""The random-formula fuzzer of tests/fuzz/formulas.py over a fixed range of seeds, and the product bugs it found."""
+"""The random-formula fuzzer of tests/fuzz/formulas.py over a fixed range of seeds, and what it found."""
 
 import random
 import sys
@@ -17,9 +17,6 @@ CHUNK, CHUNKS = 500, 6
 
 # Seeds whose difference is understood. The rest of the range must agree with the plain-Python reference.
 KNOWN = {
-    **dict.fromkeys([317, 438], "app: IFERROR with an IF as fallback raises TypeError"),
-    **dict.fromkeys([630, 1208, 1227, 1403, 1586, 1610, 2471], "app: VALUE of a calculated text raises ValueError"),
-    **dict.fromkeys([399], "app: IFERROR(VALUE(x) & \"\", y) does not fall back"),
     **dict.fromkeys([549, 1005, 1204, 1456, 1573, 2323, 2602, 2640], "text is ordered by code point, Excel ignores capitals"),
     **dict.fromkeys([2863], "COUNTIF of a text number: the reference and the app match differently"),
 }
@@ -43,8 +40,6 @@ def test_random_formulas_equal_the_reference(chunk):
             continue
         try:
             found, _ = formulas.t_formula(random.Random(f"f{seed}"))
-        except ZeroDivisionError:
-            continue  # the reference itself cannot work out 0 ^ -1
         except Exception as e:  # noqa: BLE001
             found = f"CRASH {type(e).__name__}: {e}"
         if found and not reason_to_accept(found):
@@ -58,17 +53,14 @@ def run(text):
     return out.tolist() if hasattr(out, "tolist") else out
 
 
-@pytest.mark.xfail(strict=False, reason="product bug: the fallback is a numpy array, which fillna does not take (TypeError)")
 def test_iferror_with_an_if_as_fallback():
     assert run("=IFERROR(n, IF(n > 1, 1, 2))") == [1, 2]
 
 
-@pytest.mark.xfail(strict=False, reason="product bug: the generated code raises a raw ValueError for a calculated text that is no number")
 def test_value_of_a_calculated_text_that_is_no_number():
     assert pd.isna(run('=VALUE(MID("a b", 3, 10))'))
 
 
-@pytest.mark.xfail(strict=False, reason="product bug: the blank is turned into empty text before IFERROR can see it")
 def test_iferror_around_value_joined_with_text():
     assert run('=IFERROR(VALUE(s) & "", "x")') == ["x", "x"]
 

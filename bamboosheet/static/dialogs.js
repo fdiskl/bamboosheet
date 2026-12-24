@@ -1125,7 +1125,14 @@ export function saveDialog(kind, { reveal } = {}) {
       if (isData) r = await mutation('save_data', { sheet: sheetSel ? sheetSel.value : ctx.sheetName, path, overwrite, ...(confirmPart ? { confirm_part: true } : {}), ...(csvNow() ? { options: { sep: sepSel.value, decimal: decSel.value, encoding: encSel.value } } : {}) }, { onError });
       else r = await mutation('save_script', { path, overwrite, ...(dataOpt && withData.checked ? { with_data: true } : {}) }, { onError });
     } finally { ok.disabled = false; }
-    if (r) { m.close(); const t = await import('./toast.js'); t.info('Saved ' + path + (r.data?.length ? ` and ${r.data.length} data file${r.data.length === 1 ? '' : 's'}` : '') + '.' + (r.notice ? ' ' + r.notice : ''), r.notice ? 14000 : undefined); }   // the notice stays with the toast: a later toast would hide it
+    if (r) {
+      m.close();
+      const t = await import('./toast.js');
+      const saved = 'Saved ' + path + (r.data?.length ? ` and ${r.data.length} data file${r.data.length === 1 ? '' : 's'}` : '');
+      // What the file could not keep is said with it, and stays long enough to be read (this takes the place of the notice mutation showed).
+      if (r.notice) t.info(`${saved}. Warning: ${r.notice}`, 60000, { label: 'OK', run: () => {} });
+      else t.info(saved);
+    }
   }
   name.focus(); name.select();
   if (reveal) revealSetting(csvBox, m.el, reveal, { separator: 'Separator', decimal: 'Decimal sign', encoding: 'Encoding', preset: 'Ready-made settings' }[reveal] || reveal);

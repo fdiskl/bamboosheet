@@ -105,29 +105,21 @@ def test_a_split_by_group_draws_each_group_from_its_own_rows(kind):
         assert total == df["qty"].sum()
 
 
-# ---- known bugs: found by the random settings of test_charts_fuzz.py -------------------------------------------------
+# ---- settings that once failed: found by the random settings of test_charts_fuzz.py -------------------------------------------------
 
 
-def known(reason):
-    return pytest.mark.xfail(reason=f"product bug: {reason}", strict=False)
-
-
-@known("a line or area split by a group, several rows per x and group and no summary: ValueError from pivot (bars are summed)")
 @pytest.mark.parametrize("kind", ["line", "area"])
 def test_a_split_line_with_repeated_x_is_drawn(kind):
     draw({"kind": kind, "x": 0, "y": [2], "group": 1}, pd.DataFrame({"c": ["a", "a", "b"], "g": ["u", "u", "v"], "v": [1.0, 2, 3]}))
 
 
-@known("square_table sorts a text column with a blank: TypeError when the sheet has as many rows as number columns")
 def test_a_heatmap_of_a_sheet_with_a_blank_name():
     draw({"kind": "heatmap"}, pd.DataFrame({"c": ["a", None], "v": [1.0, 2], "w": [2.0, 1]}))
 
 
-@known("a pie without a summary with a blank value: ValueError 'Wedge sizes must be finite numbers'")
 def test_a_pie_with_a_blank_value():
     draw({"kind": "pie", "x": 0, "y": [1]}, pd.DataFrame({"a": ["a", "b"], "v": [np.nan, 1.0]}))
 
 
-@known("a trend line for a scatter of a column against itself: TypeError 'expected 1D vector for x'")
 def test_a_trend_line_of_a_column_against_itself():
     draw({"kind": "scatter", "x": 0, "y": [0], "trend": "linear"}, pd.DataFrame({"a": [1.0, 2, 3]}))

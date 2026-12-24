@@ -1337,12 +1337,28 @@ def _has_formula_text(df: pd.DataFrame) -> bool:
     return False
 
 
+def _long_ints(col: pd.Series) -> list:
+    """The whole numbers of a column that have 16 digits or more, as Python ints. Numbers held as text or as floats are not looked at."""
+    t = col.dtype
+    if isinstance(t, pd.CategoricalDtype):
+        col = col.astype(object)
+        t = col.dtype
+    if pd.api.types.is_integer_dtype(t):
+        a = col.dropna().to_numpy()
+        return a[(a >= 10**15) | (a <= -10**15)].tolist() if len(a) else []
+    if t != object or pd.api.types.infer_dtype(col, skipna=True) not in ("integer", "mixed", "mixed-integer"):
+        return []
+    return [int(v) for v in col if isinstance(v, (int, np.integer)) and not isinstance(v, bool) and abs(int(v)) >= 10**15]
+
+
 def save_notice(df: pd.DataFrame, ext: str) -> str | None:
     """What a file type cannot keep of this sheet, said in plain words (None when it keeps everything)."""
     said = []
-    for j, t in enumerate(df.dtypes):
-        name = df.columns[j]
-        col = df.iloc[:, j]
+    columns = [(df.columns[j], df.iloc[:, j]) for j in range(df.shape[1])]
+    if ext in (".xlsx", ".json") and not row_numbers_only(df):  # a real index is written too
+        columns = [(n if n is not None else "index", pd.Series(df.index.get_level_values(i))) for i, n in enumerate(df.index.names)] + columns
+    for name, col in columns:
+        t = col.dtype
         if ext == ".json" and pd.api.types.is_float_dtype(t):
             n = int(np.isinf(col.to_numpy(dtype="float64", na_value=np.nan)).sum())
             if n:
@@ -1351,14 +1367,16 @@ def save_notice(df: pd.DataFrame, ext: str) -> str | None:
         if ext in (".xlsx", ".json") and pd.api.types.is_timedelta64_dtype(t):
             said.append(f'The durations in "{name}" are written as numbers ({"days" if ext == ".xlsx" else "milliseconds"}), so they come back as numbers, not durations. '
                         "Save as .parquet or .csv to keep them.")
-        if ext == ".json" and pd.api.types.is_integer_dtype(t) and col.isna().any() and (col.dropna().abs() > 2**53).any():
-            said.append(f'"{name}" has blanks and numbers above 9,007,199,254,740,992: a JSON file opens it as decimal numbers, which lose the last digits. '
-                        "Save as .csv or .parquet to keep them.")
-        if ext == ".xlsx" and pd.api.types.is_integer_dtype(t) and len(col.dropna()):
-            n = int((col.dropna().abs() > 2**53).sum())
+        if ext == ".json" and col.isna().any() and (pd.api.types.is_integer_dtype(t) or (t == object and pd.api.types.infer_dtype(col, skipna=True) == "integer")):
+            if any(float(v) != v for v in _long_ints(col)):  # read back as floats: only numbers a float cannot hold change
+                said.append(f'"{name}" has blanks and very long numbers, so when this JSON file is opened again they are read as decimal numbers, '
+                            "which lose the last digits. Save as .csv or .parquet to keep them.")
+        if ext == ".xlsx":
+            # Excel keeps 15 digits (zeros at the end do not count), in a number that holds about 16
+            n = sum(len(str(abs(v)).rstrip("0")) > 15 or float(v) != v for v in _long_ints(col))
             if n:
-                said.append(f'{n} {"number" if n == 1 else "numbers"} in "{name}" above 9,007,199,254,740,992 {"loses its" if n == 1 else "lose their"} last digits in an Excel file '
-                            "(it keeps 15 digits). Save as .csv or .parquet to keep them, or make the column text first.")
+                said.append(f'{n:,} {"number" if n == 1 else "numbers"} in "{name}" {"has" if n == 1 else "have"} more than 15 digits. Excel keeps only 15, so the last digits '
+                            'are changed in this file. To keep them, save as .csv or .parquet, or use "Excel workbook", which writes them as text.')
     return " ".join(said) or None
 
 
