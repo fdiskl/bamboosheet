@@ -1970,7 +1970,7 @@ def tabulate(c: Chart) -> Table:
         if not ys:
             lines.append(f"data = {s}.groupby({xkey}{asis}).size()")
         else:
-            lines.append(f"data = {s}.groupby({xkey}{asis})[{ysel}].{'sum(min_count=1)' if agg == 'sum' else agg + '()'}{'.dropna()' if c.kind == 'pie' and agg == 'sum' else ''}")  # a group of blanks is no slice
+            lines.append(f"data = {s}.groupby({xkey}{asis})[{ysel}].{'sum(min_count=1)' if agg == 'sum' else agg + '()'}{'.dropna()' if c.kind == 'pie' else ''}")  # a group of blanks is no slice
             stat = lambda f: f"{s}.groupby({xkey}{asis})[{ysel}].{f}()"  # noqa: E731
             frame = len(ys) > 1
     elif agg is not None:

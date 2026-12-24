@@ -83,3 +83,37 @@ def test_every_sequence_of_changes(first, tmp_path, monkeypatch):
         for on in states[1:]:
             s.redo()
             assert same(shown(s), on), done
+
+
+@pytest.mark.full
+@pytest.mark.parametrize("first", CHANGES)
+def test_deleting_or_changing_a_step_in_the_middle(first, tmp_path, monkeypatch):
+    """After every two changes, each step is deleted and each one that can be is given other settings: the sheet is what the script
+    now makes, a refusal changes nothing, and one undo takes it back."""
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path))
+    other = {"sort": {"by": [{"col": 0, "asc": True}]}, "filter": {"conditions": [{"col": 0, "op": "gt", "value": "2"}]}, "add_column": {"name": "double", "formula": "=n * 3"}}
+    done = 0
+    for second in CHANGES:
+        s = Session(autosave=False)
+        s.add_code(START)
+        for name, text in FORMULAS.items():
+            s.add_op("add_column", "t", {"name": name, "formula": text})
+        for change in (first, second):
+            try:
+                s.add_op(*CHANGES[change])
+            except OpError:
+                pass
+        was, steps = shown(s), s.state()["steps"]
+        todo = [(s.delete_step, (x["id"],)) for x in steps[1:]]
+        todo += [(s.update_step, (x["id"], other[x["op"]])) for x in steps[1:] if x["op"] in ("sort", "filter") or x["op"] == "add_column" and x["params"]["name"] == "double"]
+        for call, args in todo:
+            try:
+                call(*args)
+            except OpError:
+                assert same(shown(s), was), (first, second, args)
+                continue
+            assert same(from_script(s), shown(s)), (first, second, args)
+            s.undo()
+            assert same(shown(s), was), (first, second, args)
+            done += 1
+    assert done > 20

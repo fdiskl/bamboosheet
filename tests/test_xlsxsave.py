@@ -178,7 +178,7 @@ def assert_same_file(a, b):
     assert cells(a) == cells(b)
 
 
-@pytest.mark.parametrize("seed", [*range(12), *[pytest.param(i, marks=pytest.mark.full) for i in range(12, 120)]])
+@pytest.mark.parametrize("seed", range(12))  # every small column and every type: tests/proofs/test_excel_writer.py
 def test_random_frames_give_the_same_file(tmp_path, seed):
     df = random_frame(seed, text_formulas=seed % 3 == 0)
     want = reference(tmp_path, df, "old.xlsx")
@@ -186,15 +186,6 @@ def test_random_frames_give_the_same_file(tmp_path, seed):
     if not ok:
         pytest.skip("handled by pandas (a column the quick writer leaves to it)")  # counted below: most seeds must be quick
     assert_same_file(got, want)
-
-
-@pytest.mark.full
-def test_most_random_frames_are_written_quickly(tmp_path):
-    done = 0
-    for seed in range(120):
-        df = random_frame(seed, text_formulas=seed % 3 == 0)
-        done += quick(tmp_path, df, "x.xlsx")[0]
-    assert done >= 100, done
 
 
 def test_the_wide_frame_with_every_kind_is_quick_and_equal(tmp_path):
