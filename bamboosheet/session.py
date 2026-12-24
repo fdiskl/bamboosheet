@@ -3203,7 +3203,7 @@ class Session:
             if p.suffix.lower() == ".xlsx" and (len(df) + 1 > XLSX_ROWS or df.shape[1] + (not loaders.row_numbers_only(df)) > XLSX_COLS):
                 raise OpError(f"An xlsx file holds at most {XLSX_ROWS:,} rows and {XLSX_COLS:,} columns, and {sheet} has "
                               f"{len(df):,} rows and {df.shape[1]:,} columns. Save it as .csv or .parquet instead.")
-            self._write_safely(df, p, code)
+            self._write_safely(df, p, code, ours=True)
             doc = self._doc
             return self._commit(replace(doc, saves=doc.saves + (Save(f"Save {sheet} to {p.name}", code, self._paths(p)),)), self._ns,
                                 notice=loaders.save_notice(df, p.suffix.lower()))
@@ -3247,9 +3247,23 @@ class Session:
                     "Make them all text or all numbers first, or save as .csv.")
         return f'Column "{c}" ({dtype}) cannot be saved as {ext}: {error} Change or remove it first, or save as .csv.'
 
-    def _write_safely(self, df: pd.DataFrame, p: Path, code: str):
+    def _write_quickly(self, df: pd.DataFrame, p: Path) -> bool:
+        """The .xlsx file written by xlsxsave, in the thread that can be stopped. False: it does not handle this frame (or fails: the
+        code then runs and says why in its own words), and the file is to be written by the code."""
+        from . import xlsxsave
+        plain = loaders.row_numbers_only(df)
+        try:
+            return self._guard.run(lambda: xlsxsave.save(df, p, index=not plain, text_formulas=loaders._has_formula_text(df)))
+        except Stopped:
+            raise
+        except Exception:
+            return False
+
+    def _write_safely(self, df: pd.DataFrame, p: Path, code: str, ours: bool = False):
         """Run the code that writes the file. A failed save leaves no half-written file: a new file is removed again, and an
-        older one that is being overwritten is put back (when it is up to 200 MB; a bigger one cannot be kept aside)."""
+        older one that is being overwritten is put back (when it is up to 200 MB; a bigger one cannot be kept aside).
+        `ours`: the code is exactly what the app made (not edited), so an .xlsx file can be written without running it, quicker,
+        when xlsxsave handles the frame; it is the same file the code gives. Else the code runs."""
         ext = p.suffix.lower()
         if ext == ".xlsx":
             tz = next((c for j, c in enumerate(df.columns) if isinstance(df.dtypes.iloc[j], pd.DatetimeTZDtype)), None)
@@ -3266,8 +3280,9 @@ class Session:
             aside = None
         try:
             from . import xlsxfast
-            with xlsxfast.faster_cells() if ext == ".xlsx" else contextlib.nullcontext():  # to_excel writes the same file, quicker
-                self._exec(_clone(self._ns), code)
+            if not (ours and ext == ".xlsx" and self._write_quickly(df, p)):
+                with xlsxfast.faster_cells() if ext == ".xlsx" else contextlib.nullcontext():  # to_excel writes the same file, quicker
+                    self._exec(_clone(self._ns), code)
         except BaseException as e:
             if aside:
                 os.replace(aside, p)
