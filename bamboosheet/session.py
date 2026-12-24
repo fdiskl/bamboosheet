@@ -275,6 +275,25 @@ class Doc:
         return self.moved(head + self.steps[self.at:], len(head))
 
 
+class _Edited(NamedTuple):
+    """The script this document belongs to: opened from it, or saved as it next to the data. It is the one the code editor gets."""
+    path: Path
+    data: bytes  # what is in the file, as far as we know; anything else was written by the person
+    doc: Doc  # the document it stands for
+    base: Doc | None = None  # the document last loaded from it: only what was built on that may be written over the file
+    keep: bool = False  # it holds text that is not part of the document (markdown cells, say): never written over
+
+
+def _loses_text(data: bytes, script: str) -> bool:
+    """Would writing `script` over a file that holds `data` drop a line of it? Line breaks, the settings of the view and the usual
+    imports do not count."""
+    def lines(text):
+        found = ("".join(x.split()) for x in text.splitlines())
+        return Counter(x for x in found if x and x != "#%%" and not x.startswith(("#view", "#xrow")))
+    usual = {"".join(x.split()) for x in _IMPORTS.values()}
+    return any(x not in usual for x in lines(data.decode("utf-8-sig", "replace")) - lines(script))
+
+
 def _registry(steps) -> dict:
     return live.registry([s for s in steps if not s.off])
 
@@ -1270,7 +1289,7 @@ class Session:
         self._guard = _Guard()
         self.autosave = autosave
         self.title = title
-        self._edited: tuple | None = None  # (path, bytes) of the script last written for the code editor
+        self._edited: _Edited | None = None
         self.cwd = Path(cwd or os.getcwd()).resolve()
         self.rev = 0
         self.url = None
@@ -1671,8 +1690,9 @@ class Session:
         saves = tuple(replace(v, code=_follow_code(v.code, seq)) for v in new.saves)
         return replace(new, charts=tuple(chart(c) for c in new.charts), saves=saves)
 
-    def _commit(self, doc: Doc, ns: dict, select: str | None = None, notice: str | None = None) -> dict:
-        doc = self._follow_renames(self._doc, doc, ns)
+    def _commit(self, doc: Doc, ns: dict, select: str | None = None, notice: str | None = None, follow: bool = True) -> dict:
+        if follow:
+            doc = self._follow_renames(self._doc, doc, ns)
         gone = self._hist[self._pos + 1: self._pos + 1 + KEEP_SNAPSHOTS]
         if gone:  # the undone changes cannot be redone any more: free what was kept for them
             keep = {self._pin}.union(*(self._keys(d.steps) for d in (*self._hist[max(0, self._pos - 5): self._pos + 1], doc)))
@@ -3848,7 +3868,7 @@ class Session:
             if replace_doc:
                 self.title = p.name
                 self._forget_modules()
-                self._script, self._base = None, base
+                self._script, self._base, self._edited = None, base, None
             out = self._commit(doc.with_head(steps), ns, gens[0].select, _import_notice(report))
             out["ambiguous_dates"] = report.get("ambiguous_dates", [])
             return out
@@ -4309,11 +4329,13 @@ class Session:
                         sizes_gb=[est.columns[c] / gb for c in names], rows=est.rows,
                         estimate_gb=need / gb, free_gb=free / gb)
 
-    def load_script(self, path, folder: Path | None = None, origin: Path | bool | None = None, split: bool = False) -> dict:
-        """Replace the document with a script. Nothing changes if one of its steps fails."""
+    def load_script(self, path, folder: Path | None = None, origin: Path | bool | None = None, split: bool = False, reuse: Doc | None = None) -> dict:
+        """Replace the document with a script. Nothing changes if one of its steps fails. Steps and charts whose code is the same in
+        `reuse` stay what they are there, with their settings."""
         with self._lock:
             p = self._path(path)
             try:
+                data = p.read_bytes()
                 text = p.read_text(encoding="utf-8-sig")
             except (OSError, UnicodeDecodeError) as e:
                 raise OpError(f"Cannot read {p.name}: {e.strerror if isinstance(e, OSError) else 'it is not UTF-8 text'}.") from None
@@ -4336,7 +4358,17 @@ class Session:
             self._base, self._mods_before, self._grab, self._exited = _new_ns(self._script), set(sys.modules), [], False
             self._loading = True
             try:
-                steps, ns = self._replay(tuple(Step(self._id(), label, code, off=k in offs) for k, (label, code) in enumerate(steps)))
+                known = list(reuse.steps) if reuse else []
+                new = []
+                for k, (label, code) in enumerate(steps):
+                    was_step = next((s for s in known if _clean(s.code) == code), None)
+                    if was_step:
+                        known.remove(was_step)
+                        same_label = _one_line(_plain_label(was_step.label, "[off] " if was_step.off else "")) == label
+                        new.append(replace(was_step, off=k in offs, label=was_step.label if same_label else label))
+                    else:
+                        new.append(Step(self._id(), label, code, off=k in offs))
+                steps, ns = self._replay(tuple(new))
             except BaseException:
                 self._forget_modules()
                 self.cwd, (self._script, self._base, self._mods_before, self._grab) = old, was
@@ -4346,7 +4378,11 @@ class Session:
             exited, self._exited = self._exited, False
             drawn, self._grab = self._grab, None
             figures = self._figure_charts(drawn)
-            doc = Doc(steps, tuple(Chart(self._id(), label, code) for label, code in charts) + figures, tuple(Save(*s) for s in saves))
+            drawn_before = {_clean(c.code): c for c in reuse.charts} if reuse else {}
+            pictures = tuple(drawn_before.pop(code, None) or Chart(self._id(), label, code) for label, code in charts)
+            doc = Doc(steps, pictures + figures, tuple(Save(*s) for s in saves))
+            self._edited = None
+            own = reuse is not None or (folder is None and origin is None and p.suffix.lower() == ".py")  # not a copy of the script
             self.title = p.name
             self._saved = doc
             self._views = {k: v for k, v in views.items() if k in _frames(ns)}
@@ -4357,7 +4393,10 @@ class Session:
                           "its table and keep it in a variable at the end of the script, for example df = main().")
             if exited:
                 notice = "The script ended with exit(), so the steps after that point were not run. They are kept, switched off."
-            return self._commit(doc, ns, next(iter(_frames(ns)), None), notice)
+            out = self._commit(doc, ns, next(iter(_frames(ns)), None), notice, follow=reuse is None)
+            if own:  # saved again while it was loading: the next editor_check sees it
+                self._edited = _Edited(p, data, self._doc, self._doc, _loses_text(data, self.script()))
+            return out
 
     def _recalculated(self) -> dict:
         """After a recovery of a document that had steps after its marker: their recalculation lines may lack formulas that
@@ -4836,6 +4875,9 @@ class Session:
             text = self.export("ipynb" if p.suffix.lower() == ".ipynb" else "py", p.parent, loads)["text"]
             p.write_text(text, encoding="utf-8", newline="\n")  # \n on every system
             self._saved = self._doc
+            if p.suffix.lower() == ".py" and p.parent.resolve() == self.cwd:  # elsewhere its paths are not the ones of the document
+                was = self._edited
+                self._edited = _Edited(p, text.encode(), self._doc, was.base if was and was.path == p else None)
             note = self._relative_names(p)
             return {"path": str(p), **({"data": [str(f) for f in files]} if with_data else {}), **({"notice": note} if note else {})}
 
@@ -4847,19 +4889,23 @@ class Session:
         stem = re.sub(r"[^\w-]+", "_", title).strip("_") or "analysis"
         if stem.lower() in sys.stdlib_module_names or stem.lower() in importlib.metadata.packages_distributions():
             stem += "_analysis"  # a pandas.py or statistics.py next to a script breaks the imports of the script
-        old = self._edited
-        if old and old[0].parent == self.cwd and re.fullmatch(re.escape(stem) + r"(_\d+)?", old[0].stem):
-            try:
-                if old[0].read_bytes() == old[1]:
-                    return self.save_script(str(old[0]), overwrite=True, with_data=True)
-            except OSError:
-                pass  # deleted or moved: a new one is written
-        n = 1
+        old, data = self._edited, self._as_edited()
+        if old and data is not None:
+            if _signature(old.doc) == _signature(self._doc):
+                return {"path": str(old.path)}  # nothing new here: the file stays as it is, also with changes that were not loaded yet
+            if data == old.data and not old.keep and (old.base is None or any(d is old.base for d in self._hist[: self._pos + 1])):
+                return self.save_script(str(old.path), overwrite=True, with_data=True)
+        kept, n = old.path.name if old and data is not None else None, 1
+        same = None if any(s.id in self._inputs for s in self._doc.steps) else self.export("py", self.cwd)["text"].encode()
         while True:
+            p = self.cwd / f"{stem}{'' if n == 1 else f'_{n}'}.py"
+            if same and p.is_file() and p.read_bytes() == same:  # saved from the same work before, in another session
+                self._edited = _Edited(p, same, self._doc)
+                return {"path": str(p)}
             try:
-                return self.save_script(str(self.cwd / f"{stem}{'' if n == 1 else f'_{n}'}.py"), with_data=True)
+                return {**self.save_script(str(p), with_data=True), **({"kept": kept} if kept else {})}
             except Exists:
-                n += 1
+                kept, n = kept or p.name, n + 1
 
     def open_editor(self) -> dict:
         """Save the script next to the data and open it in a code editor. The script is kept when no editor can be opened."""
@@ -4869,7 +4915,6 @@ class Session:
             except OSError as e:
                 raise OpError(f"The script could not be saved in {self.cwd}: {e.strerror or e}.") from None
             p = Path(out["path"])
-            self._edited = (p, p.read_bytes())
         name = problem = None
         try:
             found = editor.find()
@@ -4881,6 +4926,33 @@ class Session:
         except OpError as e:
             problem = str(e)
         return {**out, "editor": name, "problem": problem}
+
+    def _as_edited(self) -> bytes | None:
+        """What is in the script of the code editor now; None when it cannot be read (an editor may replace the file as it saves)."""
+        try:
+            return self._edited.path.read_bytes() if self._edited else None
+        except OSError:
+            return None
+
+    def editor_check(self) -> dict:
+        """Was the script changed in the code editor? Asked often, so it does not wait for a step that is running."""
+        old, data = self._edited, self._as_edited()
+        if old is None:
+            return {"name": None, "changed": False}
+        if data is None or data == old.data:
+            return {"name": old.path.name, "changed": False}
+        return {"name": old.path.name, "changed": True, "version": hashlib.sha1(data).hexdigest(),
+                "newer": _signature(old.doc) != _signature(self._doc)}  # steps were changed here too: loading replaces them
+
+    def editor_reload(self) -> dict:
+        """Load the script as it was saved in the code editor. One undo brings back the document from before."""
+        with self._lock:
+            old, data = self._edited, self._as_edited()
+            if old is None:
+                raise OpError("No script is open in a code editor.")
+            if data is None:
+                raise OpError(f"Cannot read {old.path.name}.")
+            return self.load_script(old.path, reuse=self._doc)
 
     def _relative_names(self, p: Path) -> str | None:
         """A sentence when hand-written code reads or writes files by relative name and the script now lives in another folder."""

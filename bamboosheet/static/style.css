@@ -479,6 +479,7 @@ button.top-row:hover { outline: 1px solid var(--accent); outline-offset: -1px; }
 .find-count { flex: 0 1 auto; min-width: 64px; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; display: inline-flex; align-items: center; gap: 8px; }
 .find-count.none { color: var(--pink-text); }
 .stale-text { color: var(--ink); }
+#editorbar button { flex: none; white-space: nowrap; }
 .bar.stale { background: var(--hover); }
 
 /* theme button */

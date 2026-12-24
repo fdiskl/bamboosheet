@@ -391,11 +391,51 @@ async function openInEditor() {
   try {
     const r = await mutation('open_editor', {});
     if (!r) return;
-    const saved = `Saved ${r.path}` + (r.data?.length ? ` and ${r.data.length} data file${r.data.length === 1 ? '' : 's'}` : '');
-    if (r.problem) toast.error(`${saved}. ${r.problem}`);
-    else toast.info(`${saved} and opened it in ${r.editor}. Changes you make there do not show here.`, 8000);
+    const saved = `${r.kept ? `${r.kept} has text of its own, so it was not changed. ` : ''}Saved ${r.path}` + (r.data?.length ? ` and ${r.data.length} data file${r.data.length === 1 ? '' : 's'}` : '');
+    if (r.problem) toast.error(`${'data' in r ? saved : `The script is ${r.path}`}. ${r.problem}`);
+    else toast.info(`${'data' in r ? `${saved} and opened it` : `Opened ${r.path}`} in ${r.editor}. When you save changes there, you can load them here.`, 8000);
+    watchEditor(true);
   } finally { openingEditor = false; editorBtn.disabled = !hasSheets(); }
 }
+
+// The script is looked at while the page is visible; a change is offered, never loaded by itself.
+const editorBar = $('editorbar');
+let editorTimer = null, editorSkipped = null, editorAsking = false, editorLoading = false;
+function watchEditor(on) {
+  clearInterval(editorTimer);
+  editorTimer = on ? setInterval(checkEditor, 2000) : null;
+}
+async function checkEditor() {
+  if (editorAsking || editorLoading || document.hidden) return;
+  editorAsking = true;
+  try {
+    const r = await call('editor_check');
+    if (editorLoading) return;
+    if (!r.name) watchEditor(false); else if (!editorTimer) watchEditor(true);
+    renderEditorBar(r);
+  } catch { /* the next call the person makes says what is wrong */ } finally { editorAsking = false; }
+}
+function renderEditorBar(r) {
+  const key = r.changed && r.version !== editorSkipped ? r.version + r.newer : '';
+  if (editorBar.dataset.key === key) return;  // the buttons keep the focus
+  editorBar.dataset.key = key;
+  clear(editorBar);
+  editorBar.hidden = !key;
+  if (!key) return;
+  editorBar.append(h('span', { class: 'stale-text', text: `${r.name} was changed in the code editor.` + (r.newer ? ' Loading it replaces the changes you made here since. Undo brings them back.' : '') }),
+    h('button', { class: 'btn small', type: 'button', onClick: async (e) => {
+      const b = e.currentTarget;
+      b.disabled = editorLoading = true;
+      try {
+        const st = await mutation('editor_reload', {});
+        if (st) { renderEditorBar({ changed: false }); if (!st.notice) toast.info(`Loaded the changes from ${r.name}`); }
+      } finally { b.disabled = editorLoading = false; }
+    } }, icon('refresh', 12), ' Load changes'),
+    h('button', { class: 'link', type: 'button', onClick: () => { editorSkipped = r.version; renderEditorBar({ changed: false }); grid.focus(); } }, 'Not now'));
+}
+document.addEventListener('visibilitychange', () => { if (editorTimer) checkEditor(); });
+window.addEventListener('focus', () => { if (editorTimer) checkEditor(); });
+checkEditor();  // the page may be loaded again while a script is open
 
 // ---- toolbar ------------------------------------------------------------------------------
 

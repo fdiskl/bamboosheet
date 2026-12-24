@@ -43,14 +43,168 @@ def test_our_own_script_is_updated_but_a_changed_one_is_kept(s, tmp_path, opened
     p = tmp_path / "sales.py"
     assert opened == [p, p] and "sales * 2" in p.read_text()
     p.write_text("mine")
-    s.open_editor()
-    assert opened[-1] == tmp_path / "sales_2.py" and p.read_text() == "mine"
+    s.open_editor()  # nothing new here: the same file is opened, and its changes are still offered
+    assert opened[-1] == p and p.read_text() == "mine" and s.editor_check()["changed"]
+    s.add_code("d = 1")
+    out = s.open_editor()
+    assert opened[-1] == tmp_path / "sales_2.py" and p.read_text() == "mine" and out["kept"] == "sales.py"
 
 
 def test_a_script_that_was_there_before_is_kept(s, tmp_path, opened):
     (tmp_path / "sales.py").write_text("mine")
     s.open_editor()
     assert opened == [tmp_path / "sales_2.py"] and (tmp_path / "sales.py").read_text() == "mine"
+
+
+def test_the_same_csv_in_a_new_session_gets_the_same_script(s, tmp_path, opened):
+    s.open_editor()
+    again = Session(cwd=tmp_path, autosave=False)
+    again.open("sales.csv")
+    out = again.open_editor()
+    assert opened == [tmp_path / "sales.py"] * 2 and "kept" not in out and not list(tmp_path.glob("sales_*"))
+    again.add_code("d = 1")
+    again.open_editor()
+    assert opened[-1] == tmp_path / "sales.py" and "d = 1" in opened[-1].read_text()
+
+
+@pytest.mark.parametrize("name", ["sales.py", "my report.py", "test.py"])
+def test_a_script_that_was_opened_is_the_one_the_editor_gets(tmp_path, opened, name):
+    (tmp_path / "sales.csv").write_text("a,b\n1,2\n")
+    p = tmp_path / name
+    mine = "import pandas as pd\n\n# %% Load\n# my note\nsales   = pd.read_csv('sales.csv')\n"
+    p.write_text(mine)
+    s = Session(cwd=tmp_path.parent, autosave=False)
+    s.open(str(p))
+    s.open_editor()
+    assert opened == [p] and p.read_text() == mine
+    s.add_code("d = sales * 2")
+    s.open_editor()
+    assert opened == [p, p] and "# my note\nsales   = pd" in p.read_text() and "d = sales * 2" in p.read_text()
+    assert [x.name for x in tmp_path.glob("*.py")] == [name]
+
+
+def test_a_plain_script_without_cells_loses_nothing(tmp_path, opened):
+    p = tmp_path / "plain.py"
+    mine = '"""What this is for."""\n# a note\nimport pandas as pd\nimport os\n\nd = pd.DataFrame({"a": [1]})  # one\n\n# the end\n'
+    p.write_text(mine)
+    s = Session(cwd=tmp_path, autosave=False)
+    s.open(str(p))
+    s.add_code("e = d * 2")
+    s.open_editor()
+    text = p.read_text() if opened == [p] else mine
+    assert all(x in text for x in mine.splitlines()) and "e = d * 2" in opened[0].read_text()
+
+
+def test_a_note_above_the_imports_is_not_lost(tmp_path, opened):
+    p = tmp_path / "x.py"
+    mine = "# %%\n# my note\nimport pandas as pd\n\n# %% Make\nd = pd.DataFrame({'a': [1]})\n"
+    p.write_text(mine)
+    s = Session(cwd=tmp_path, autosave=False)
+    s.open(str(p))
+    s.add_code("e = d * 2")
+    out = s.open_editor()
+    assert p.read_text() == mine and opened == [tmp_path / "x_2.py"] and out["kept"] == "x.py"
+
+
+def test_a_script_saved_with_the_save_window_is_the_one_the_editor_gets(s, tmp_path, opened):
+    s.save_script(str(tmp_path / "report.py"))
+    s.open_editor()
+    assert opened == [tmp_path / "report.py"] and not (tmp_path / "sales.py").exists()
+
+
+def test_changes_made_in_the_editor_can_be_loaded_and_undone(s, tmp_path, opened):
+    s.add_op("sort", "sales", {"by": [{"col": 0, "asc": False}]})
+    s.open_editor()
+    before = s.state()["steps"]
+    p = tmp_path / "sales.py"
+    assert s.editor_check() == {"name": "sales.py", "changed": False}
+    p.write_text(p.read_text() + "\n# %% Twice\n# my own note\nsales['c'] = sales['a'] * 2\n")
+    seen = s.editor_check()
+    assert seen["changed"] and not seen["newer"]
+    st = s.editor_reload()
+    assert s["sales"]["c"].tolist() == [6, 2] and not s.editor_check()["changed"] and not st["unsaved"]
+    # what was not touched keeps its settings, so its window still opens
+    assert [(x["id"], x["label"], x["op"], x["params"]) for x in st["steps"][:2]] == [(x["id"], x["label"], x["op"], x["params"]) for x in before]
+    assert st["steps"][1]["params"] is not None
+    st = s.undo()
+    assert "c" not in s["sales"] and len(st["steps"]) == 2
+
+
+def test_the_persons_text_is_kept_until_something_new_is_built_on_it(s, tmp_path, opened):
+    s.open_editor()
+    p = tmp_path / "sales.py"
+    mine = p.read_text() + "\n\n\n# %% Twice\n# my own note\nsales['c']   =   sales['a'] * 2\n"
+    p.write_text(mine)
+    s.editor_reload()
+    s.open_editor()
+    assert opened[-1] == p and p.read_text() == mine  # nothing new here: not written at all
+    s.add_code("d = sales * 2")
+    s.open_editor()
+    assert opened[-1] == p and "# my own note\nsales['c']   =   sales['a'] * 2" in p.read_text() and "d = sales * 2" in p.read_text()
+    now = p.read_text()
+    s.undo(), s.undo()  # to before the script was loaded: writing that would lose the person's changes
+    s.open_editor()
+    assert opened[-1] == tmp_path / "sales_2.py" and p.read_text() == now
+
+
+def test_a_script_with_markdown_cells_is_never_written_over(s, tmp_path, opened):
+    s.open_editor()
+    p = tmp_path / "sales.py"
+    mine = p.read_text() + "\n# %% [markdown]\n# Why I did this\n"
+    p.write_text(mine)
+    s.editor_reload()
+    s.add_code("d = sales * 2")
+    s.open_editor()
+    assert opened[-1] == tmp_path / "sales_2.py" and p.read_text() == mine
+
+
+def test_steps_made_here_meanwhile_are_said_and_a_script_that_fails_changes_nothing(s, tmp_path, opened):
+    s.open_editor()
+    s.add_code("d = sales * 2")
+    p = tmp_path / "sales.py"
+    good = p.read_text()
+    p.write_text(good + "\n# %% Bad\n1/0\n")
+    assert s.editor_check()["newer"]
+    with pytest.raises(OpError, match="division"):
+        s.editor_reload()
+    assert len(s.state()["steps"]) == 2 and s.editor_check()["changed"]
+    p.unlink()  # an editor may replace the file as it saves
+    assert not s.editor_check()["changed"]
+    p.write_text(good + "\n# %% Good\ne = 1\n")
+    s.editor_reload()
+    assert "d" not in s.frames()
+    s.undo()
+    assert "d" in s.frames()
+
+
+def test_a_chart_keeps_its_settings(s, tmp_path, opened):
+    s.add_chart({"kind": "bar", "sheet": "sales", "x": 0, "y": [1]})
+    c = s.state()["charts"][0]
+    s.open_editor()
+    p = tmp_path / "sales.py"
+    p.write_text(p.read_text().replace("# %% [chart]", "# %% More\ne = 1\n\n# %% [chart]", 1))
+    assert s.editor_reload()["charts"][0] == c and c["params"]
+
+
+def test_another_file_ends_the_watch(s, tmp_path, opened):
+    s.open_editor()
+    (tmp_path / "other.csv").write_text("z\n1\n")
+    s.open("other.csv", replace_doc=True)
+    (tmp_path / "sales.py").write_text("x = 1")
+    assert s.editor_check() == {"name": None, "changed": False}
+    with pytest.raises(OpError, match="No script"):
+        s.editor_reload()
+
+
+def test_frames_from_python_survive_loading_and_undo(tmp_path, opened):
+    s = Session(cwd=tmp_path, autosave=False)
+    s.add_frames({"d": pd.DataFrame({"a": [1, 2]})})
+    p = tmp_path / s.open_editor()["path"]
+    p.write_text(p.read_text() + "\n# %% More\nd['b'] = 1\n")
+    s.editor_reload()
+    assert list(s["d"]) == ["a", "b"]
+    s.undo()
+    assert list(s["d"]) == ["a"]
 
 
 @pytest.mark.parametrize("name", ["pandas", "statistics"])
@@ -68,6 +222,7 @@ def test_frames_from_python_are_saved_too_so_that_the_script_runs(tmp_path, open
     for _ in range(2):  # the second time the data files are ours
         out = s.open_editor()
         assert len(out["data"]) == 1 and len(list(tmp_path.iterdir())) == 2
+        s.add_code("e = d * 2")
     r = subprocess.run([sys.executable, out["path"]], cwd=tmp_path, capture_output=True, text=True)
     assert r.returncode == 0, r.stderr
 
