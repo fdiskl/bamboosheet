@@ -530,6 +530,26 @@ def _clone(ns: dict) -> dict:
     return out
 
 
+def _by_sheet(rename) -> bool:
+    """Is it {sheet: {new name: old name}}, not the plain {new name: old name} that holds for every sheet?"""
+    return bool(rename) and isinstance(rename, dict) and all(isinstance(v, dict) for v in rename.values())
+
+
+def _renames_of(rename, sheets: list, only: str | None = None) -> dict:
+    """{sheet: {name in the file: name the steps use}} of either way to write `rename`, for these sheets. `only`: the file makes just
+    this sheet, so the names are for it even if it was called something else when they were chosen."""
+    by_sheet = _by_sheet(rename)
+    for pairs in rename.values() if by_sheet else [rename]:
+        if not (isinstance(pairs, dict) and all(isinstance(k, str) and isinstance(v, str) and v.strip() for k, v in pairs.items())):
+            raise OpError('"rename" must map each column name of the new file to the name the steps use.')
+        if by_sheet and len(set(pairs.values())) < len(pairs):
+            raise OpError("Two columns of the new file cannot stand for the same column.")
+    if by_sheet and only and only not in rename and len(rename) == 1:
+        rename = {only: next(iter(rename.values()))}
+    out = {n: {k: v for k, v in (rename.get(n, {}) if by_sheet else rename).items() if k != v} for n in sheets}
+    return {n: pairs for n, pairs in out.items() if pairs}
+
+
 def _sources(info: Info) -> list:
     """Names of the sheets an op read."""
     other = (info.params or {}).get("other")
@@ -2612,12 +2632,12 @@ class Session:
             g = replace(g, code=code, select=names[0])
         rename = params.get("rename") or {}
         if rename:  # the new file calls columns what the steps do not: written where the file is read, so later steps need not change
-            if not (isinstance(rename, dict) and all(isinstance(k, str) and isinstance(v, str) and v for k, v in rename.items())):
-                raise OpError('"rename" must map each column name of the new file to the name the steps use.')
-            pairs = "{" + ", ".join(f"{lit(k)}: {lit(v)}" for k, v in rename.items()) + "}"
-            lines = [f"{n} = {n}.rename(columns={pairs})" for n in (sheets if sheets is not None else (names or made))]
+            here = names or made
+            lines = []
+            for n, pairs in _renames_of(rename, here if sheets is None else sheets, only=here[0] if len(here) == 1 else None).items():
+                lines.append(f"{n} = {n}.rename(columns={{" + ", ".join(f"{lit(k)}: {lit(v)}" for k, v in pairs.items()) + "})")
             g = replace(g, code=g.code.rstrip("\n") + "\n" + "\n".join(lines))
-        return g, {"path": str(p), "options": copy.deepcopy(params.get("options") or {}), **({"rename": dict(rename)} if rename else {})}, self._paths(p)
+        return g, {"path": str(p), "options": copy.deepcopy(params.get("options") or {}), **({"rename": copy.deepcopy(rename)} if rename else {})}, self._paths(p)
 
     # -- run these steps on a new file
 
@@ -2650,14 +2670,15 @@ class Session:
 
     def replace_source_check(self, sid: int, path: str, force: bool = False) -> dict:
         """What a new file would change for the steps of the document, before anything is changed: `{path, old_path, sheets: [{sheet, rows_before,
-        rows_after, missing, new, renamed: [{old, new}], kind_changed, values}], rename, problems, text}` (see newfile.py). `rename` is what
-        `replace_source` takes to give the probably renamed columns the names the steps use."""
+        rows_after, missing, new, renamed: [{old, new}], kind_changed, values}], rename, problems, text}` (see newfile.py). `rename`, {sheet: {new
+        name: old name}}, is what `replace_source` takes to give the probably renamed columns the names the steps use."""
         from . import newfile
 
         with self._lock:
             i, doc, step = self._source_step(sid)
             params, _, old, new = self._source_frames(i, doc, step, path, None, force)
             later = "\n".join(s.code for s in doc.head[i + 1:] if not s.off)
+            used_by = [(k + 1, s.code) for k, s in enumerate(doc.head) if k > i and not s.off]  # (step number, code)
             sheets, rename, problems, lines = [], {}, 0, []
             for name, df in old.items():
                 if name not in new:
@@ -2665,10 +2686,11 @@ class Session:
                     problems += 1
                     lines.append(f'The new file has no sheet "{name}".')
                     continue
-                got = newfile.compare(df, new[name], later)
+                got = newfile.compare(df, new[name], later, used_by)
                 sheets.append({"sheet": name, **got})
                 problems += got["problems"]
-                rename.update({r["new"]: r["old"] for r in got["renamed"]})
+                if got["renamed"]:
+                    rename[name] = {r["new"]: r["old"] for r in got["renamed"]}
                 lines.append((f"{name}: " if len(old) > 1 else "") + got["text"])
             lines += [f'The new file also has the sheet "{n}", which no step uses.' for n in new if n not in old]
             return {"path": params["path"], "old_path": step.info.params.get("path"), "sheets": sheets, "rename": rename, "problems": problems,
@@ -2676,29 +2698,27 @@ class Session:
 
     def replace_source(self, sid: int, path: str, rename: dict | None = None, force: bool = False, sheet_name: str | None = None) -> dict:
         """Run every step on a new file: the load step is made again for it (same import settings) and the steps after it run on the result, as
-        one action. `rename` {name in the new file: name the steps use} is written as `.rename(columns=...)` after the file is read. If a step
-        does not work on the new file nothing is changed, and the answer says which.
+        one action. `rename` {sheet: {name in the new file: name the steps use}} is written as `.rename(columns=...)` after the file is read. Each
+        sheet has its own names: "qty" can be the quantity in one and the pieces in another. Without the sheets, {new name: name the steps
+        use} holds for every sheet that has the column. If a step does not work on the new file nothing is changed, and the answer says which.
         `sheet_name` also renames the sheet that was named after the old file: the run and the rename are one Undo."""
         with self._lock:
             i, doc, step = self._source_step(sid)
-            if rename is not None and not (isinstance(rename, dict) and all(isinstance(k, str) and isinstance(v, str) and v.strip() for k, v in rename.items())):
-                raise OpError('"rename" must map each column name of the new file to the name the steps use.')
-            rename = {k: v for k, v in (rename or {}).items() if k != v}
             params, _, old, new = self._source_frames(i, doc, step, path, rename, force)
-            sheets = []
-            for name, df in new.items():
-                have = {grid.label(c) for c in df.columns}
-                hit = [k for k in rename if k in have]
-                if hit:
-                    sheets.append(name)
-                    clash = [v for k, v in rename.items() if k in have and v in have]
-                    if clash:
-                        raise OpError(f'The new file already has a column "{clash[0]}", so "{[k for k, v in rename.items() if v == clash[0]][0]}" cannot be renamed to it.')
-            unknown = [k for k in rename if not any(k in {grid.label(c) for c in df.columns} for df in new.values())]
-            if unknown:
-                raise OpError(f'The new file has no column "{unknown[0]}" to rename.')
-            if rename:
-                params["rename"] = rename
+            have = {name: {grid.label(c) for c in df.columns} for name, df in new.items()}
+            per_sheet = _renames_of(rename or {}, list(new))
+            by_sheet = _by_sheet(rename)
+            if by_sheet and (lost := [n for n in rename if n not in new]):
+                raise OpError(f'The new file has no sheet "{lost[0]}" to rename columns in.')
+            for name, pairs in per_sheet.items():
+                for k, v in pairs.items():
+                    if k in have[name] and v in have[name]:
+                        raise OpError(f'The new file already has a column "{v}", so "{k}" cannot be renamed to it.')
+                    if k not in have[name] if by_sheet else not any(k in h for h in have.values()):
+                        raise OpError(f'The new file has no column "{k}" to rename.')
+            sheets = [n for n, pairs in per_sheet.items() if any(k in have[n] for k in pairs)]
+            if per_sheet:
+                params["rename"] = per_sheet if by_sheet else next(iter(per_sheet.values()))
             out = self.update_step(sid, params, force, _source={"sheets": sheets})
             if sheet_name is not None:
                 if not isinstance(sheet_name, str) or not sheet_name.strip():

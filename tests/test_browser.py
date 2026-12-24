@@ -5933,8 +5933,8 @@ def test_run_the_same_steps_on_a_new_file_compares_first_then_runs_with_one_undo
     text = page.locator(".modal").inner_text()
     assert "300 in the new file" in text and "1,200 rows before" in text
     assert "New in the new file: “note”" in text
-    assert "Probably renamed: “price” is now “Price”" in text
-    assert page.get_by_label("Treat “Price” as “price”").is_checked()
+    assert "“price” is missing. Use instead:" in text and "Guess" in text
+    assert page.get_by_label("Use instead of “price”").input_value() == "Price"   # the guess is chosen
     assert "columns are the same" in text
     assert len(app.session._doc.steps) == steps_before  # nothing has changed yet
     assert page.get_by_label("Name the sheet sales2").is_checked()  # nothing risky: offered and ticked
@@ -5947,6 +5947,30 @@ def test_run_the_same_steps_on_a_new_file_compares_first_then_runs_with_one_undo
     page.wait_for_timeout(500)
     assert "sales.csv" in app.session._doc.steps[0].code and "sales2" not in app.session._doc.steps[0].code  # one undo went back to before
     assert [x["name"] for x in app.session.state()["sheets"]] == ["sales"]       # ... and the rename with it
+    assert app.errors == []
+
+
+def test_run_on_a_new_file_keeps_the_choices_of_two_sheets_apart(app, tmp_path):
+    """Both sheets of the new file have "qty": the quantity in one, the pieces in the other."""
+    import pandas as pd
+    page = app.page
+    for name, one, two in (("a.xlsx", "quantity", "pieces"), ("b.xlsx", "qty", "qty")):
+        with pd.ExcelWriter(tmp_path / name) as w:
+            pd.DataFrame({"id": [1, 2], one: [10, 20]}).to_excel(w, sheet_name="Orders", index=False)
+            pd.DataFrame({"id": [1, 2, 3], two: [7, 8, 9]}).to_excel(w, sheet_name="Boxes", index=False)
+    app.session.open("a.xlsx")
+    app.session.add_op("add_column", "a_Orders", {"name": "double", "formula": "=quantity * 2"})
+    app.session.add_op("add_column", "a_Boxes", {"name": "half", "formula": "=pieces / 2"})
+    page.reload(); page.wait_for_selector(".cell")
+    _open_new_file_from_menu(app)
+    page.get_by_label("The file to replace").select_option(label="a.xlsx")
+    _choose_new_file(app, "b.xlsx")
+    page.get_by_label("Use instead of “quantity”").select_option("qty")
+    page.get_by_label("Use instead of “pieces”").select_option("qty")
+    page.get_by_role("button", name=re.compile("^Run .* on b.xlsx")).click()
+    page.wait_for_selector(".backdrop", state="detached", timeout=10000)
+    frames = app.session.frames()
+    assert list(frames["a_Orders"]["double"]) == [20, 40] and list(frames["a_Boxes"]["half"]) == [3.5, 4.0, 4.5]
     assert app.errors == []
 
 
@@ -5972,7 +5996,9 @@ def test_run_the_same_steps_on_a_new_file_names_the_failing_step_with_a_button_t
     page.reload(); page.wait_for_selector(".cell")
     _open_new_file_from_menu(app)
     _choose_new_file(app, "sales2.csv")
-    assert "Missing from the new file: “price”" in page.locator(".modal").inner_text()
+    assert "“price” is missing. Use instead:" in page.locator(".modal").inner_text()
+    assert page.get_by_label("Use instead of “price”").input_value() == ""        # no guess: Nothing
+    assert page.locator(".nf-line.warn", has_text="Step 2").count() == 1          # red, and says which step
     page.get_by_role("button", name=re.compile("Run 2 steps")).click()
     page.wait_for_selector(".form-error button", timeout=10000)
     assert "Step 2" in page.locator(".form-error").inner_text()
@@ -6645,6 +6671,118 @@ def test_a_decimal_comma_typed_in_a_number_column_has_a_button_that_makes_it_the
     page.wait_for_timeout(300)
     assert len(app.session._doc.steps) == n + 1                           # one clean step
     assert app.session["sales"]["price"].dtype.kind == "f" and app.session["sales"]["price"].iloc[2] == 3.5
+    assert app.errors == []
+
+
+def _total_step(app):
+    app.session.add_op("add_column", "sales", {"name": "total", "formula": "=price * quantity"})
+
+
+def test_a_missing_column_is_offered_a_drop_down_and_the_warning_follows_the_choice(app, tmp_path):
+    import pandas as pd
+    page = app.page
+    _total_step(app)
+    df = pd.read_csv(tmp_path / "sales.csv").head(300).rename(columns={"quantity": "pieces"})
+    df["member"] = "yes"
+    df.to_csv(tmp_path / "sales2.csv", index=False)
+    page.reload(); page.wait_for_selector(".cell")
+    _open_new_file_from_menu(app)
+    _choose_new_file(app, "sales2.csv")
+    sel = page.get_by_label("Use instead of “quantity”")
+    assert "“quantity” is missing. Use instead:" in page.locator(".modal").inner_text()
+    assert sel.input_value() == "" and not page.locator(".nf-guess").is_visible()
+    options = sel.locator("option").all_inner_texts()
+    assert options == ["Nothing", "pieces", "member"]                        # the number column first, then the others
+    warn = page.locator(".nf-line.warn")
+    assert warn.count() == 1 and "Step 2" in warn.inner_text() and "“quantity”" in warn.inner_text()
+    shots(page, "newfile_missing_1440", both=True)
+    page.set_viewport_size({"width": 1000, "height": 700})
+    shots(page, "newfile_missing_1000", both=True)
+    page.set_viewport_size({"width": 1440, "height": 900})
+    sel.select_option("pieces")
+    assert page.locator(".nf-line.warn").count() == 0                       # nothing red any more
+    assert "New in the new file: “member”" in page.locator(".modal").inner_text()
+    sel.select_option("member")
+    assert "It is text; “quantity” was number." in page.locator(".nf-note").inner_text()
+    sel.select_option("pieces")
+    page.get_by_role("button", name=re.compile("Run 2 steps")).click()
+    page.wait_for_selector(".backdrop", state="detached", timeout=10000)
+    code = app.session._doc.steps[0].code
+    assert '.rename(columns={"pieces": "quantity"})' in code
+    assert "quantity" in list(app.session.frames().values())[0].columns
+    page.get_by_role("button", name="Undo", exact=True).first.click()
+    page.wait_for_timeout(400)
+    assert "rename" not in app.session._doc.steps[0].code and "sales.csv" in app.session._doc.steps[0].code
+    assert app.errors == []
+
+
+def test_a_guess_is_preselected_one_column_cannot_stand_for_two_and_unused_missing_columns_are_quiet(app, tmp_path):
+    import pandas as pd
+    page = app.page
+    _total_step(app)
+    df = pd.read_csv(tmp_path / "sales.csv").head(300).rename(columns={"quantity": "qty", "discount": "Disc"})
+    df.to_csv(tmp_path / "sales2.csv", index=False)
+    page.reload(); page.wait_for_selector(".cell")
+    _open_new_file_from_menu(app)
+    _choose_new_file(app, "sales2.csv")
+    q, d = page.get_by_label("Use instead of “quantity”"), page.get_by_label("Use instead of “discount”")
+    assert q.input_value() == "qty" and page.locator(".nf-fix", has=page.locator(".nf-q", has_text="“quantity”")).locator(".nf-guess").is_visible()
+    assert d.input_value() == "Disc"                                       # similar name, not used by any step
+    assert page.locator(".nf-line.warn").count() == 0
+    taken = page.locator('select[aria-label="Use instead of “discount”"] option[value="qty"]')
+    assert taken.evaluate("o => o.disabled") and "used for “quantity”" in taken.inner_text()   # one column cannot stand for two
+    q.select_option("")
+    assert page.locator(".nf-line.warn").count() == 1                      # a step uses quantity and nothing stands for it
+    assert not taken.evaluate("o => o.disabled")
+    q.select_option("qty")
+    assert q.input_value() == "qty"
+    d.select_option("")
+    assert "No step uses “discount”" in page.locator(".modal").inner_text()
+    page.get_by_role("button", name=re.compile("Run 2 steps")).click()
+    page.wait_for_selector(".backdrop", state="detached", timeout=10000)
+    assert '.rename(columns={"qty": "quantity"})' in app.session._doc.steps[0].code
+    assert app.errors == []
+
+
+def test_many_missing_columns_show_six_and_the_rest_after_show_all(app, tmp_path):
+    import pandas as pd
+    page = app.page
+    names = [f"col_{k}" for k in range(10)]
+    pd.DataFrame({n: range(5) for n in names}).to_csv(tmp_path / "wide.csv", index=False)
+    pd.DataFrame({f"other_{k}": range(5) for k in range(10)}).to_csv(tmp_path / "wide2.csv", index=False)
+    app.session.open("wide.csv")
+    page.reload(); page.wait_for_selector(".cell")
+    _open_new_file_from_menu(app)
+    page.wait_for_selector(".modal .file")
+    page.get_by_label("Replace this file").select_option(label="wide.csv") if page.get_by_label("Replace this file").count() else None
+    _choose_new_file(app, "wide2.csv")
+    assert page.locator(".nf-fix:visible").count() == 6
+    page.get_by_role("button", name="Show all 10").click()
+    assert page.locator(".nf-fix:visible").count() == 10 and page.get_by_role("button", name="Show all 10").count() == 0
+    sel = page.get_by_label("Use instead of “col_0”")
+    page.wait_for_selector(".find-select")
+    shots(page, "newfile_wide_1440", both=True)
+    page.set_viewport_size({"width": 1000, "height": 700})
+    shots(page, "newfile_wide_1000", both=True)
+    page.locator(".find-select").first.click()                              # the search of long lists is there
+    page.wait_for_selector(".pop input, .popup input, [aria-label^='Search']")
+    page.keyboard.press("Escape")
+    assert app.errors == []
+
+
+def test_a_new_file_with_other_capitals_does_not_call_a_value_gone_when_the_filter_ignores_them(app, tmp_path):
+    import pandas as pd
+    page = app.page
+    app.session.add_op("filter", "sales", {"conditions": [{"col": 1, "op": "eq", "value": "West"}], "match": "all"})
+    df = pd.read_csv(tmp_path / "sales.csv")
+    df["region"] = df["region"].str.lower()
+    df.to_csv(tmp_path / "lower.csv", index=False)
+    page.reload(); page.wait_for_selector(".cell")
+    _open_new_file_from_menu(app)
+    _choose_new_file(app, "lower.csv")
+    assert page.locator(".nf-line.warn").count() == 0
+    assert "“West”" not in page.locator(".modal").inner_text()
+    close_modal(app)
     assert app.errors == []
 
 
