@@ -225,6 +225,7 @@ def test_suggestions_do_not_hold_the_lock(monkeypatch):
     assert out and out[0]["suggestions"][0]["id"] == "money:0"
 
 
+@pytest.mark.full
 def test_a_million_rows_are_looked_at_quickly_and_the_second_time_at_once():
     rng = np.random.default_rng(0)
     n = 1_000_000

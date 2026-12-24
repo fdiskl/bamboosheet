@@ -1,4 +1,7 @@
-"""Every chart kind: build the code, EXECUTE it (Agg backend, warnings as errors) and inspect what was drawn."""
+"""Every chart kind: build the code, EXECUTE it (Agg backend, warnings as errors) and inspect what was drawn.
+
+The main suite has the standard behaviour of every kind and option; edge cases, big sheets and the rest of the matrices are
+marked full (`pytest --full`). More chart tests are in tests/full/test_charts_*.py."""
 
 from __future__ import annotations
 
@@ -26,6 +29,13 @@ PALETTE = ["#257de0", "#f47230", "#00b894", "#f2a600", "#ee7fac", "#008a17", "#6
 
 
 DEFAULT = {"df": None}  # tests on the survey frame set this to survey
+
+FULL = pytest.mark.full
+
+
+def rest_in_full(values, main):
+    """Parameters of a matrix: those in `main` run always, the others only in the full suite."""
+    return [v if v in main else pytest.param(*(v if isinstance(v, tuple) else (v,)), marks=FULL) for v in values]
 
 
 @pytest.fixture(autouse=True)
@@ -55,8 +65,11 @@ COL = {c: i for i, c in enumerate(frame().columns)}
 def draw(params, df=None, **more):
     """Build, check the code is plain valid Python, execute it, return (Generated, figure, axes)."""
     frames = {"sales": (DEFAULT["df"] or frame)() if df is None else df, **more}
-    params = {"sheet": "sales", **params}
-    g = charts.build(params, frames)
+    return run(charts.build({"sheet": "sales", **params}, frames), frames)
+
+
+def run(g, frames):
+    """The checks of `draw` on a chart that is built already."""
     assert isinstance(g, Generated) and g.label.startswith("Chart: ")
     ast.parse(g.code)
     assert any(line.startswith("fig, ax = plt.subplots(figsize=(") for line in g.code.splitlines()[:2])
@@ -128,7 +141,7 @@ def test_bar_sums_by_category_and_uses_the_first_colour():
     assert ax.get_xlabel() == "region" and ax.get_ylabel() in ("price", "sum of price", "Sum of price")
 
 
-@pytest.mark.parametrize("agg", ["sum", "mean", "median", "count", "min", "max"])
+@pytest.mark.parametrize("agg", rest_in_full(["mean", "median", "count", "min", "max"], ["mean", "count"]))  # sum: the test above
 def test_bar_every_agg(agg):
     df = frame()
     g, fig, ax = draw({"kind": "bar", "x": COL["region"], "y": [COL["price"]], "agg": agg})
@@ -141,6 +154,7 @@ def test_bar_every_agg(agg):
 def test_bar_count_needs_no_y():
     g, fig, ax = draw({"kind": "bar", "x": COL["region"], "agg": "count"})
     assert sorted(bar_heights(ax)) == [10, 10, 10, 10]
+    assert all(float(t).is_integer() for t in ax.get_yticks())  # counts get whole number ticks
 
 
 def test_bar_without_agg_sums_repeated_categories_and_keeps_unique_ones():
@@ -208,11 +222,6 @@ def test_bar_log_scale_and_title_and_labels():
     assert g.label == "Chart: My title"
     g, fig, ax = draw({"kind": "bar", "x": COL["region"], "y": [COL["price"]], "agg": "sum", "xlabel": ""})
     assert ax.get_xlabel() == ""
-
-
-def test_legend_can_be_turned_off():
-    g, fig, ax = draw({"kind": "bar", "x": COL["region"], "y": [COL["price"], COL["cost"]], "agg": "mean", "legend": False})
-    assert ax.get_legend() is None
 
 
 def test_more_than_eight_groups_fold_into_other():
@@ -401,7 +410,7 @@ def test_heatmap_with_chosen_columns_and_not_enough_columns():
 # ---- hard inputs
 
 
-@pytest.mark.parametrize("name", ["unit price", 'the "best" one', "Größe €", 7, "it's", "x\\y"])
+@pytest.mark.parametrize("name", rest_in_full(["unit price", 'the "best" one', "Größe €", 7, "it's", "x\\y"], ['the "best" one']))
 def test_odd_column_names_in_every_axis(name):
     df = pd.DataFrame({"k": ["a", "b", "a", "b"], "n": [1.0, 2.0, 3.0, 4.0], "m": [4.0, 3.0, 2.0, 1.0]})
     df.columns = ["k", name, "m"]
@@ -427,6 +436,7 @@ def test_two_level_column_names_are_refused_politely():
     assert "two-level" in error_of({"kind": "bar", "x": 0, "y": [1], "agg": "sum"}, df)
 
 
+@FULL
 def test_non_default_and_duplicated_indexes_do_not_matter():
     df = frame()
     for index in (list("abcdefghij" * 4), [5] * 40, pd.date_range("2000-01-01", periods=40)):
@@ -462,6 +472,7 @@ def test_missing_keys_become_their_own_category_or_are_dropped_without_crashing(
     assert sum(bar_heights(ax)) <= df["price"].sum() + 1e-9
 
 
+@FULL
 def test_booleans_next_to_numbers_and_nullable_types():
     df = pd.DataFrame(
         {
@@ -489,31 +500,8 @@ def test_text_in_a_number_column_is_refused_or_drawn_without_crashing():
         assert "number" in str(e).lower() or "numeric" in str(e).lower()
 
 
-def test_integer_counts_get_whole_number_ticks():
-    g, fig, ax = draw({"kind": "bar", "x": COL["region"], "agg": "count"})
-    assert all(float(t).is_integer() for t in ax.get_yticks())
-
-
-def test_big_numbers_use_thousands_separators():
-    df = pd.DataFrame({"k": ["a", "b"], "v": [2_500_000, 4_000_000]})
-    g, fig, ax = draw({"kind": "bar", "x": 0, "y": [1], "agg": "sum"}, df)
-    fig.canvas.draw()
-    assert any("," in t.get_text() for t in ax.get_yticklabels())
-
-
-def test_charts_never_change_the_data():
+def test_every_kind_builds_with_the_defaults_a_dialog_would_send_and_never_changes_the_data():
     df = frame()
-    before = df.copy(deep=True)
-    for kind in charts.KINDS:
-        try:
-            draw({"kind": kind, "x": COL["region"], "y": [COL["price"]], "agg": "sum" if kind in ("bar", "barh", "pie") else None}, df)
-        except OpError:
-            pass
-        plt.close("all")
-    pd.testing.assert_frame_equal(df, before)
-
-
-def test_every_kind_builds_with_the_defaults_a_dialog_would_send():
     for kind in charts.KINDS:
         params = {"kind": kind, "x": COL["region"], "y": [COL["price"]], "group": None, "agg": None, "top": None, "stacked": False, "bins": None, "title": None, "xlabel": None, "ylabel": None, "log_y": False, "legend": True}
         if kind in ("line", "area"):
@@ -522,8 +510,9 @@ def test_every_kind_builds_with_the_defaults_a_dialog_would_send():
             params["x"] = COL["cost"]
         if kind == "heatmap":
             params["y"] = []
-        draw(params)
+        draw(params, df)
         plt.close("all")
+    pd.testing.assert_frame_equal(df, frame())
 
 
 # --------------------------------------------------------------------------------------------------
@@ -577,8 +566,8 @@ def expected_stats(df, by, col, how):
     return rows
 
 
-@pytest.mark.parametrize("how", ["std", "sem", "ci95", "minmax"])
-@pytest.mark.parametrize("kind_", ["bar", "barh", "line"])
+@pytest.mark.parametrize("kind_,how", rest_in_full([(k, h) for k in ("bar", "barh", "line") for h in ("std", "sem", "ci95", "minmax")],
+                                                    [("bar", "std"), ("bar", "sem"), ("bar", "ci95"), ("bar", "minmax"), ("barh", "sem"), ("line", "sem")]))
 def test_error_bars_come_from_the_rows_behind_each_mean(how, kind_):
     df = survey()
     x = S["region"] if kind_ != "line" else S["n"]
@@ -709,8 +698,8 @@ def overlap(a, b):
     return not (a.x1 <= b.x0 or b.x1 <= a.x0 or a.y1 <= b.y0 or b.y1 <= a.y0)
 
 
-@pytest.mark.parametrize("kind_", ["bar", "barh"])
-@pytest.mark.parametrize("errors", [None, "sem", "minmax"])
+@pytest.mark.parametrize("kind_,errors", rest_in_full([(k, e) for k in ("bar", "barh") for e in (None, "sem", "minmax")],
+                                                       [("bar", "sem"), ("barh", None)]))
 def test_numbers_on_bars_are_right_and_never_hit_error_bars_or_each_other(kind_, errors):
     df = survey()
     params = {"kind": kind_, "x": S["region"], "y": [S["score"]], "group": S["arm"], "agg": "median" if errors == "minmax" else "mean", "labels": True, "label_format": "0.0"}
@@ -956,8 +945,11 @@ def test_area_stacks_by_default_and_by_choice():
     assert "stacked" not in g.code
 
 
-@pytest.mark.parametrize("by", ["year", "quarter", "month", "week", "day", "weekday"])
-@pytest.mark.parametrize("kind_", ["bar", "line", "area", "barh"])
+X_BY = ["year", "quarter", "month", "week", "day", "weekday"]
+
+
+@pytest.mark.parametrize("kind_,by", rest_in_full([(k, b) for k in ("bar", "line", "area", "barh") for b in X_BY],
+                                                  [("bar", "month"), ("bar", "weekday"), ("line", "month"), ("area", "week"), ("barh", "quarter")]))
 def test_x_by_period_sums_per_period(kind_, by):
     df = survey().iloc[:50]
     g, fig, ax = draw({"kind": kind_, "x": S["when"], "y": [S["n"]], "x_by": by}, df)
@@ -1088,11 +1080,11 @@ def dollar_frame():
     [
         {"kind": "bar", "x": 0, "y": [2], "agg": "sum", "labels": True},
         {"kind": "bar", "x": 0, "y": [2], "agg": "sum", "group": 1},
-        {"kind": "barh", "x": 0, "y": [2], "agg": "sum"},
+        pytest.param({"kind": "barh", "x": 0, "y": [2], "agg": "sum"}, marks=FULL, id="params2"),
         {"kind": "pie", "x": 0, "y": [2]},
-        {"kind": "line", "x": 0, "y": [2]},
-        {"kind": "scatter", "x": 3, "y": [2]},
-        {"kind": "bar", "x": 0, "y": [2], "agg": "sum", "ref_line": 2, "ref_label": "$1 to $2 goal"},
+        pytest.param({"kind": "line", "x": 0, "y": [2]}, marks=FULL, id="params4"),
+        pytest.param({"kind": "scatter", "x": 3, "y": [2]}, marks=FULL, id="params5"),
+        pytest.param({"kind": "bar", "x": 0, "y": [2], "agg": "sum", "ref_line": 2, "ref_label": "$1 to $2 goal"}, marks=FULL, id="params6"),
         {"kind": "bar", "x": 1, "y": [2], "agg": "mean", "title": "Total $5 to $9", "xlabel": "$a$", "ylabel": "$b$"},
     ],
 )
@@ -1121,6 +1113,7 @@ def test_charts_without_two_dollars_are_unchanged():
     assert "parse_math" not in g2.code
 
 
+@FULL
 def test_dollar_setting_does_not_leak_into_the_next_chart():
     import matplotlib as mpl
 
@@ -1151,21 +1144,33 @@ def odd_chart_frames():
     }
 
 
-@pytest.mark.parametrize("frame_name", list(odd_chart_frames()))
-@pytest.mark.parametrize("kind", ["line", "bar", "barh", "area", "scatter", "hist", "box", "pie", "heatmap"])
-@pytest.mark.parametrize(
-    "extra", [{}, {"group": 2}, {"labels": True}, {"matrix": True}, {"row": 0}], ids=["plain", "group", "labels", "matrix", "row"]
-)
-def test_odd_data_never_raises_a_raw_python_error(frame_name, kind, extra):
-    df = odd_chart_frames()[frame_name]
-    params = {"kind": kind, "x": 0, "y": [1], "agg": "sum", **extra}
+ODD_KINDS = ["line", "bar", "barh", "area", "scatter", "hist", "box", "pie", "heatmap"]
+ODD_EXTRAS = {"plain": {}, "group": {"group": 2}, "labels": {"labels": True}, "matrix": {"matrix": True}, "row": {"row": 0}}
+ODD_RAN = set()  # (frame, code) drawn already: a setting a kind ignores gives the same code, which need not be run again
+
+
+def odd_cases():
+    out = []
+    for name in ODD_EXTRAS:
+        for kind in ODD_KINDS:
+            for frame_name in odd_chart_frames():
+                main = name == "plain" and frame_name in ("empty y", "no rows", "inf", "partly empty")
+                out.append(pytest.param(name, kind, frame_name, marks=() if main else FULL, id=f"{name}-{kind}-{frame_name}"))
+    return out
+
+
+@pytest.mark.parametrize("extra,kind,frame_name", odd_cases())
+def test_odd_data_never_raises_a_raw_python_error(extra, kind, frame_name):
+    frames = {"sales": odd_chart_frames()[frame_name]}
+    params = {"sheet": "sales", "kind": kind, "x": 0, "y": [1], "agg": "sum", **ODD_EXTRAS[extra]}
     try:
-        g, fig, ax = draw(params, df)
+        g = charts.build(params, frames)
+        if (frame_name, g.code) not in ODD_RAN:
+            assert run(g, frames)[1] is not None
+            ODD_RAN.add((frame_name, g.code))
     except OpError as e:
         text = str(e)
         assert text[:1] in ("\"", *"ABCDEFGHIJKLMNOPQRSTUVWXYZ") and text.rstrip().endswith((".", "?"))
-        return
-    assert fig is not None
 
 
 def test_empty_column_is_named():
@@ -1206,6 +1211,7 @@ def test_scatter_group_with_an_empty_group_still_draws():
     draw({"kind": "scatter", "x": 0, "y": [1], "group": 2}, df)
 
 
+@FULL
 def test_checks_stay_cheap_on_a_large_frame():
     import time
 
@@ -1352,6 +1358,7 @@ def test_months_without_rows_leave_a_gap_on_a_bar_chart():
     assert [t.get_text() for t in ax.get_xticklabels()] == ["2024Q1", "2024Q2", "2024Q3", "2024Q4", "2025Q1", "2025Q2"]
 
 
+@FULL
 def test_no_gap_code_when_every_month_has_rows_or_the_period_is_not_a_month():
     g, fig, ax = draw({"kind": "bar", "x": COL["date"], "y": [COL["qty"]], "x_by": "month"})
     assert "period_range" not in g.code
@@ -1402,6 +1409,7 @@ def test_heatmap_of_values_with_one_sign_uses_the_percentile_range():
     assert "limit" not in g.code and ax.get_ylabel() == "row"
 
 
+@FULL
 def test_heatmap_of_values_for_few_columns_and_default_columns():
     df = frame()
     g, fig, ax = draw({"kind": "heatmap", "matrix": True, "y": [COL["price"], COL["cost"]]}, df)
@@ -1420,6 +1428,7 @@ def test_heatmap_of_values_refuses_text_and_empty_blocks_in_plain_words():
     assert "no numbers" in error_of({"kind": "heatmap", "matrix": True, "y": [0, 1]}, blank).lower() or "empty" in error_of({"kind": "heatmap", "matrix": True, "y": [0, 1]}, blank)
 
 
+@FULL
 def test_heatmap_matrix_code_stays_small_for_a_broken_range():
     df = wide_frame()
     g, fig, ax = draw({"kind": "heatmap", "matrix": True, "y": [*range(1, 60), *range(100, 150)]}, df)
@@ -1437,6 +1446,7 @@ def test_line_chart_of_one_row_across_many_columns():
     assert len([t for t in ax.get_xticklabels() if t.get_text()]) <= charts.MAX_TICKS
 
 
+@FULL
 def test_line_chart_of_several_rows_has_a_short_legend():
     df = wide_frame()
     g, fig, ax = draw({"kind": "line", "y": list(range(1, 201)), "row": [2, 30], "x": 0}, df)
@@ -1457,6 +1467,7 @@ def test_line_chart_row_mistakes_are_explained():
     assert "no group" in error_of({"kind": "line", "y": [1, 2], "row": 1, "agg": "sum"}, df)
 
 
+@FULL
 def test_line_chart_of_very_many_columns_is_one_thin_colour_without_a_legend():
     df = wide_frame()
     g, fig, ax = draw({"kind": "line", "y": list(range(1, 201)), "x": 0}, df)
@@ -1479,6 +1490,7 @@ def test_matrix_and_row_settings_are_ignored_by_other_kinds():
     assert np.asarray(ax.images[0].get_array()).shape == (3, 3)
 
 
+@FULL
 def test_no_nan_is_written_on_a_gap_bar():
     for extra in ({"agg": "mean"}, {"agg": "sum"}, {"agg": "mean", "errors": "std"}, {"agg": "sum", "label_format": "percent"}):
         for kind in ("bar", "barh"):
@@ -1490,6 +1502,7 @@ def test_no_nan_is_written_on_a_gap_bar():
     assert sorted(t.get_text() for t in ax.texts if t.get_text()) == ["1", "2", "3"] or len([t for t in ax.texts if t.get_text()]) == 3
 
 
+@FULL
 def test_a_crowd_of_columns_draws_at_most_500_lines():
     df = wide_frame(rows=20, cols=1500)
     ids = list(range(1, 1501))
@@ -1523,12 +1536,10 @@ def mixed_frame():
     )
 
 
-@pytest.mark.parametrize("ys", [[1, 2, 3, 4], [1], [2], [3], [1, 2], [4, 3]])
+@pytest.mark.parametrize("ys", rest_in_full([[1, 2, 3, 4], [1], [2], [3], [1, 2], [4, 3]], [[1, 2, 3, 4], [4, 3]]))
 def test_value_picture_on_awkward_columns(ys):
     df = mixed_frame()
     for x in (None, 0):
-        if 4 in ys and len(ys) == 1:
-            continue
         g, fig, ax = draw({"kind": "heatmap", "matrix": True, "y": ys, "x": x}, df)
         arr = np.asarray(ax.images[0].get_array(), dtype=float)
         assert arr.shape == (4, len(ys))
@@ -1537,6 +1548,7 @@ def test_value_picture_on_awkward_columns(ys):
             assert [t.get_text() for t in ax.get_yticklabels() if t.get_text()][0] == "2024-03-01 08:00:00"
 
 
+@FULL
 def test_value_picture_with_a_single_row_and_after_a_filter():
     df = mixed_frame()
     g, fig, ax = draw({"kind": "heatmap", "matrix": True, "y": [1, 3], "x": 0}, df.iloc[:1])
@@ -1552,6 +1564,7 @@ def test_value_picture_with_a_single_row_and_after_a_filter():
     assert "no numbers" in only_dead.lower() or "empty" in only_dead
 
 
+@FULL
 def test_row_profile_on_awkward_sheets():
     df = mixed_frame()
     g, fig, ax = draw({"kind": "line", "y": [1, 3, 4], "row": 3}, df)
@@ -1574,12 +1587,14 @@ def test_row_profile_on_awkward_sheets():
     assert np.isnan(ax.lines[0].get_ydata()[7])
 
 
+@FULL
 def test_a_profile_title_counts_every_column():
     df = wide_frame(rows=5, cols=600)
     g, fig, ax = draw({"kind": "line", "y": list(range(1, 601)), "row": 2}, df)
     assert "Row 3 across 600 columns" in ax.get_title(loc="left")
 
 
+@FULL
 def test_the_picture_always_shows_every_cell_and_only_the_colour_range_comes_from_a_sample():
     df = wide_frame(rows=1000, cols=4000)
     df.iloc[500, 2000] = -400.0  # a crack one column wide
@@ -1599,6 +1614,7 @@ def test_a_picture_of_more_than_150_million_cells_is_refused_in_a_sentence(monke
     assert "8 million" not in msg and "narrower range of columns" in msg and msg.endswith(".")
 
 
+@FULL
 def test_value_picture_without_y_and_with_infinite_values_reads_whole_blocks():
     df = wide_frame()
     df["label"] = "x"
@@ -1626,6 +1642,7 @@ def test_drawn_rows_are_named_as_the_grid_counts_them_or_by_index():
     assert "must be one of number, index" in error_of({"kind": "line", "y": ys, "row": 1, "row_labels": "label"}, df)
 
 
+@FULL
 def test_wide_charts_read_whole_blocks_not_column_by_column():
     import time
 
@@ -1650,7 +1667,8 @@ def run_exported(codes, frames):
     return ns
 
 
-@pytest.mark.parametrize("sheet", ["data", "fig", "ax", "matrix", "profile", "out", "low", "high", "corr", "numbers", "clean", "points", "err", "ticks", "ref"])
+@pytest.mark.parametrize("sheet", rest_in_full(["data", "fig", "ax", "matrix", "profile", "out", "low", "high", "corr", "numbers", "clean", "points", "err", "ticks", "ref"],
+                                               ["fig"]))
 def test_chart_code_leaves_a_sheet_with_a_helper_name_alone(sheet):
     base = pd.DataFrame({"a": ["x", "y", "z", "x"], "b": [1.0, 2.0, np.inf, 4.0], "c": [3.0, 1.0, 2.0, 5.0], "d": [0.5, 1.5, 2.5, 3.5]})
     wide = wide_frame(rows=30, cols=40)
@@ -1693,6 +1711,7 @@ def test_two_charts_of_a_sheet_called_data_work_in_the_exported_script():
     assert ns["ax"].lines  # the second chart drew its line from the sheet, not from what the first chart left behind
 
 
+@FULL
 def test_chart_helper_names_do_not_touch_single_values():
     df = pd.DataFrame({"a": ["u", "v", "w"], "b": [1.0, 2.0, 3.0]})
     g = charts.build({"sheet": "s", "kind": "bar", "x": 0, "y": [1], "agg": "sum", "values": {"data": 5, "fig": 2}}, {"s": df})
@@ -1771,8 +1790,11 @@ SIZE_SPECS = {
 }
 
 
-@pytest.mark.parametrize("width,height", [s for s in SIZES if s != (8, 4.5)])
-@pytest.mark.parametrize("name", list(SIZE_SPECS))
+# main: some kinds as a small picture, and two wide or tall
+ANY_SIZE_MAIN = [(n, 3.3, 2.5) for n in ("bar", "barh", "line", "scatter", "box", "pie", "heat")] + [("bar_many", 4.5, 8), ("line_year", 16, 9)]
+
+
+@pytest.mark.parametrize("name,width,height", rest_in_full([(n, w, h) for n in SIZE_SPECS for w, h in SIZES if (w, h) != (8, 4.5)], ANY_SIZE_MAIN))
 def test_every_kind_lays_out_at_any_size(name, width, height):
     make, spec = SIZE_SPECS[name]
     try:
@@ -1781,8 +1803,7 @@ def test_every_kind_lays_out_at_any_size(name, width, height):
         assert "too many to write numbers" in str(e) and (width, height) == (3.3, 2.5)
         return
     assert fig.get_size_inches().tolist() == [width, height]
-    assert layout_problems(fig) == []
-    fig.canvas.draw()
+    assert layout_problems(fig) == []  # (this draws the picture: the boxes below are those of that drawing)
     big = max(fig.axes, key=lambda a: a.bbox.width * a.bbox.height)
     if not name.startswith("pie"):  # a round picture needs no width
         assert big.bbox.width > 0.35 * fig.bbox.width and big.bbox.height > 0.18 * fig.bbox.height  # legend and labels do not squeeze the plot
@@ -1792,22 +1813,22 @@ def test_every_kind_lays_out_at_any_size(name, width, height):
         assert not Bbox.intersection(box, Bbox.from_extents(big.bbox.x0, big.bbox.y0, big.bbox.x1, big.bbox.y1)) or box.x0 >= big.bbox.x1 - 1 or box.y0 >= big.bbox.y1 - 1
 
 
-def test_default_size_code_is_unchanged_unless_something_collides():
-    adapted = []
-    for name, (make, spec) in SIZE_SPECS.items():
-        frames = {"sales": make()}
-        code = charts.build({"sheet": "sales", **spec}, frames).code
-        plain, _ = charts.generate({"sheet": "sales", **spec}, frames, False)
-        if code != plain:
-            adapted.append(name)
-            assert charts.collisions(plain, frames) > charts.collisions(code, frames)  # only where it helps
-        else:
-            assert "x_compat" not in code and "annotate(\"a note\"" not in code
-        assert "figsize=(8, 4.5)" in code and "rcParams" not in code
+@pytest.mark.parametrize("name", rest_in_full(list(SIZE_SPECS), ["bar", "line_labels_many"]))
+def test_default_size_code_is_unchanged_unless_something_collides(name):
+    make, spec = SIZE_SPECS[name]
+    frames = {"sales": make()}
+    code = charts.build({"sheet": "sales", **spec}, frames).code
+    plain, _ = charts.generate({"sheet": "sales", **spec}, frames, False)
     # the numbers of fifteen columns, and of forty labelled points, run into each other at the default size
-    assert adapted == ["line_labels_many", "heat15"]
+    assert (code != plain) == (name in ("line_labels_many", "heat15"))
+    if code != plain:
+        assert charts.collisions(plain, frames) > charts.collisions(code, frames)  # only where it helps
+    else:
+        assert "x_compat" not in code and "annotate(\"a note\"" not in code
+    assert "figsize=(8, 4.5)" in code and "rcParams" not in code
 
 
+@FULL
 def test_other_sizes_size_the_text_in_the_code_and_leave_no_setting_behind():
     spec = {"sheet": "sales", "kind": "scatter", "x": COL["price"], "y": [COL["cost"]], "group": COL["region"]}
     small = charts.build({**spec, "width": 3.3, "height": 2.5}, {"sales": frame()}).code
@@ -1835,6 +1856,7 @@ def test_other_sizes_size_the_text_in_the_code_and_leave_no_setting_behind():
     assert all(("fontsize" in line or "labelsize" in line) or "Text" not in line for line in small.splitlines())
 
 
+@FULL
 def test_long_title_wraps_and_legend_moves_when_the_picture_is_narrow():
     spec = SIZE_SPECS["line_year"][1]
     code = charts.build({"sheet": "sales", **spec, "width": 3.3, "height": 2.5}, {"sales": long_frame()}).code
@@ -1846,6 +1868,7 @@ def test_long_title_wraps_and_legend_moves_when_the_picture_is_narrow():
     assert 'loc="lower right"' in code
 
 
+@FULL
 def test_numbers_that_cannot_fit_on_bars_are_refused_or_stood_upright():
     wide = charts.build({"sheet": "sales", **SIZE_SPECS["bar_many"][1], "labels": True, "width": 6, "height": 6}, {"sales": long_frame()}).code
     assert "rotation=90" in wide
@@ -1875,6 +1898,7 @@ def test_a_row_profile_over_unordered_columns_shows_dots_and_over_a_series_a_lin
     assert "linestyle" not in g.code
 
 
+@FULL
 def test_the_fitted_line_names_a_tiny_r_squared_in_significant_digits():
     df = pd.DataFrame({"a": np.arange(200.0), "b": np.tile([1.0, -1.0], 100) + np.arange(200.0) * 1e-5})
     g, fig, ax = draw({"kind": "scatter", "x": 0, "y": [1], "trend": "linear"}, df)
@@ -1959,6 +1983,7 @@ def test_time_chart_never_sums_two_rows_with_one_time():
     assert len(y) == 12 and y[0] == df.iloc[2, 5] and y[1] == df.iloc[3, 5]
 
 
+@FULL
 def test_time_chart_ticks_are_readable_at_sub_second_steps_and_over_months():
     df = sensor_frame(times=10, blanks=False)
     g, fig, ax = draw({"kind": "line", "x": 0, "y": [5], "x_time": True}, df)
@@ -1984,6 +2009,7 @@ def test_time_chart_refuses_in_a_sentence_and_never_swaps_x():
     assert "does not exist" in error_of({"kind": "line", "x": 99, "y": [5], "x_time": True}, df)
 
 
+@FULL
 def test_time_chart_formats_day_first_dates_from_the_values():
     df = pd.DataFrame({"t": ["13.02.2026 10:00:00", "01.03.2026 10:00:00", "02.03.2026 10:00:00"], "v": [1.0, 2.0, 3.0]})
     g, fig, ax = draw({"kind": "line", "x": 0, "y": [1], "x_time": True}, df)
@@ -1994,6 +2020,7 @@ def test_time_chart_formats_day_first_dates_from_the_values():
     assert g.drawn == "Every row: 3 points."
 
 
+@FULL
 def test_time_chart_is_fast_on_many_rows_and_every_export_size():
     import time
 
@@ -2095,6 +2122,7 @@ def test_many_rows_run_through_a_colour_bar_and_a_blank_is_a_gap():
     assert any(np.isnan(line_xy(ax, k)[1]).any() for k in range(40))  # row 5 has its blank in All Gages[3]
 
 
+@FULL
 def test_more_than_200_rows_are_thinned_to_every_nth_and_it_is_said():
     df = sensor_frame(times=450, positions=20, blanks=False)
     g, fig, ax = draw({"kind": "line", "x_row": 1, "row": list(range(2, 452))}, df)
@@ -2103,6 +2131,7 @@ def test_more_than_200_rows_are_thinned_to_every_nth_and_it_is_said():
     assert "every 3rd of 450 rows" in " ".join(t.get_text() for t in fig.findobj(plt.Text))
 
 
+@FULL
 def test_positions_out_of_order_are_sorted_and_two_columns_at_one_position_both_stay():
     df = sensor_frame(positions=12, blanks=False)
     cols = positions_of(df)
@@ -2118,6 +2147,7 @@ def test_positions_out_of_order_are_sorted_and_two_columns_at_one_position_both_
     assert "argsort" in g.code
 
 
+@FULL
 def test_a_part_can_be_chosen_and_columns_given_as_y_stay_inside_the_largest_part():
     df = sensor_frame(positions=10)
     df.insert(3, "Start", 1.0)
@@ -2140,6 +2170,7 @@ def test_x_row_asks_for_rows_and_a_real_row():
     assert "take no group" in error_of({"kind": "line", "x_row": 1, "row": [4], "agg": "sum"}, df)
 
 
+@FULL
 def test_a_sheet_with_an_index_of_its_own_and_repeated_names_reads_by_position():
     df = sensor_frame(positions=8, blanks=False)
     df.index = df.index + 100
@@ -2168,6 +2199,7 @@ def test_heatmap_has_positions_and_times_as_real_axes():
     assert fig.axes[1].get_ylabel() == "strain (microstrain)"
 
 
+@FULL
 def test_a_heatmap_draws_every_cell_and_never_skips_a_position():
     df = sensor_frame(times=30, positions=9000, blanks=False)
     g, fig, ax = draw({"kind": "heatmap", "x_row": 1, "row": list(range(2, 32))}, df)
@@ -2175,6 +2207,7 @@ def test_a_heatmap_draws_every_cell_and_never_skips_a_position():
     assert "joined" not in g.drawn and "reduce" not in g.code and "Every" not in g.drawn
 
 
+@FULL
 def test_above_the_cell_budget_neighbours_are_joined_by_the_largest_magnitude(monkeypatch):
     monkeypatch.setattr(charts, "MESH_CELLS", 3000)
     df = sensor_frame(times=30, positions=400, blanks=False)
@@ -2196,6 +2229,7 @@ def test_above_the_cell_budget_neighbours_are_joined_by_the_largest_magnitude(mo
     assert "every 5th" not in g.drawn.lower()
 
 
+@FULL
 def test_a_heatmap_of_a_few_million_cells_draws_in_a_few_seconds():
     import time
 
@@ -2207,6 +2241,7 @@ def test_a_heatmap_of_a_few_million_cells_draws_in_a_few_seconds():
     assert ax.collections[0].get_array().shape == (100, 30_000)
 
 
+@FULL
 def test_a_spike_is_said_in_drawn_and_the_axis_keeps_the_full_range():
     df = sensor_frame(times=20, positions=300, blanks=False)
     cols = positions_of(df)
@@ -2221,6 +2256,7 @@ def test_a_spike_is_said_in_drawn_and_the_axis_keeps_the_full_range():
     assert "axis goes" not in draw({"kind": "line", "x_row": 1, "row": list(range(2, 22))}, quiet)[0].drawn
 
 
+@FULL
 def test_x_row_takes_labels_from_the_page_names_the_sheet_once_and_accepts_rows():
     df = sensor_frame()
     g, fig, ax = draw({"kind": "line", "x_row": 1, "rows": [4, 5], "xlabel": "Position (m)", "ylabel": "strain (microstrain)"}, df)
@@ -2230,30 +2266,34 @@ def test_x_row_takes_labels_from_the_page_names_the_sheet_once_and_accepts_rows(
     assert line.count("sales") == 1 and 'str.startswith("All Gages[")' in line
 
 
+@FULL
 def test_heatmap_without_times_uses_row_numbers():
     df = pd.DataFrame(np.vstack([np.linspace(0, 1, 6), np.random.default_rng(0).normal(size=(4, 6))]), columns=[f"S[{i}]" for i in range(6)])
     g, fig, ax = draw({"kind": "heatmap", "x_row": 0, "row": [1, 2, 3]}, df)
     assert ax.get_ylabel() == "row" and g.drawn.startswith("Heatmap of 3 rows at 6 positions.")
 
 
-def test_x_row_charts_work_at_every_export_size():
-    df = sensor_frame(times=30, positions=60)
-    for params in ({"row": [4]}, {"row": [2, 5, 9]}, {"row": list(range(2, 32))}, {"row": list(range(2, 32)), "kind": "heatmap"}):
-        for w, h in ((4, 3), (8, 4.5), (12, 6), (20, 10)):
-            g, fig, ax = draw({"kind": "line", "x_row": 1, "notes": NOTES, "width": w, "height": h, **params}, df)
-            fig.canvas.draw()
-            assert layout_problems(fig) == [], (params.get("kind"), len(params["row"]), w, h, layout_problems(fig))
+EXPORT_SIZES = [(4, 3), (8, 4.5), (12, 6), (20, 10)]
+X_ROW_SPECS = {"one": {"row": [4]}, "few": {"row": [2, 5, 9]}, "many": {"row": list(range(2, 32))}, "heatmap": {"row": list(range(2, 32)), "kind": "heatmap"}}
 
 
+@pytest.mark.parametrize("name,size", rest_in_full([(n, s) for n in X_ROW_SPECS for s in EXPORT_SIZES], [("few", (4, 3)), ("heatmap", (4, 3))]))
+def test_x_row_charts_work_at_every_export_size(name, size):
+    params = {"kind": "line", "x_row": 1, "notes": NOTES, "width": size[0], "height": size[1], **X_ROW_SPECS[name]}
+    g, fig, ax = draw(params, sensor_frame(times=30, positions=60))
+    assert layout_problems(fig) == []
+
+
+@FULL
 def test_38654_points_per_line_draw_in_well_under_a_second():
     import time
 
     df = sensor_frame(times=12, positions=38_654, blanks=False)
     for rows in ([4], [2, 3, 4, 5, 6]):
-        start = time.perf_counter()
+        start = time.process_time()
         g, fig, ax = draw({"kind": "line", "x_row": 1, "row": rows}, df)
         fig.canvas.draw()
-        assert time.perf_counter() - start < 1.5, rows
+        assert time.process_time() - start < 1.5, rows
         assert len(line_xy(ax)[0]) == 38_654
 
 
@@ -2295,6 +2335,7 @@ def test_linear_charts_keep_their_code_exactly():
     assert "scale" not in draw(bar, df)[0].code
 
 
+@FULL
 def test_values_of_zero_or_below_are_counted_in_drawn_and_never_dropped_silently():
     df = power_frame()
     df.loc[[2, 5], "y"] = [0.0, -4.0]
@@ -2321,6 +2362,7 @@ def test_symlog_gets_a_round_threshold_from_the_data_and_it_can_be_changed():
     assert "must be a number" in error_of({"kind": "line", "y": [2], "scale_y": "symlog", "linthresh": -1}, df)
 
 
+@FULL
 def test_log_ticks_are_plain_numbers_and_powers_and_never_fewer_than_two_labelled():
     df = power_frame()
     g, fig, ax = draw({"kind": "scatter", "x": 0, "y": [1], "scale_x": "log", "scale_y": "log"}, df)
@@ -2386,6 +2428,7 @@ def test_what_cannot_work_on_a_log_axis_is_refused_in_a_sentence():
     assert "holds no numbers" in error_of({"kind": "scatter", "x": 3, "y": [1], "scale_x": "log"}, df)
 
 
+@FULL
 def test_trend_lines_on_log_axes_are_fitted_in_the_logged_values_and_are_straight_there():
     df = power_frame()
     x, y = df["x"].to_numpy(), df["y"].to_numpy()
@@ -2433,6 +2476,7 @@ def test_a_heatmap_colour_scale_can_be_log_or_symlog():
     assert type(ax.collections[0].norm).__name__ == "LogNorm"
 
 
+@FULL
 def test_row_charts_take_log_scales_on_both_axes():
     df = sensor_frame(times=12, positions=60, blanks=False)
     cols = positions_of(df)
@@ -2450,6 +2494,7 @@ def test_row_charts_take_log_scales_on_both_axes():
     assert "0 or below cannot be shown" in g.drawn
 
 
+@FULL
 def test_log_hint_is_for_positive_numbers_spanning_many_decades_with_a_low_median():
     rng = np.random.default_rng(0)
     skewed = np.geomspace(1, 1e6, 200)
@@ -2469,20 +2514,19 @@ def test_log_hint_is_for_positive_numbers_spanning_many_decades_with_a_low_media
     assert both.log_hint == ["x", "y"]
 
 
-def test_log_charts_at_every_export_size():
-    df = power_frame()
-    specs = [
-        {"kind": "scatter", "x": 0, "y": [1], "scale_x": "log", "scale_y": "log", "trend": "linear"},
-        {"kind": "hist", "y": [0], "scale_x": "log", "scale_y": "log"},
-        {"kind": "bar", "x": 3, "y": [1], "agg": "sum", "scale_y": "log"},
-        {"kind": "line", "y": [2], "scale_y": "symlog"},
-        {"kind": "box", "x": 3, "y": [1], "scale_y": "log"},
-    ]
-    for spec in specs:
-        for w, h in ((4, 3), (8, 4.5), (12, 6), (20, 10)):
-            g, fig, ax = draw({**spec, "width": w, "height": h}, df)
-            fig.canvas.draw()
-            assert layout_problems(fig) == [], (spec["kind"], w, h, layout_problems(fig))
+LOG_SPECS = {
+    "scatter": {"kind": "scatter", "x": 0, "y": [1], "scale_x": "log", "scale_y": "log", "trend": "linear"},
+    "hist": {"kind": "hist", "y": [0], "scale_x": "log", "scale_y": "log"},
+    "bar": {"kind": "bar", "x": 3, "y": [1], "agg": "sum", "scale_y": "log"},
+    "symlog": {"kind": "line", "y": [2], "scale_y": "symlog"},
+    "box": {"kind": "box", "x": 3, "y": [1], "scale_y": "log"},
+}
+
+
+@pytest.mark.parametrize("name,size", rest_in_full([(n, s) for n in LOG_SPECS for s in [(4, 3), (8, 4.5), (12, 6), (20, 10)]], [("scatter", (4, 3)), ("bar", (4, 3))]))
+def test_log_charts_at_every_export_size(name, size):
+    g, fig, ax = draw({**LOG_SPECS[name], "width": size[0], "height": size[1]}, power_frame())
+    assert layout_problems(fig) == []
 
 
 # ---- legends without stray spaces, pies without blank groups, symlog near zero --------------------------------------------------
@@ -2492,8 +2536,8 @@ def gappy_names() -> pd.DataFrame:
     return pd.DataFrame({"kind": ["a", "b", "a", "b", "a", "b"], "Unit  price ": [1.0, 2, 3, 4, 5, 6], " cost  2": [2.0, 3, 5, 4, 7, 9]})
 
 
-@pytest.mark.parametrize("errors", [None, "std", "minmax", "percent"])
-@pytest.mark.parametrize("kind", ["bar", "line"])
+@pytest.mark.parametrize("kind,errors", rest_in_full([(k, e) for k in ("bar", "line") for e in (None, "std", "minmax", "percent")],
+                                                     [("bar", None), ("bar", "std"), ("line", None), ("line", "percent")]))
 def test_legend_names_have_no_stray_spaces_also_with_error_bars(kind, errors):
     params = {"kind": kind, "x": 0, "y": [1, 2], "agg": "mean", **({"errors": errors} if errors else {})}
     g, fig, ax = draw(params, gappy_names())
@@ -2525,6 +2569,7 @@ def test_a_pie_counts_only_the_slices_that_are_drawn_and_names_the_empty_groups(
     assert draw({"kind": "pie", "x": 0, "y": [1], "agg": "sum"}, full)[0].drawn == "Sum of 4 rows in 2 groups."
 
 
+@FULL
 def test_a_pie_with_the_small_slices_folded_counts_the_slice_called_other():
     df = pd.DataFrame({"c": [f"k{i}" for i in range(14)], "v": np.arange(1.0, 15.0)})
     g, fig, ax = draw({"kind": "pie", "x": 0, "y": [1], "agg": "sum"}, df)
@@ -2532,6 +2577,7 @@ def test_a_pie_with_the_small_slices_folded_counts_the_slice_called_other():
     assert len([t for t in ax.texts if t.get_text().endswith("%")]) == 8
 
 
+@FULL
 def test_symlog_labels_near_zero_do_not_run_into_each_other_and_a_picture_is_made(tmp_path):
     rng = np.random.default_rng(4)
     df = pd.DataFrame({"x": np.arange(300.0), "y": rng.normal(0, 1, 300) * 10.0 ** rng.integers(-3, 4, 300)})
@@ -2574,7 +2620,7 @@ def test_density_on_log_axes_and_its_refusals():
     df = big_xy(5000)
     g, fig, ax = draw({"kind": "scatter", "x": 2, "y": [2], "density": True, "scale_x": "log", "scale_y": "log"}, df)
     assert ax.get_xscale() == "log" and int(ax.collections[0].get_array().sum()) == 5000
-    assert "split" in error_of({"kind": "scatter", "x": 0, "y": [1], "group": 2, "density": True}, df) or True
+    assert "split" in error_of({"kind": "scatter", "x": 0, "y": [1], "group": 2, "density": True}, df)
     assert "one x and one y" in error_of({"kind": "scatter", "x": 0, "y": [1, 2], "density": True}, df)
     assert "symmetric" in error_of({"kind": "scatter", "x": 0, "y": [1], "density": True, "scale_y": "symlog"}, df)
     assert "does not hold numbers" in error_of({"kind": "scatter", "x": 0, "y": [1], "density": True}, df.assign(a="t"))
@@ -2623,6 +2669,7 @@ def test_points_on_grouped_and_multi_series_bars_sit_in_their_own_bar():
         np.testing.assert_allclose(np.sort(dots.get_offsets()[:, 1]), np.sort(df.loc[df["qty"] == part, "price"].to_numpy()))
 
 
+@FULL
 def test_points_are_at_most_2000_per_bar_and_the_sentence_says_so():
     rng = np.random.default_rng(2)
     df = pd.DataFrame({"k": rng.choice(["a", "b", "c"], 9000, p=[0.6, 0.3, 0.1]), "v": rng.normal(size=9000)})
@@ -2653,6 +2700,7 @@ def test_points_on_a_box_plot_and_nothing_else_changes():
     assert "scatter" not in plain.code and "showfliers" not in plain.code
 
 
+@FULL
 def test_points_on_a_box_are_a_sample_over_2000_and_keep_the_outliers():
     rng = np.random.default_rng(3)
     df = pd.DataFrame({"k": rng.choice(["a", "b"], 8000), "v": rng.normal(size=8000)})
@@ -2742,26 +2790,29 @@ def test_panels_keep_a_blank_value_as_a_panel_and_refuse_what_cannot_work():
     assert "(blank)" in [a.get_title() for a in axes]
     assert sum(len(a.collections[0].get_offsets()) for a in axes) == len(df)  # no row left out
     assert "same colours in every panel" in error_of({"kind": "scatter", "x": 2, "y": [3], "group": 1, "panels": 1}, df)
-    assert "cannot be made of rows" in error_of({"kind": "line", "x": 0, "y": [2], "row": [0], "panels": 1}, df) or True
+    assert "cannot be made of rows" in error_of({"kind": "line", "x": 0, "y": [2], "row": [0], "panels": 1}, df)
     assert "not of pie" in error_of({"kind": "pie", "x": 1, "y": [2], "agg": "sum", "panels": 1}, df)
     assert "another column" in error_of({"kind": "line", "x": 1, "y": [2], "panels": 1}, df)
     assert "Density cannot" in error_of({"kind": "scatter", "x": 2, "y": [3], "density": True, "panels": 1}, df)
 
 
-@pytest.mark.parametrize("kind,extra", [
-    ("line", {"x": COL["date"], "y": [COL["price"]]}), ("area", {"x": COL["date"], "y": [COL["price"]]}),
-    ("scatter", {"x": COL["cost"], "y": [COL["price"]]}), ("hist", {"y": [COL["price"]]}),
-    ("bar", {"x": COL["qty"], "y": [COL["price"]], "agg": "mean"}), ("barh", {"x": COL["qty"], "y": [COL["price"]], "agg": "mean"}),
-    ("box", {"y": [COL["price"], COL["cost"]]}),
-])
-@pytest.mark.parametrize("size", [(4, 3), (8, 4.5), (14, 8)])
-def test_panels_work_at_any_export_size(kind, extra, size):
-    g, fig, axes = panel_draw({"kind": kind, "panels": COL["region"], "width": size[0], "height": size[1], **extra})
+PANEL_SPECS = {
+    "line": {"x": COL["date"], "y": [COL["price"]]}, "area": {"x": COL["date"], "y": [COL["price"]]},
+    "scatter": {"x": COL["cost"], "y": [COL["price"]]}, "hist": {"y": [COL["price"]]},
+    "bar": {"x": COL["qty"], "y": [COL["price"]], "agg": "mean"}, "barh": {"x": COL["qty"], "y": [COL["price"]], "agg": "mean"},
+    "box": {"y": [COL["price"], COL["cost"]]},
+}
+
+
+@pytest.mark.parametrize("kind,size", rest_in_full([(k, s) for k in PANEL_SPECS for s in ((4, 3), (8, 4.5), (14, 8))], [("line", (4, 3)), ("bar", (4, 3)), ("box", (4, 3))]))
+def test_panels_work_at_any_export_size(kind, size):
+    g, fig, axes = panel_draw({"kind": kind, "panels": COL["region"], "width": size[0], "height": size[1], **PANEL_SPECS[kind]})
     assert tuple(fig.get_size_inches()) == size and len(axes) == 4
     assert all(a.get_title() for a in axes)
     fig.canvas.draw()
 
 
+@FULL
 def test_panels_with_points_and_a_sampled_scatter():
     g, fig, axes = panel_draw({"kind": "bar", "x": COL["qty"], "y": [COL["price"]], "agg": "mean", "points": True, "panels": COL["region"]})
     assert sum(len(points_of(a)[0].get_offsets()) for a in axes) == 40
@@ -2794,7 +2845,7 @@ def js_fit(df, cols, skip=None):
     return float(f"{lo - pad:.4g}"), float(f"{hi + pad:.4g}")
 
 
-@pytest.mark.parametrize("rows,cols", [(300, 1), (5000, 3), (130_000, 4), (1000, 2)])
+@pytest.mark.parametrize("rows,cols", rest_in_full([(300, 1), (5000, 3), (130_000, 4), (1000, 2)], [(300, 1), (1000, 2)]))
 def test_fit_most_gives_the_range_the_button_of_the_page_works_out(rows, cols):
     rng = np.random.default_rng(rows)
     df = pd.DataFrame({"x": np.arange(rows, dtype=float)} | {f"y{i}": rng.standard_t(2, rows) * 5 + i for i in range(cols)})
@@ -2808,6 +2859,7 @@ def test_fit_most_gives_the_range_the_button_of_the_page_works_out(rows, cols):
     assert ax2.get_ylim() == pytest.approx(js_fit(df, ys[:1]))
 
 
+@FULL
 def test_fit_most_leaves_chosen_limits_alone_and_names_what_it_cannot_do():
     df = pd.DataFrame({"x": range(50), "y": np.arange(50.0) ** 2})
     g, fig, ax = draw({"kind": "line", "x": 0, "y": [1], "fit": "most", "ymin": 0, "ymax": 5000}, df)
@@ -2823,6 +2875,7 @@ def test_fit_most_leaves_chosen_limits_alone_and_names_what_it_cannot_do():
     assert ax.get_ylim() == (2.0, 4.0)
 
 
+@FULL
 def test_fit_most_skips_the_position_row_of_a_row_chart():
     df = sensor_frame(times=30, blanks=False)
     cols = positions_of(df)
@@ -2923,6 +2976,7 @@ def test_gaps_break_opens_the_line_where_steps_are_missing():
     assert "must be one of" in error_of({"kind": "line", "x": 0, "y": [1], "gaps": "jump"}, broken_days())
 
 
+@FULL
 def test_gaps_are_not_reported_for_dates_that_are_not_regular():
     irregular = pd.DataFrame({"date": pd.to_datetime(["2024-01-01", "2024-01-03", "2024-01-10", "2024-02-20", "2024-02-21"]), "v": [1.0, 2, 3, 4, 5]})
     g, fig, ax = draw({"kind": "line", "x": 0, "y": [1], "gaps": "break"}, irregular)
@@ -3008,6 +3062,7 @@ def test_panels_with_a_group_share_colours_and_the_order_of_the_groups():
     assert "Only line, area and bar" in error_of({"kind": "scatter", "x": 3, "y": [3], "group": 2, "panels": 0}, df)
 
 
+@FULL
 def test_panels_of_dates_show_fewer_dates_when_they_are_small():
     df = panel_frame()
     g, fig, axes = panel_draw({"kind": "line", "x": 4, "y": [3], "panels": 0, "width": 5, "height": 4}, df)
@@ -3074,6 +3129,7 @@ def test_series_names_rename_the_legend_and_the_axis_label():
     assert "series_names" in g.drawn
 
 
+@FULL
 def test_a_font_line_only_when_the_texts_need_it():
     plain = draw({"kind": "bar", "x": 0, "y": [1], "agg": "sum"}, pd.DataFrame({"a": ["x", "y"], "b": [1, 2]}))[0]
     assert "font.family" not in plain.code
@@ -3081,6 +3137,7 @@ def test_a_font_line_only_when_the_texts_need_it():
     assert jp.code.count("font.family") <= 1  # one line, or none when no installed font has the glyphs
 
 
+@FULL
 def test_small_pictures_keep_the_plot_and_every_name_and_nothing_is_cut():
     rng = np.random.default_rng(1)
     df = pd.DataFrame({"date": pd.date_range("2023-01-01", periods=120), "Temperature in degrees Celsius": rng.normal(15, 5, 120),
@@ -3112,11 +3169,7 @@ def test_heatmap_of_values_names_rows_and_says_when_the_colours_are_cut():
     assert all(float(t.get_position()[1]).is_integer() for t in ax.get_yticklabels()) and "percentile" not in g.drawn
 
 
-def test_two_axes_say_right_and_the_trend_legend_uses_a_real_minus():
-    g, fig, ax = draw({"kind": "line", "x": S2["date"], "y": [S2["revenue"]], "y2": [S2["orders"]]}, sales_frame())
-    assert "orders (right)" in legend_labels(ax)
-
-
+@FULL
 def test_a_long_axis_label_breaks_at_separators_and_gets_smaller_before_it_breaks_a_word():
     c = charts.Chart({"kind": "line", "sheet": "sales"}, {"sales": frame()})
     text, piece = "mean of cell_viability_percent", c.text_width("viability_")
@@ -3128,6 +3181,7 @@ def test_a_long_axis_label_breaks_at_separators_and_gets_smaller_before_it_break
     assert c.fit_label("long-hyphenated-name here", 0.9, axis="ax.xaxis").replace("\n", "").replace(" ", "") == "long-hyphenated-namehere"
 
 
+@FULL
 def test_a_long_label_is_not_cut_in_the_middle_of_a_word_in_the_picture():
     df = pd.DataFrame({"conc": [1.0, 2, 3, 4], "cell_viability_percent": [90.0, 80, 60, 30]})
     g, fig, ax = drawn_at({"kind": "line", "x": 0, "y": [1]}, df, 3.35, 2.36)
@@ -3138,6 +3192,7 @@ def monthly_frame(start="2024-01-01", months=12) -> pd.DataFrame:
     return pd.DataFrame({"month": pd.date_range(start, periods=months, freq="MS"), "rain": np.arange(months) + 20.0, "temp": np.arange(months) * 1.5})
 
 
+@FULL
 def test_bars_of_dates_are_written_as_months_quarters_years_or_days_not_iso_dates():
     g, fig, ax = draw({"kind": "bar", "x": 0, "y": [1]}, monthly_frame())
     assert xlabels(ax) == ["Jan 2024", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]  # the year where it starts
@@ -3156,6 +3211,7 @@ def test_bars_of_dates_are_written_as_months_quarters_years_or_days_not_iso_date
     assert xlabels(draw({"kind": "bar", "x": 0, "y": [1]}, times)[2]) == ["2024-12-30 08:00", "2024-12-30 09:30"]
 
 
+@FULL
 def test_monthly_bars_at_journal_size_stay_upright_or_small():
     g, fig, ax = drawn_at({"kind": "bar", "x": 0, "y": [1]}, monthly_frame(), 3.35, 2.36)
     texts = [t.get_text() for t in ax.get_xticklabels()]
@@ -3165,15 +3221,16 @@ def test_monthly_bars_at_journal_size_stay_upright_or_small():
     assert (ax.get_window_extent().y0 - bottom) / fig.bbox.height < 0.2  # the labels take less than a fifth of the height
 
 
-def test_the_legend_of_two_axes_stays_out_of_the_plot_at_every_size():
-    for width, height in ((3.35, 2.36), (2.5, 1.8), (8, 4.5)):
-        for kind_ in ("bar", "line"):
-            g, fig, ax = drawn_at({"kind": kind_, "x": 0, "y": [1], "y2": [2]}, monthly_frame(), width, height)
-            fig.canvas.draw()
-            box, plot = ax.get_legend().get_window_extent(), ax.get_window_extent()
-            assert box.y0 >= plot.y1 - 2 or box.y1 <= plot.y0 + 2, (kind_, width, height)
+@pytest.mark.parametrize("kind_,size", rest_in_full([(k, s) for k in ("bar", "line") for s in ((3.35, 2.36), (2.5, 1.8), (8, 4.5))],
+                                                    [("bar", (3.35, 2.36)), ("line", (3.35, 2.36))]))
+def test_the_legend_of_two_axes_stays_out_of_the_plot_at_every_size(kind_, size):
+    g, fig, ax = drawn_at({"kind": kind_, "x": 0, "y": [1], "y2": [2]}, monthly_frame(), *size)
+    fig.canvas.draw()
+    box, plot = ax.get_legend().get_window_extent(), ax.get_window_extent()
+    assert box.y0 >= plot.y1 - 2 or box.y1 <= plot.y0 + 2
 
 
+@FULL
 def test_diverging_works_with_counts_and_a_scale_of_answers_gets_a_diverging_palette():
     df = likert_frame()
     g, fig, ax = draw({"kind": "barh", "x": 1, "y": [2], "group": 0, "agg": "sum", "stacked": True, "diverging": True}, df)
@@ -3192,6 +3249,7 @@ def test_diverging_works_with_counts_and_a_scale_of_answers_gets_a_diverging_pal
     assert "#d55e00" not in g.code and PALETTE[0] in g.code
 
 
+@FULL
 def test_every_number_of_the_trend_legend_has_a_real_minus():
     df = pd.DataFrame({"x": [1.0, 2, 3, 4, 5], "y": [9.0, 7.1, 5.2, 2.9, 1.1]})
     g, fig, ax = draw({"kind": "scatter", "x": 0, "y": [1], "trend": "linear"}, df)

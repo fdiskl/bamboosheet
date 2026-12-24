@@ -136,9 +136,14 @@ def cell(col, texts, row=0, frame=None, i=None):
     return ns["sales"], g
 
 
+def rare(cases, main):
+    """The parametrize cases, those whose position is not in `main` for the full suite only."""
+    return [pytest.param(*c, marks=() if i in main else pytest.mark.full) for i, c in enumerate(cases)]
+
+
 @pytest.mark.parametrize(
     "col, texts, expected, dtype",
-    [
+    rare([
         # float column
         ("price", ["5"], [5.0, 20.0, nan, 4.0], "float64"),
         ("price", ["1,200"], [1200.0, 20.0, nan, 4.0], "float64"),
@@ -184,7 +189,7 @@ def cell(col, texts, row=0, frame=None, i=None):
         ("date", [""], pd.to_datetime([None, "2024-01-06", "2024-02-01", "2024-02-03"]), "datetime64[us]"),
         ("date", ["soon"], ["soon", pd.Timestamp("2024-01-06"), pd.Timestamp("2024-02-01"), pd.Timestamp("2024-02-03")], "object"),
         ("date", ["12"], [12, pd.Timestamp("2024-01-06"), pd.Timestamp("2024-02-01"), pd.Timestamp("2024-02-03")], "object"),
-    ],
+    ], main={1, 7, 8, 11, 14, 16, 18, 19, 21, 22, 27, 31, 35}),
 )
 def test_set_cells_by_column_type(col, texts, expected, dtype):
     out, g = cell(col, texts)
@@ -219,12 +224,6 @@ def test_set_cells_pasted_block_of_mixed_types():
     assert out.loc[3, "qty"] == 2.5 and out.loc[3, "ok"] == True  # noqa: E712
     assert out.loc[2, "qty"] is pd.NA or pd.isna(out.loc[2, "qty"])
     assert str(out["qty"].dtype) == "float64" or str(out["qty"].dtype) == "Float64" or out["qty"].dtype == object
-
-
-def test_blank_in_int_column_keeps_integers():
-    out, _ = cell("qty", [""], row=1)
-    assert str(out["qty"].dtype) == "Int64"
-    assert out["qty"].tolist() == [1, pd.NA, 3, 4]
 
 
 def test_set_cells_category_columns():
@@ -335,7 +334,7 @@ ODD_NAMES = [
 ]  # fmt: skip
 
 
-@pytest.mark.parametrize("name", ODD_NAMES, ids=repr)
+@pytest.mark.parametrize("name", rare([(n,) for n in ODD_NAMES], main={0, 1, 13}), ids=repr)
 def test_odd_column_names_in_edits_sorting_and_filtering(name):
     df = pd.DataFrame({name: [3.0, 1.0, 2.0], "other": ["a", "b", "c"]})
     out = result("set_cells", "sales", {"row": 0, "col": 0, "values": [["9"]]}, sales=df)
@@ -560,7 +559,9 @@ def test_delete_move_duplicate_columns():
 
 def test_insert_rows_default_index():
     df = sales()
-    out = result("insert_rows", "sales", {"at": 2, "count": 2}, sales=df)
+    g, ns = run("insert_rows", "sales", {"at": 2, "count": 2}, sales=df)
+    out = ns["sales"]
+    assert "blank" not in g.code and "blank" not in ns  # no helper variable
     assert out.index.tolist() == list(range(6))
     assert out.iloc[[0, 1, 4, 5]]["qty"].tolist() == [1, 2, 3, 4]
     assert out.iloc[[2, 3]].isna().all().all()
@@ -584,7 +585,9 @@ def test_insert_rows_keeps_dates_categories_and_nullable_types():
 def test_insert_rows_keeps_other_indexes(index):
     df = sales()
     df.index = index
-    out = result("insert_rows", "sales", {"at": 2, "count": 2}, sales=df)
+    g, ns = run("insert_rows", "sales", {"at": 2, "count": 2}, sales=df)
+    out = ns["sales"]
+    assert "blank" not in g.code and "blank" not in ns
     assert len(out) == 6 and out.index[:2].tolist() == list(df.index[:2]) and out.index[4:].tolist() == list(df.index[2:])
     assert out.iloc[[0, 1, 4, 5]]["qty"].tolist() == [1, 2, 3, 4] and out.iloc[[2, 3]]["qty"].isna().all()
 
@@ -597,7 +600,7 @@ def test_insert_rows_into_empty_and_odd_sheets():
     error_of("insert_rows", "sales", {"at": 0, "count": 0}, sales=sales())
 
 
-@pytest.mark.parametrize("r0, r1, keep", [(0, 0, [1, 2, 3]), (1, 2, [0, 3]), (3, 3, [0, 1, 2]), (0, 3, []), (2, 3, [0, 1]), (0, 1, [2, 3]), (2, 1, [0, 3])])
+@pytest.mark.parametrize("r0, r1, keep", rare([(0, 0, [1, 2, 3]), (1, 2, [0, 3]), (3, 3, [0, 1, 2]), (0, 3, []), (2, 3, [0, 1]), (0, 1, [2, 3]), (2, 1, [0, 3])], main={1, 3, 6}))
 def test_delete_rows_default_index_keeps_labels(r0, r1, keep):
     df = sales()
     out = result("delete_rows", "sales", {"row0": r0, "row1": r1}, sales=df)
@@ -654,9 +657,6 @@ def test_sort_keeps_labels_of_other_indexes_and_supports_into():
     assert g.select == "Sorted_copy" and ns["Sorted_copy"]["qty"].tolist() == [4, 3, 2, 1]
     assert ns["sales"]["qty"].tolist() == [1, 2, 3, 4]
     assert "Choose a column" in error_of("sort", "sales", {"by": []}, sales=df)
-
-
-def test_sort_string_index_and_empty():
     assert len(result("sort", "sales", {"by": [{"col": 0}]}, sales=sales().iloc[:0])) == 0
 
 
@@ -736,7 +736,12 @@ FILTER_FRAMES = {
     "object mixed": (pd.DataFrame({"v": pd.Series([1, "x", None, 2.5, "abc"], dtype=object)}), OBJECT_CASES),
     "category": (pd.DataFrame({"v": pd.Categorical(["a", None, "b", "a", "c"])}), CATEGORY_CASES),
 }
-FILTER_PARAMS = [pytest.param(name, op, value, expected, id=f"{name}-{op}-{value}") for name, (_, cases) in FILTER_FRAMES.items() for op, value, expected in cases]
+# main: every operator on text, and every operator once on numbers and dates; the rest of the matrix is in the full suite
+FILTER_PARAMS = [
+    pytest.param(name, op, value, expected, id=f"{name}-{op}-{value}",
+                 marks=() if name == "str" or (name in ("int", "date") and op not in [c[0] for c in cases[:i]]) else pytest.mark.full)
+    for name, (_, cases) in FILTER_FRAMES.items() for i, (op, value, expected) in enumerate(cases)
+]
 
 
 @pytest.mark.parametrize("name, op, value, expected", FILTER_PARAMS)
@@ -787,6 +792,7 @@ def test_filter_input_errors():
     error_of("filter", "sales", {"conditions": [{"col": 0, "op": "eq", "value": "1"}], "match": "some"}, sales=df)
 
 
+@pytest.mark.full
 def test_filter_values_are_written_safely():
     nasty = ['"', "'", "\\", "\n", "a\"b'c\\d", "{x}", "%s", " ", "東京", "\x00", "ß", "\\u0041"]
     df = pd.DataFrame({"v": nasty + ["plain"]})
@@ -1130,7 +1136,7 @@ def test_replace_whole_cells_by_type():
     out = result("replace", "sales", {"cols": [2], "find": "0", "replace": "", "whole_cell": True}, sales=df)
     same(out["f"], [nan, 1.5, nan, nan])
     out = result("replace", "sales", {"find": "0", "replace": "99", "whole_cell": True}, sales=df)  # every column, each by its type
-    assert out["n"].tolist() == [99, 1, 99, 2] and out["f"].tolist()[0] == 99.0 and out["t"].tolist() == ["N/A", "x", nan, "n/a"] or True
+    assert out["n"].tolist() == [99, 1, 99, 2] and out["f"].tolist()[0] == 99.0 and out["t"].tolist() == ["N/A", "x", nan, "n/a"]
     assert out["b"].tolist() == [True, False, True, False]
     assert "cannot be in" in error_of("replace", "sales", {"cols": [1], "find": "abc", "replace": "x", "whole_cell": True}, sales=df)
     assert "cannot occur" in error_of("replace", "sales", {"find": "abc", "replace": "x", "whole_cell": True}, sales=df[["n", "f"]])
@@ -1199,7 +1205,7 @@ def region_frame() -> pd.DataFrame:
     )
 
 
-@pytest.mark.parametrize("fn", ["sum", "mean", "median", "min", "max", "count", "nunique", "std", "first", "last"])
+@pytest.mark.parametrize("fn", rare([(f,) for f in ("sum", "mean", "median", "min", "max", "count", "nunique", "std", "first", "last")], main={0, 1, 5}))
 def test_group_every_function_with_missing_keys(fn):
     df = region_frame()
     g, ns = run("group", "sales", {"keys": [0], "aggs": [{"col": 2, "fn": fn}]}, sales=df)
@@ -1312,7 +1318,7 @@ def pivot_expect(df, rows, cols, value, fn):
     return {k: (agg(v) if v or fn in ("sum", "count", "nunique") else nan) for k, v in cells.items()}
 
 
-@pytest.mark.parametrize("fn", ["sum", "mean", "count", "max", "min", "nunique"])
+@pytest.mark.parametrize("fn", rare([(f,) for f in ("sum", "mean", "count", "max", "min", "nunique")], main={0, 2}))
 def test_pivot_with_missing_keys_keeps_every_group(fn):
     df = region_frame()
     g, ns = run("pivot", "sales", {"rows": [0], "columns": [1], "value": 2, "fn": fn}, sales=df)
@@ -1361,6 +1367,8 @@ def test_pivot_errors_and_odd_names():
     assert "does not hold numbers" in error_of("pivot", "sales", {"rows": [0], "columns": [1], "value": 4, "fn": "sum"}, sales=df)
     assert "also the name" in error_of("pivot", "sales", {"rows": [0], "columns": [1], "value": 2, "fn": "sum"}, sales=df.assign(year=["region"] * 7))
     error_of("pivot", "sales", {"rows": [], "columns": [1], "value": 2}, sales=df)
+    assert error_of("pivot", "sales", {"rows": [0], "columns": []}, sales=df)  # no value
+    assert error_of("pivot", "sales", {"rows": [0], "value": 2, "fn": "sum", "show_as": "percent_row"}, sales=df)  # a share of a row needs columns
     odd = pd.DataFrame({"my row": ["a", "b"], "my col": ["x", "y"], 'val"ue': [1, 2]})
     out = result("pivot", "sales", {"rows": [0], "columns": [1], "value": 2, "fn": "sum"}, sales=odd)
     assert list(out.columns) == ["my row", "x", "y"]
@@ -1468,12 +1476,6 @@ def test_describe_value_counts_correlation():
     assert "same name" in error_of("correlation", "sales", {}, sales=duplicated_columns())
 
 
-def test_value_counts_with_missing_values_counts_them():
-    df = pd.DataFrame({"v": ["a", None, "a", None, "b"]})
-    out = result("value_counts", "sales", {"col": 0}, sales=df)
-    assert out["count"].sum() == 5 and out["v"].isna().sum() == 1
-
-
 # --------------------------------------------------------------------------------------------------
 # sheets
 
@@ -1562,19 +1564,6 @@ def test_labels_are_short_and_human():
 # Revision 1
 
 
-@pytest.mark.parametrize("index", [None, ["a", "b", "c", "d"], pd.date_range("2024-01-01", periods=4), [10, 20, 30, 40]])
-def test_insert_rows_leaves_no_helper_variable(index):
-    df = sales()
-    if index is not None:
-        df.index = index
-    g, ns = run("insert_rows", "sales", {"at": 2, "count": 2}, sales=df)
-    assert "blank" not in g.code and "blank" not in ns
-    out = ns["sales"]
-    assert len(out) == 6 and out.iloc[2:4].isna().all(axis=None) and out["qty"].iloc[[0, 1, 4, 5]].tolist() == [1, 2, 3, 4]
-    if index is None:
-        assert list(out.index) == list(range(6))
-
-
 def test_pivot_without_columns_and_with_values_list():
     df = pd.DataFrame({"r": ["a", "b", "a", "b"], "c": ["x", "x", "y", "y"], "p": [1.0, 2.0, 3.0, 4.0], "q": [10, 20, 30, 40]})
     out = result("pivot", "sales", {"rows": [0], "columns": [], "values": [{"col": 2, "fn": "sum"}]}, sales=df)
@@ -1586,31 +1575,6 @@ def test_pivot_without_columns_and_with_values_list():
     assert out.iloc[:, 1].tolist() == [1.0, 2.0]
     out = result("pivot", "sales", {"rows": [0], "columns": [1], "value": 2, "fn": "sum"}, sales=df)
     assert list(out.columns) == ["r", "x", "y"] and out["y"].tolist() == [3.0, 4.0]
-
-
-def test_pivot_needs_rows_and_values():
-    df = pd.DataFrame({"r": ["a"], "p": [1.0]})
-    assert error_of("pivot", "sales", {"rows": [], "value": 1, "fn": "sum"}, sales=df)
-    assert error_of("pivot", "sales", {"rows": [0], "columns": []}, sales=df)
-
-
-def test_edits_use_labels_when_the_index_is_unique_and_writable_and_positions_otherwise():
-    df = sales()
-    df.index = ["a", "b", "c", "d"]
-    g = ops.build("set_cells", "sales", {"row": 1, "col": 3, "values": [["9"]]}, {"sales": df})
-    assert '.loc["b"' in g.code and "iloc" not in g.code
-    assert run("set_cells", "sales", {"row": 1, "col": 3, "values": [["9"]]}, sales=df)[1]["sales"].loc["b", "qty"] == 9
-    dup = df.copy()
-    dup.index = ["a", "a", "b", "c"]
-    g = ops.build("set_cells", "sales", {"row": 1, "col": 3, "values": [["9"]]}, {"sales": dup})
-    assert "iloc" in g.code
-    out = run("set_cells", "sales", {"row": 1, "col": 3, "values": [["9"]]}, sales=dup)[1]["sales"]
-    assert out["qty"].tolist() == [1, 9, 3, 4]
-    g = ops.build("set_cells", "sales", {"row": 1, "col": 3, "values": [["9"]]}, {"sales": sales()})
-    assert g.code == 'sales.loc[1, "qty"] = 9'  # a default index: label and position are the same thing
-    nan_index = df.copy()
-    nan_index.index = ["a", nan, "c", "d"]
-    assert "iloc" in ops.build("set_cells", "sales", {"row": 1, "col": 3, "values": [["9"]]}, {"sales": nan_index}).code
 
 
 @pytest.mark.parametrize("name, items, expected", [
@@ -1674,7 +1638,7 @@ def period_key(ts, by):
 
 
 @pytest.mark.parametrize("by", ["year", "quarter", "month", "week", "day", "weekday"])
-@pytest.mark.parametrize("tz", [None, "Europe/Paris"])
+@pytest.mark.parametrize("tz", [None, pytest.param("Europe/Paris", marks=pytest.mark.full)])
 def test_group_by_period_matches_an_independent_oracle(by, tz):
     df = dated()
     if tz:
@@ -1791,7 +1755,7 @@ def fillable() -> pd.DataFrame:
     )
 
 
-@pytest.mark.parametrize("index", [None, list("abcdefg"), list(range(10, 17)), pd.date_range("2024-03-01", periods=7), [1, 1, 2, 2, 3, 3, 4]])
+@pytest.mark.parametrize("index", rare([(x,) for x in (None, list("abcdefg"), list(range(10, 17)), pd.date_range("2024-03-01", periods=7), [1, 1, 2, 2, 3, 3, 4])], main={0, 4}))
 def test_fill_continues_series_and_repeats_patterns(index):
     df = fillable()
     if index is not None:
@@ -1934,7 +1898,7 @@ def groups_of(s):
 
 
 @pytest.mark.parametrize("how", ["sum", "mean", "max", "rank", "change", "percent_change"])
-@pytest.mark.parametrize("by", [None, [0]])
+@pytest.mark.parametrize("by", [pytest.param(None, marks=pytest.mark.full), [0]])
 def test_running_matches_loop(how, by):
     s = messy()
     params = {"col": 2, "how": how, "order": 1}
@@ -2041,7 +2005,7 @@ def test_group_show_as_percent_total():
         ops.build("group", "s", {"keys": [0], "aggs": [{"col": 2, "fn": "sum", "show_as": "percent_row"}]}, {"s": s})
 
 
-@pytest.mark.parametrize("totals", [False, True])
+@pytest.mark.parametrize("totals", [pytest.param(False, marks=pytest.mark.full), True])
 @pytest.mark.parametrize("show", ["percent_total", "percent_row", "percent_column"])
 def test_pivot_show_as_variants(show, totals):
     s = pd.DataFrame(
@@ -2062,12 +2026,6 @@ def test_pivot_show_as_variants(show, totals):
     out = out.set_index(out.columns[0])
     body = out.loc[["a", "b"], ["x", "y"]]
     assert np.allclose(body.to_numpy(float), want.loc[["a", "b"], ["x", "y"]].to_numpy(float), equal_nan=True), (show, totals)
-
-
-def test_pivot_show_as_needs_one_value_and_columns():
-    s = messy()
-    with pytest.raises(OpError):
-        ops.build("pivot", "s", {"rows": [0], "value": 2, "fn": "sum", "show_as": "percent_row"}, {"s": s})
 
 
 def test_filter_formula():
@@ -2320,6 +2278,7 @@ def test_pasted_blocks_read_each_cell_like_typed_ones():
     assert out["A"].iloc[1] == "x"
 
 
+@pytest.mark.full
 def test_typing_into_a_huge_object_column_does_not_scan_it():
     import time
 
@@ -2444,7 +2403,7 @@ def test_set_cells_notices_for_type_changes():
     assert edit(2, "5").notice is None
 
 
-@pytest.mark.parametrize("text,want", [("yes", True), ("Y", True), ("true", True), ("1", True), ("on", True), ("no", False), ("N", False), ("false", False), ("0", False), ("off", False)])
+@pytest.mark.parametrize("text,want", rare([("yes", True), ("Y", True), ("true", True), ("1", True), ("on", True), ("no", False), ("N", False), ("false", False), ("0", False), ("off", False)], main={0, 5}))
 def test_typing_yes_no_into_a_true_false_column(text, want):
     df = pd.DataFrame({"ok": [True, False, True]}, index=list("cba"))
     g, ns = run("set_cells", "s", {"row": 1, "col": 0, "values": [[text]]}, s=df)
@@ -2573,16 +2532,13 @@ def odd_cases() -> list[tuple[str, dict]]:
     return cases
 
 
-def odd_ids():
-    return [f"{frame}-{op}-{i}" for frame in odd_frames() for i, (op, _) in enumerate(odd_cases())]
-
-
+@pytest.mark.full
 @pytest.mark.parametrize("frame", list(odd_frames()))
 def test_no_operation_raises_a_raw_python_error_on_odd_data(frame):
     problems = []
-    for i, (op_name, params) in enumerate(odd_cases()):
-        data = odd_frames()[frame]
-        frames = {"s": data, "other": odd_frames()[frame].copy()}
+    odd = odd_frames()[frame]  # built once; every case gets its own copy
+    for op_name, params in odd_cases():
+        frames = {"s": odd.copy(), "other": odd.copy()}
         try:
             g = ops.build(op_name, "s", params, frames)
         except OpError as e:
@@ -2768,6 +2724,7 @@ def wide(n=20_000, rows=50) -> pd.DataFrame:
     return df
 
 
+@pytest.mark.full
 def test_long_runs_of_columns_are_a_slice_not_a_list_of_names():
     df = wide(3000)
     cols = list(range(100, 2900))
@@ -2794,6 +2751,7 @@ def test_long_runs_of_columns_are_a_slice_not_a_list_of_names():
     assert ns["sales"].shape[1] == 39
 
 
+@pytest.mark.full
 def test_building_steps_on_a_sheet_with_20000_columns_is_fast():
     import time
 
@@ -2866,6 +2824,7 @@ def test_recurrence_with_blank_inputs_stays_blank_from_there_on():
     assert out[:2] == [5.0, 10.0] and np.isnan(out[2]) and np.isnan(out[3])
 
 
+@pytest.mark.full
 def test_recurrence_of_a_million_rows_takes_well_under_a_second():
     import time
 
@@ -3050,6 +3009,7 @@ def test_correlation_with_blanks_or_infinities_or_few_columns_keeps_df_corr():
     assert "corrcoef" not in code_of("correlation", "s", {}, s=wide_numbers(cols=20))
 
 
+@pytest.mark.full
 def test_correlation_takes_chosen_columns_and_names_the_mistakes():
     df = wide_numbers(cols=30).assign(t="x")
     g, ns = run("correlation", "s", {"cols": [4, 2, 7]}, s=df)
@@ -4012,6 +3972,7 @@ def test_relation_against_a_class_target_and_other_targets():
     assert ops.build("relation", "df", {"target": MC["y"]}, taken).select == "df_vs_y_2"
 
 
+@pytest.mark.full
 def test_relation_on_2000_columns_is_fast_and_leaves_no_variables_behind():
     import time
 

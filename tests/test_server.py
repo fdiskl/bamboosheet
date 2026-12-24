@@ -387,6 +387,7 @@ def test_real_sales_file_end_to_end(static, tmp_path):
         s.close()
 
 
+@pytest.mark.full
 def test_one_million_rows_over_http(static):
     n = 1_000_000
     rng = np.random.default_rng(0)

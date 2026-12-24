@@ -447,6 +447,7 @@ def test_csv_with_decimal_comma_also_converts_floats_inside_general_columns(tmp_
     assert "df_csv" not in plain
 
 
+@pytest.mark.full
 def test_the_estimate_of_loading_says_the_peak_not_only_what_stays(tmp_path):
     import subprocess
     import sys

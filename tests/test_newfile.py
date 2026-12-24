@@ -212,8 +212,8 @@ def test_missing_columns_come_with_their_kind_the_steps_that_use_them_and_the_gu
     assert left["gone"][0]["guess"] is None and left["problems"] == 1
 
 
-@pytest.mark.parametrize("was,now", [("qty", "quantity"), ("Amt", "amount"), ("cust_id", "customer_id"), ("Cust No", "customer_number"),
-                                     ("desc", "Description"), ("addr", "Address"), ("dept", "Department"), ("tel", "Phone"), ("order_nr", "OrderNumber")])
+@pytest.mark.parametrize("was,now", [("qty", "quantity"), ("cust_id", "customer_id")] + [pytest.param(*p, marks=pytest.mark.full) for p in (
+    ("Amt", "amount"), ("Cust No", "customer_number"), ("desc", "Description"), ("addr", "Address"), ("dept", "Department"), ("tel", "Phone"), ("order_nr", "OrderNumber"))])
 def test_common_short_forms_are_guessed_in_both_directions_when_the_kind_fits(was, now):
     for a, b in ((was, now), (now, was)):
         got = newfile.compare(pd.DataFrame({a: [1, 2], "keep": [1, 2]}), pd.DataFrame({b: [1, 2], "keep": [1, 2]}), "")
@@ -257,6 +257,7 @@ def test_a_step_that_ignores_capitals_does_not_call_a_value_gone_that_is_there_i
     assert all("North" not in v["used"] for v in said)
 
 
+@pytest.mark.full
 def test_a_second_run_on_a_third_file_works_with_the_name_the_steps_use(tmp_path):
     def sheet(name, qty):
         df = pd.DataFrame({"id": [1, 2, 3], qty: [5, 6, 7], "region": ["a", "b", "c"]})
@@ -295,6 +296,7 @@ def _two_sheets(tmp_path, name, one, two):
     return tmp_path / name
 
 
+@pytest.mark.full
 def test_the_same_new_name_can_stand_for_another_column_in_each_sheet(tmp_path):
     first, second = _two_sheets(tmp_path, "a.xlsx", "quantity", "pieces"), _two_sheets(tmp_path, "b.xlsx", "qty", "qty")
     s = Session(cwd=tmp_path, autosave=False)

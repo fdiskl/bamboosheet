@@ -178,7 +178,7 @@ def assert_same_file(a, b):
     assert cells(a) == cells(b)
 
 
-@pytest.mark.parametrize("seed", range(120))
+@pytest.mark.parametrize("seed", [*range(12), *[pytest.param(i, marks=pytest.mark.full) for i in range(12, 120)]])
 def test_random_frames_give_the_same_file(tmp_path, seed):
     df = random_frame(seed, text_formulas=seed % 3 == 0)
     want = reference(tmp_path, df, "old.xlsx")
@@ -188,6 +188,7 @@ def test_random_frames_give_the_same_file(tmp_path, seed):
     assert_same_file(got, want)
 
 
+@pytest.mark.full
 def test_most_random_frames_are_written_quickly(tmp_path):
     done = 0
     for seed in range(120):

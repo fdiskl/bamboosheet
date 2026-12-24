@@ -199,6 +199,7 @@ def test_an_edit_of_one_column_works_out_only_that_one(monkeypatch):
     assert sum(n for n, _ in worked) >= 400
 
 
+@pytest.mark.full
 def test_a_wide_sheet_is_fast(monkeypatch):
     rng = np.random.default_rng(2)
     df = pd.DataFrame(rng.normal(size=(500, 35000)), columns=[f"c{i}" for i in range(35000)])
@@ -313,6 +314,7 @@ def test_rule_correlated_equals_pandas_with_blanks_and_infinite_values():
         assert i in gone or j in gone
 
 
+@pytest.mark.full
 def test_rule_wide_sheet_is_quick_and_remembered():
     rng = np.random.default_rng(1)
     df = pd.DataFrame(rng.normal(size=(500, 2000)), columns=[f"v{i}" for i in range(2000)])

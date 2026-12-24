@@ -10,6 +10,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 import numpy as np  # noqa: E402
 import pandas as pd  # noqa: E402
+import pytest  # noqa: E402
 
 from bamboosheet import rowaxis  # noqa: E402
 
@@ -112,6 +113,7 @@ def test_the_word_must_be_the_whole_cell():
     assert r["x_row"] == 1 and r["name"] == "Distance (m)"
 
 
+@pytest.mark.full
 def test_it_is_fast_on_a_wide_sheet():
     df = fibre(positions=38_654, times=300)
     rowaxis.row_axis(df, [3, 4], NOTES)
@@ -154,6 +156,7 @@ def test_time_like_fixes_day_and_month_from_the_values():
     assert rowaxis.time_like(pd.Series(["2026-01-01 10:00:00", "2026-01-01 10:00:01.5"]))["format"] == "ISO8601"
 
 
+@pytest.mark.full
 def test_time_like_accepts_real_dates_and_is_fast_on_many_times():
     assert rowaxis.time_like(pd.Series(pd.date_range("2026-01-01", periods=3, freq="D")))["time"]
     many = pd.Series(pd.date_range("2026-01-01", periods=200_000, freq="400ms").strftime("%Y-%m-%d %H:%M:%S.%f"))

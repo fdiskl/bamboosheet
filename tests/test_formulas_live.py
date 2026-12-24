@@ -177,6 +177,7 @@ def test_effect_of_every_op(tmp_path):
     json.dumps(out, allow_nan=False)
 
 
+@pytest.mark.full
 def test_effect_is_cheap_on_a_million_rows(tmp_path):
     rng = np.random.default_rng(1)
     n = 1_000_000
@@ -294,6 +295,7 @@ def test_sample_rows_keeps_row_by_row_formulas_live_and_says_what_stops(tmp_path
     assert [c["formula"] for c in out["sheets"][0]["columns"] if c["name"] == "twice"] == ["=age * 2"]
 
 
+@pytest.mark.full
 def test_the_model_steps_run_again_on_a_new_file_and_give_what_the_same_steps_give_there(tmp_path):
     s, f = _model_doc(tmp_path)
     _model_steps(s)

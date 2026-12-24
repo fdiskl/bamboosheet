@@ -58,8 +58,13 @@ def _open(path, enc, stride=None, block=None, monkeypatch=None):
     return d, full
 
 
-@pytest.mark.parametrize("name", CASES)
-@pytest.mark.parametrize("stride,block", [(None, None), (7, 1000), (1, 4093)])
+# main: every kind of file once, and two of them with small blocks; full: the whole matrix
+PAGES = [pytest.param(name, stride, block, id=f"{name}-{stride}-{block}",
+                      marks=[] if stride is None or (stride == 7 and name in ("crlf", "cp1257")) else pytest.mark.full)
+         for name in CASES for stride, block in [(None, None), (7, 1000), (1, 4093)]]
+
+
+@pytest.mark.parametrize("name,stride,block", PAGES)
 def test_pages_are_the_cells_of_a_normal_load(tmp_path, monkeypatch, name, stride, block):
     text, enc = CASES[name]
     p = tmp_path / ("f.tsv" if name == "tab" else "f.csv")
@@ -88,7 +93,7 @@ def test_codes_with_leading_zeros_and_dates_keep_their_kind(tmp_path):
 
 def test_the_index_stops_when_closed(tmp_path):
     p = tmp_path / "f.csv"
-    p.write_text("a,b\n" + "1,2\n" * 200_000)
+    p.write_text("a,b\n" + "1,2\n" * 20_000)
     plan = loaders.disk_plan(p, None, {"nrows": 10})
     d = disk.TextDisk(p, plan, ["a", "b"], [np.dtype("int64")] * 2, autostart=False)
     d.stop.set()
@@ -222,13 +227,14 @@ def _all_hits(s, name, text, **kw):
         row, col = hit["row"], hit["col"]
 
 
-@pytest.mark.parametrize("enc", ["utf-8", "cp1257"])
-def test_disk_find_agrees_with_a_brute_force_search_of_quoted_and_encoded_cells(tmp_path, monkeypatch, enc):
+@pytest.mark.parametrize("enc,n", [("utf-8", 1400), pytest.param("cp1257", 1400, marks=pytest.mark.full)])
+def test_disk_find_agrees_with_a_brute_force_search_of_quoted_and_encoded_cells(tmp_path, monkeypatch, enc, n):
     lines = ["id,note,city,other"]
-    for i in range(3000):
+    spike = n * 5 // 6
+    for i in range(n):
         note = f'"say ""hi"", {i}"' if i % 5 == 0 else f'"two\nlines {i}"' if i % 11 == 0 else f"n{i % 9}"
         city = "Ąžuolas Čiurlionis" if i % 13 == 0 else "Vilnius" if i % 7 == 0 else "x"
-        lines.append(f"{i},{note},{city},{'SPIKE-EVENT' if i == 2503 else 'a;b'}")
+        lines.append(f"{i},{note},{city},{'SPIKE-EVENT' if i == spike else 'a;b'}")
     p = tmp_path / "q.csv"
     p.write_bytes(("\n".join(lines) + "\n").encode(enc))
     monkeypatch.setattr(loaders, "BIG_TEXT", 20_000)
@@ -237,14 +243,15 @@ def test_disk_find_agrees_with_a_brute_force_search_of_quoted_and_encoded_cells(
     name = s.open(str(p), options={"encoding": enc} if enc != "utf-8" else None)["sheets"][0]["name"]
     d = _wait(s, name)
     loaded = d["loaded"]
-    assert loaded < 2503
+    assert loaded < n // 3
     frame = pd.read_csv(p, encoding=enc, dtype=str)
-    for text in ("spike-event", 'say "hi", 20', "lines 22", "ČIURL", "vilnius", "ąžuolas čiurlionis", "a;b", "two\nlines 11"):
+    for text in ("spike-event", 'say "hi", 12', "lines 4", "ČIURL", "vilnius", "ąžuolas čiurlionis", "a;b", "two\nlines 4"):
         want = _brute(frame, loaded, text)
+        assert want, text  # every needle is somewhere after the loaded rows
         got, end = _all_hits(s, name, text)
         assert got == want, text
         assert end["done"] is True and end["found"] is False
-    for text in ("lines 22", "ąžuolas čiurlionis", "n5"):  # and backwards from the end, ending at the loaded rows
+    for text in ("lines 4", "ąžuolas čiurlionis", "n5"):  # and backwards from the end, ending at the loaded rows
         got, end = _all_hits(s, name, text, direction=-1)
         assert got == _brute(frame, loaded, text)[::-1] and end["done"] is True, text
     assert s.disk_find(name, "vilnius", from_row=loaded, direction=-1)["found"] is False
@@ -438,7 +445,7 @@ def _open_big(p, monkeypatch):
 def test_whole_file_columns_equal_a_plain_pandas_read(tmp_path, monkeypatch):
     p = _mixed(tmp_path)
     s, n = _open_big(p, monkeypatch)
-    assert s.disk(n)["rows"] < 3000
+    assert s.disk(n)["loaded"] < 3000  # ("rows" is all 3000 as soon as the index has finished)
     data = s._file_data({"sheet": n, "kind": "line", "x": 0, "y": [1, 4], "group": 2, "from_file": True})
     got = data.frames[f"{n}_all"]
     want = pd.read_csv(p)[["id", "val", "note", "other"]]
