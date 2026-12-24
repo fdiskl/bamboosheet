@@ -11,6 +11,7 @@ import functools
 import ctypes
 import hashlib
 import importlib
+import importlib.metadata
 import io
 import json
 import math
@@ -40,7 +41,7 @@ import numpy as np
 import pandas as pd
 
 from . import complete as completion
-from . import columns as columns_view, disk, grid, live, loaders, memory, reuse, same
+from . import columns as columns_view, disk, editor, grid, live, loaders, memory, reuse, same, xlsxbig
 from .codegen import Generated, OpError, lit
 
 if int(pd.__version__.split(".")[0]) < 3:  # snapshots rely on copy-on-write
@@ -92,6 +93,36 @@ def _drives() -> list[str] | None:
         return list(os.listdrives())
     except AttributeError:  # Python before 3.12
         return [f"{c}:\\" for c in "ABCDEFGHIJKLMNOPQRSTUVWXYZ" if os.path.exists(f"{c}:\\")]
+
+
+def _excel_reads(code: str) -> dict:
+    """{sheet variable: {"sheet": name of the sheet in the file or None, "kw": the literal arguments}} of the `x = pd.read_excel(...)` lines."""
+    out = {}
+    try:
+        tree = ast.parse(code)
+    except SyntaxError:
+        return out
+    for node in tree.body:
+        call = node.value if isinstance(node, ast.Assign) else None
+        if (isinstance(call, ast.Call) and isinstance(call.func, ast.Attribute) and call.func.attr == "read_excel"
+                and len(node.targets) == 1 and isinstance(node.targets[0], ast.Name)):
+            kw = {}
+            for k in call.keywords:
+                if k.arg:
+                    try:
+                        kw[k.arg] = ast.literal_eval(k.value)
+                    except Exception:
+                        kw[k.arg] = None  # such as skiprows=[*range(3)]
+            out[node.targets[0].id] = {"sheet": kw.get("sheet_name"), "kw": kw}
+    return out
+
+
+def _only_part(part: dict | None) -> str | None:
+    """The sentence after a save of a sheet that holds a part of its file."""
+    if not part:
+        return None
+    words = Session._part_words(part)
+    return f"The saved file holds {words}, not the whole file."
 
 
 class Exists(OpError):
@@ -242,6 +273,32 @@ class Doc:
     def with_head(self, head: tuple) -> "Doc":
         """This document with a new head: what comes after the marker stays after it."""
         return self.moved(head + self.steps[self.at:], len(head))
+
+
+class _Edited(NamedTuple):
+    """The script this document belongs to: opened from it, or saved as it next to the data. It is the one the code editor gets."""
+    path: Path
+    data: bytes  # what is in the file, as far as we know; anything else was written by the person
+    doc: Doc  # the document it stands for
+    base: Doc | None = None  # the document last loaded from it: only what was built on that may be written over the file
+    keep: bool = False  # it holds text that is not part of the document (markdown cells, say): never written over
+
+
+def _loses_text(data: bytes, script: str) -> bool:
+    """Would writing `script` over a file that holds `data` drop a line of it? Line breaks, the settings of the view and the usual
+    imports do not count."""
+    def lines(text):
+        found = ("".join(x.split()) for x in text.splitlines())
+        return Counter(x for x in found if x and x != "#%%")
+    def own(text):  # without the settings lines this program writes; a comment that merely starts like one counts
+        return "\n".join(x for x in text.splitlines() if not (_VIEW_LINE.match(x.rstrip()) or _XROW_LINE.match(x.rstrip())))
+    usual = {"".join(x.split()) for x in _IMPORTS.values()}
+    return any(x not in usual for x in lines(own(data.decode("utf-8-sig", "replace"))) - lines(own(script)))
+
+
+def _digest(path: Path) -> bytes:
+    with open(path, "rb") as f:
+        return hashlib.file_digest(f, "sha1").digest()
 
 
 def _registry(steps) -> dict:
@@ -801,7 +858,7 @@ def _plain_label(label: str, tag: str) -> str:
 TYPED_OPS = frozenset({"set_cells", "fill_missing", "replace", "filter"})  # ops that read text the person typed: the locale of the file goes with them
 COUNTED_LABELS = frozenset({"compare", "tidy_names", "drop_missing"})  # ops whose label says how many (see Session._recounted)
 VIEW_LIMIT = 20_000  # characters of JSON per sheet
-_VIEW_LINE = re.compile(r"^# view (\w+) (.*)$")
+_VIEW_LINE = re.compile(r"^# view (\w+) ([{\[].*)$")  # the bracket: "# view the result" is the person's comment
 _XROW_LINE = re.compile(r"^# xrow (\w+) (\d+)$")
 _DROP = object()
 
@@ -1239,6 +1296,8 @@ class Session:
         self._guard = _Guard()
         self.autosave = autosave
         self.title = title
+        self._edited: _Edited | None = None
+        self._wrote: dict[Path, bytes] = {}  # data file written next to a script -> digest of what we put in it
         self.cwd = Path(cwd or os.getcwd()).resolve()
         self.rev = 0
         self.url = None
@@ -1293,7 +1352,7 @@ class Session:
         unsafe = notes and not reuse.harmless(ns, code)
         if unsafe:
             same.part(ns, code)
-        with self._as_script():
+        with self._as_script(), (xlsxbig.lazy_strings() if "read_excel" in code else contextlib.nullcontext()):  # a big sheet's first rows need not all its strings
             try:
                 return _execute(ns, code, render, cwd=self.cwd, guard=self._guard, edit=edit, notes=notes, dark=dark, resize=resize, transparent=transparent, keep=keep)
             except OpError as e:
@@ -1542,14 +1601,16 @@ class Session:
     def _replay(self, steps: tuple) -> tuple[tuple, dict]:
         """Namespace after the steps, running only what is not in a snapshot. Raises naming the failing step."""
         keys = self._keys(steps)
-        i = len(steps)
+        # a script being loaded is run from its start, as `python script.py` would: its files and modules may have changed
+        i = 0 if self._loading else len(steps)
         while i and keys[i] not in self._snaps:
             i -= 1
         ns = self._snaps[keys[i]] if i else self._base
         if i:
             self._snaps.move_to_end(keys[i])
         done, reg = list(steps[:i]), _registry(steps[:i]) if i < len(steps) else {}
-        key, last = keys[i], self._last_runs() if i < len(steps) else {}
+        key, last = keys[i], self._last_runs() if i < len(steps) and not self._loading else {}
+        later: list = []  # snapshots that would replace ones of the document before: only kept when the whole script ran
         for j in range(i, len(steps)):
             step = steps[j]
             if self._exited and self._loading:  # the script said it was finished: keep the rest, switched off
@@ -1571,8 +1632,15 @@ class Session:
             live.extend(reg, step)
             done.append(step)
             key = self._keys((step,), key)[-1]  # by the code it has now: its recalculation lines may have changed
-            self._sure[key] = same.epoch
-            self._put(key, ns, pin=j == 0, cost=time.perf_counter() - began)
+            put = (key, ns, j == 0, time.perf_counter() - began)
+            if self._loading and key in self._snaps:
+                later.append(put)
+            else:
+                self._sure[key] = same.epoch
+                self._put(*put)
+        for put in later:
+            self._sure[put[0]] = same.epoch
+            self._put(*put)
         return tuple(done), ns
 
     def _replay_changed(self, steps: tuple, i: int, removed: bool = False, new_file: bool = False) -> tuple[tuple, dict]:
@@ -1639,8 +1707,9 @@ class Session:
         saves = tuple(replace(v, code=_follow_code(v.code, seq)) for v in new.saves)
         return replace(new, charts=tuple(chart(c) for c in new.charts), saves=saves)
 
-    def _commit(self, doc: Doc, ns: dict, select: str | None = None, notice: str | None = None) -> dict:
-        doc = self._follow_renames(self._doc, doc, ns)
+    def _commit(self, doc: Doc, ns: dict, select: str | None = None, notice: str | None = None, follow: bool = True) -> dict:
+        if follow:
+            doc = self._follow_renames(self._doc, doc, ns)
         gone = self._hist[self._pos + 1: self._pos + 1 + KEEP_SNAPSHOTS]
         if gone:  # the undone changes cannot be redone any more: free what was kept for them
             keep = {self._pin}.union(*(self._keys(d.steps) for d in (*self._hist[max(0, self._pos - 5): self._pos + 1], doc)))
@@ -2619,7 +2688,7 @@ class Session:
         if not force:
             self._fits(p, options.get("columns"), options.get("nrows"))  # taking the limit off a file must be asked about as well
         report: dict = {}
-        g = loaders.open_code(p, _frames(before), self.cwd, report, again=True, **options)[0]
+        g = self._reading(p, lambda: loaders.open_code(p, _frames(before), self.cwd, report, again=True, **options))[0]
         self._ambiguous = report.get("ambiguous_dates", [])
         g = replace(g, notice=_import_notice(report))
         made = list(dict.fromkeys(n.id for s in ast.parse(g.code).body if isinstance(s, ast.Assign) for n in s.targets
@@ -3209,7 +3278,7 @@ class Session:
         rel = loaders.shown(p, self.cwd)
         return ((rel, str(p)),) if rel != str(p) else ()
 
-    def save_data(self, sheet: str, path: str, overwrite: bool = False, options: dict | None = None) -> dict:
+    def save_data(self, sheet: str, path: str, overwrite: bool = False, options: dict | None = None, confirm_part: bool = False) -> dict:
         with self._lock:
             self._at_end()
             df, p = self._frame(sheet), self._path(path)
@@ -3218,6 +3287,9 @@ class Session:
                 raise OpError(f"{p.name} is a folder. Add a file name.")
             if not p.parent.is_dir():
                 raise OpError(f"The folder {p.parent} does not exist.")
+            part = self._file_part(sheet)
+            if part and not confirm_part:
+                self._ask_part(part, p)
             if p.exists() and not overwrite:
                 raise Exists(f"{p.name} already exists.")
             if p.suffix.lower() == ".xlsx" and (len(df) + 1 > XLSX_ROWS or df.shape[1] + (not loaders.row_numbers_only(df)) > XLSX_COLS):
@@ -3226,7 +3298,21 @@ class Session:
             self._write_safely(df, p, code, ours=True)
             doc = self._doc
             return self._commit(replace(doc, saves=doc.saves + (Save(f"Save {sheet} to {p.name}", code, self._paths(p)),)), self._ns,
-                                notice=loaders.save_notice(df, p.suffix.lower()))
+                                notice=" ".join(x for x in (loaders.save_notice(df, p.suffix.lower()), _only_part(part)) if x) or None)
+
+    def _ask_part(self, part: dict, target: Path):
+        """A sheet that holds only a part of its file is saved only when that was said first (and said again, more strongly, when the
+        file to write is the file the part came from: it would be replaced by the part)."""
+        words = self._part_words(part)
+        try:
+            same = target.exists() and part["path"].exists() and os.path.samefile(target, part["path"])
+        except OSError:
+            same = False
+        if same:
+            raise Large(f"Saving here would replace {part['name']} itself with {words}. The rest of the file would be lost. "
+                        "Choose another name, or load all rows first.", part=True, replace_source=True, loaded=part["loaded"], total=part["total"])
+        raise Large(f"This sheet holds {words}. Only these rows are saved. Load all rows first to save the whole file.",
+                    part=True, replace_source=False, loaded=part["loaded"], total=part["total"])
 
     def export_xlsx(self, path: str, overwrite: bool = False, sheets: list | None = None, charts: str = "excel", steps: bool = True,
                     summary: bool = False, split: bool = False) -> dict:
@@ -3791,15 +3877,15 @@ class Session:
             doc = self._doc if not replace_doc else Doc()
             frames = {} if replace_doc else _frames(self._ns)
             report: dict = {}
-            gens = loaders.open_code(p, frames, self.cwd, report, **opts,
-                                     again=any(lit(loaders.shown(Path(p), self.cwd)) in x.code for x in self._doc.steps))
+            gens = self._reading(p, lambda: loaders.open_code(p, frames, self.cwd, report, **opts,
+                                                              again=any(lit(loaders.shown(Path(p), self.cwd)) in x.code for x in self._doc.steps)))
             base = _new_ns()
             settings = {"path": str(p), "options": copy.deepcopy(opts)}  # what the load step is made from: Edit opens the window with it
             steps, ns = self._apply(gens, doc.head, base if replace_doc else self._ns, "open", None, settings, paths=self._paths(p))
             if replace_doc:
                 self.title = p.name
                 self._forget_modules()
-                self._script, self._base = None, base
+                self._script, self._base, self._edited = None, base, None
             out = self._commit(doc.with_head(steps), ns, gens[0].select, _import_notice(report))
             out["ambiguous_dates"] = report.get("ambiguous_dates", [])
             return out
@@ -3819,6 +3905,9 @@ class Session:
         params = step.info.params
         opts = params.get("options") or {}
         p = Path(str(params.get("path") or ""))
+        if p.suffix.lower() == ".xlsx":
+            return ("An Excel file cannot be looked at from disk, only loaded. Load all rows, or save the data as Parquet or CSV to scroll "
+                    "through it without loading it.")
         if p.suffix.lower() not in (*loaders.TEXT, ".parquet", ".feather"):
             return "Only text, parquet and feather files can be looked at from disk."
         if opts.get("rows") or opts.get("every") or opts.get("where") or opts.get("drop"):
@@ -3903,6 +3992,12 @@ class Session:
         `rows` is the best figure (a guess while the index is still running), `rows_known` the rows counted so far."""
         with self._lock:
             src = self._disk_source(sheet)
+            excel = self._excel_sheet(sheet)
+            part = self._file_part(sheet) if excel else None
+            if excel and part is None:
+                return {"available": False, "whole": True, "why": "The whole sheet is loaded."}
+            if part:
+                return self._excel_disk(part)
         if isinstance(src, str):
             return {"available": False, "why": src}
         try:
@@ -3919,6 +4014,28 @@ class Session:
             out["why"] = "The file has changed on disk since it was opened. Open it again to see the new rows."
         return out
 
+    def _excel_sheet(self, sheet) -> bool:
+        """Was this sheet read from an Excel file by an open step?"""
+        return any(s.info and s.info.op == "open" and not s.off and isinstance(s.info.params, dict)
+                   and str(s.info.params.get("path") or "").lower().endswith(".xlsx") and sheet in _excel_reads(s.code) for s in self._doc.head)
+
+    def _excel_disk(self, part: dict) -> dict:
+        """The answer of `disk` for a sheet that holds a part of an Excel file. Such a file cannot be scrolled through from disk:
+        `kind: "excel"` tells the page to say how much is loaded and to offer loading, not to extend the grid."""
+        p, found = part["path"], xlsxbig.facts(part["path"]) or {}
+        read = part["read"]
+        name = read["sheet"] if isinstance(read["sheet"], str) else next(iter(found), None)
+        counted = part["chosen"] or self._excel_counted(p, read)   # asked first: a count that ends in between is then seen only by the next answer
+        total = self._excel_total(p, read) if not part["chosen"] else None  # starts the count, which the page asks about again
+        info = found.get(name)
+        out = {"available": True, "kind": "excel", "path": str(p), "bytes": p.stat().st_size, "loaded": part["loaded"],
+               "rows": total, "rows_known": part["loaded"], "done": counted, "chosen": part["chosen"],
+               "touched": part["touched"], "first": part["first"], "estimate_gb": None, "changed": False,
+               "seconds": round(info.seconds(), 1) if info else None}
+        if total is not None and total <= part["loaded"] and not part["touched"] and not part["chosen"]:
+            return {"available": False, "whole": True, "why": "The whole sheet is loaded."}
+        return out
+
     def disk_rows(self, sheet: str, start: int, stop: int, c0: int | None = None, c1: int | None = None) -> dict:
         """Rows start..stop-1 of the file, the same cells as `rows`, read from disk (only the columns c0..c1)."""
         d, loaded = self._disk(sheet)
@@ -3932,6 +4049,9 @@ class Session:
     def _open_step(self, sheet: str) -> tuple:
         """(the load step that made `sheet`, its path, its options)."""
         made = [s for s in self._doc.steps if s.info and s.info.op == "open" and s.info.made == sheet and not s.off]
+        if not made:  # a sheet of a workbook that is not the one shown first
+            made = [s for s in self._doc.steps if s.info and s.info.op == "open" and not s.off and isinstance(s.info.params, dict)
+                    and str(s.info.params.get("path") or "").lower().endswith(".xlsx") and sheet in _excel_reads(s.code)]
         if len(made) != 1 or not isinstance(made[0].info.params, dict):
             raise OpError("This sheet was not opened from a file in one piece of settings, so there is nothing to choose.")
         params = made[0].info.params
@@ -3945,8 +4065,8 @@ class Session:
         would take {rows, estimate_gb (the most memory it takes while reading), result_gb (what stays), total_rows, free_gb, seconds, exact, fits}."""
         with self._lock:
             step, p, opts = self._open_step(sheet)
-            if p.suffix.lower() not in (*loaders.TEXT, ".parquet", ".feather"):
-                raise OpError("Only text, parquet and feather files can be loaded in parts.")
+            if p.suffix.lower() not in (*loaders.TEXT, ".parquet", ".feather", ".xlsx"):
+                raise OpError("Only text, parquet, feather and Excel files can be loaded in parts.")
             if columns is not None and not (isinstance(columns, list) and columns and all_str(columns)):
                 raise OpError("Choose at least one column to load.")
             if keep_rows is not None and (isinstance(keep_rows, bool) or not isinstance(keep_rows, int) or keep_rows < 0):
@@ -3960,7 +4080,7 @@ class Session:
                 new["columns"] = opts["columns"]
             sel = {k: v for k, v in (rows or {}).items() if v is not None}
             if not all:
-                if not sel and not keep_rows and not rows:
+                if not sel and not keep_rows and not rows and columns is None:
                     raise OpError("Say what to load: all, rows or columns.")
                 plain = not sel.get("every", 1) > 1 and not sel.get("where") and not sel.get("from")
                 if plain and sel.get("to"):
@@ -3985,6 +4105,8 @@ class Session:
         d = self._disks_for(p)
         if d is not None and d.done:
             total = d.n
+        if p.suffix.lower() == ".xlsx":  # the rows of the first sheet, once they have been counted in the file
+            total = self._excel_total(p, {"sheet": None, "kw": {}})
         count = total
         exact = not sel.get("where")
         if opts.get("nrows"):
@@ -3997,6 +4119,11 @@ class Session:
         need, peak = est.need(opts.get("columns"), rows_read), est.peak(opts.get("columns"), rows_read)
         reads = min(1.0, (int(sel["to"]) / total) if sel.get("to") and total else 1.0)
         seconds = round(p.stat().st_size * reads / disk.rate(len(est.columns or []) > 500), 1)
+        if p.suffix.lower() == ".xlsx":  # Excel is read at about 13 MB of sheet text a second, whatever the disk
+            sheets = xlsxbig.facts(p) or {}
+            first = next(iter(sheets.values()), None)
+            if first is not None:
+                seconds = round(first.seconds() * (min(1.0, count / total) if total and count else 1.0), 1)
         return {"rows": count if exact else None, "total_rows": total, "estimate_gb": peak / gb, "result_gb": need / gb,
                 "free_gb": free / gb if free else None, "seconds": seconds, "exact": exact, "fits": not free or peak <= OPEN_SHARE * free}
 
@@ -4077,12 +4204,104 @@ class Session:
             hits = [j for j in hits if (j > after if step == 1 else j < after)]
         return (hits[0] if step == 1 else hits[-1]) if hits else None
 
+    def _reading(self, p: Path, read):
+        """Look at the settings of a file (`read` does it). An Excel sheet is looked at by reading some thousands of its rows, which takes
+        seconds for a big one: that can be stopped as well."""
+        if p.suffix.lower() != ".xlsx":
+            return read()
+        return self._guard.run(read)
+
+    def _file_part(self, sheet) -> dict | None:
+        """When `sheet` holds only a part of the file it was read from: {kind, path, name, first, chosen, loaded, touched, total, exact}.
+        `first`: rows asked for from the top, `chosen`: rows picked in another way, `loaded`: rows in the sheet now, `touched`: other steps
+        have worked on the sheet since, `total`: rows of the file as far as it is known from the file (None while it is not), `exact`:
+        it was counted. None for a sheet that holds its whole file (or did not come from one). Reads nothing."""
+        df = self._ns.get(sheet) if isinstance(sheet, str) else None
+        if not isinstance(df, pd.DataFrame):
+            return None
+        head = [s for s in self._doc.head if not s.off]
+        for st in head:
+            if not (st.info and st.info.op == "open" and isinstance(st.info.params, dict)):
+                continue
+            opts = st.info.params.get("options") or {}
+            p = Path(str(st.info.params.get("path") or ""))
+            ext = p.suffix.lower()
+            read = None
+            if ext == ".xlsx":
+                read = _excel_reads(st.code).get(sheet)
+                if not read:
+                    continue
+            elif not (st.info.made == sheet and ext in (*loaders.TEXT, ".parquet", ".feather")):
+                continue
+            first, chosen = opts.get("nrows"), bool(opts.get("rows") or opts.get("keep_rows"))
+            if not first and not chosen:
+                return None
+            mark = re.compile(rf"(?<![\w]){re.escape(sheet)}(?![\w])")
+            touched = any(o is not st and (o.info and o.info.sheet == sheet or mark.search(o.code)) for o in head)
+            if first and not chosen and not touched and len(df) < int(first):
+                return None  # the file had fewer rows than were asked for
+            total, exact = None, False
+            if ext == ".xlsx":
+                total = self._excel_total(p, read, start=False)  # found in the file, but "about": blank rows and formulas may make it differ
+            else:
+                have = self._disks.get(sheet)
+                if have:
+                    try:
+                        total, exact = (int(have[1].n), True) if have[1].done else (int(have[1].rows_estimate()), False)
+                    except Exception:
+                        total = None
+            if first and not chosen and total is not None and total <= int(first) and (exact or ext == ".xlsx"):
+                return None
+            return {"kind": "excel" if ext == ".xlsx" else "text" if ext in loaders.TEXT else "parquet", "path": p, "name": p.name, "first": int(first or 0),
+                    "chosen": chosen, "loaded": len(df), "touched": touched, "total": total or None, "exact": exact, "read": read}
+        return None
+
+    @staticmethod
+    def _excel_counted(p: Path, read: dict) -> bool:
+        """The count of a sheet's rows has ended, with a number or without (then the page stops asking and says "more rows")."""
+        found = xlsxbig.facts(p) or {}
+        name = read["sheet"] if isinstance(read["sheet"], str) else next(iter(found), None)
+        return name not in found or xlsxbig.last_row(p, found[name].part, False)["done"]
+
+    def _excel_total(self, p: Path, read: dict, start: bool = True) -> int | None:
+        """Rows a sheet of an Excel file has below its header, counted in the file (in the background, asked again later); else None."""
+        found = xlsxbig.facts(p) or {}
+        name = read["sheet"] if isinstance(read["sheet"], str) else next(iter(found), None)
+        if name not in found:
+            return None
+        got = xlsxbig.last_row(p, found[name].part, start)
+        if not got["done"] or got["row"] is None:
+            return None
+        skip = read["kw"].get("skiprows")
+        skip = skip if isinstance(skip, int) else len(skip) if isinstance(skip, list) else 0
+        return max(0, got["row"] - skip - (0 if "header" in read["kw"] and read["kw"]["header"] is None else 1))
+
+    @staticmethod
+    def _part_words(part: dict, about: bool = True) -> str:
+        """What a sheet holds of its file, as words that follow "holds", "with" or "is": 'only the first 20,000 of about 1,000,000 rows of data.xlsx'."""
+        n, name, total = part["loaded"], part["name"], part["total"]
+        count = f"{'' if part['exact'] else 'about '}{total:,}" if total else None
+        if part["chosen"]:
+            return f"only some of the rows of {name}, chosen when it was opened"
+        if part["touched"]:
+            first = part["first"]
+            return (f"the result of steps on only the first {first:,} rows of {name}" +
+                    (f" (the file has {count} rows)" if total and total > first else " (the file has more rows)"))
+        if total and total > n:
+            return f"only the first {n:,} of {count} rows of {name}"
+        return f"only the first {n:,} rows of {name} (the file has more rows)"
+
     def _first_rows(self, p: Path, opts: dict) -> int | None:
         """How many rows to load first when the file is big, else None."""
         ext = p.suffix.lower()
         try:
             if loaders.is_big_text(p):
                 return loaders.first_rows(p, options=opts)
+            if ext == ".xlsx":  # decided from the zip's table and the sheet's own size tag: nothing is read
+                wanted = opts.get("sheets")
+                found = {n: x for n, x in (xlsxbig.facts(p) or {}).items() if not wanted or n in wanted}
+                big = [x for x in found.values() if x.big]
+                return min(x.first_rows() for x in big) if big else None
             if ext in (".parquet", ".feather") and p.stat().st_size > (64 << 20):
                 est = loaders.estimate(p)
                 free = memory.available()
@@ -4127,11 +4346,13 @@ class Session:
                         sizes_gb=[est.columns[c] / gb for c in names], rows=est.rows,
                         estimate_gb=need / gb, free_gb=free / gb)
 
-    def load_script(self, path, folder: Path | None = None, origin: Path | bool | None = None, split: bool = False) -> dict:
-        """Replace the document with a script. Nothing changes if one of its steps fails."""
+    def load_script(self, path, folder: Path | None = None, origin: Path | bool | None = None, split: bool = False, reuse: Doc | None = None) -> dict:
+        """Replace the document with a script. Nothing changes if one of its steps fails. Steps and charts whose code is the same in
+        `reuse` stay what they are there, with their settings."""
         with self._lock:
             p = self._path(path)
             try:
+                data = p.read_bytes()
                 text = p.read_text(encoding="utf-8-sig")
             except (OSError, UnicodeDecodeError) as e:
                 raise OpError(f"Cannot read {p.name}: {e.strerror if isinstance(e, OSError) else 'it is not UTF-8 text'}.") from None
@@ -4154,7 +4375,17 @@ class Session:
             self._base, self._mods_before, self._grab, self._exited = _new_ns(self._script), set(sys.modules), [], False
             self._loading = True
             try:
-                steps, ns = self._replay(tuple(Step(self._id(), label, code, off=k in offs) for k, (label, code) in enumerate(steps)))
+                known = list(reuse.steps) if reuse else []
+                new = []
+                for k, (label, code) in enumerate(steps):
+                    was_step = next((s for s in known if _clean(s.code) == code), None)
+                    if was_step:
+                        known.remove(was_step)
+                        same_label = _one_line(_plain_label(was_step.label, "[off] " if was_step.off else "")) == label
+                        new.append(replace(was_step, off=k in offs, label=was_step.label if same_label else label))
+                    else:
+                        new.append(Step(self._id(), label, code, off=k in offs))
+                steps, ns = self._replay(tuple(new))
             except BaseException:
                 self._forget_modules()
                 self.cwd, (self._script, self._base, self._mods_before, self._grab) = old, was
@@ -4164,7 +4395,11 @@ class Session:
             exited, self._exited = self._exited, False
             drawn, self._grab = self._grab, None
             figures = self._figure_charts(drawn)
-            doc = Doc(steps, tuple(Chart(self._id(), label, code) for label, code in charts) + figures, tuple(Save(*s) for s in saves))
+            drawn_before = {_clean(c.code): c for c in reuse.charts} if reuse else {}
+            pictures = tuple(drawn_before.pop(code, None) or Chart(self._id(), label, code) for label, code in charts)
+            doc = Doc(steps, pictures + figures, tuple(Save(*s) for s in saves))
+            self._edited = None
+            own = reuse is not None or (folder is None and origin is None and p.suffix.lower() == ".py")  # not a copy of the script
             self.title = p.name
             self._saved = doc
             self._views = {k: v for k, v in views.items() if k in _frames(ns)}
@@ -4175,7 +4410,10 @@ class Session:
                           "its table and keep it in a variable at the end of the script, for example df = main().")
             if exited:
                 notice = "The script ended with exit(), so the steps after that point were not run. They are kept, switched off."
-            return self._commit(doc, ns, next(iter(_frames(ns)), None), notice)
+            out = self._commit(doc, ns, next(iter(_frames(ns)), None), notice, follow=reuse is None)
+            if own:  # saved again while it was loading: the next editor_check sees it
+                self._edited = _Edited(p, data, self._doc, self._doc, _loses_text(data, self.script()))
+            return out
 
     def _recalculated(self) -> dict:
         """After a recovery of a document that had steps after its marker: their recalculation lines may lack formulas that
@@ -4379,6 +4617,10 @@ class Session:
         out = self._find_loaded(sheet, text, row, col, direction)
         with self._lock:
             src = self._disk_source(sheet) if isinstance(sheet, str) else "no sheet"
+        with self._lock:
+            part = self._file_part(sheet) if self._excel_sheet(sheet) else None
+        if part and str(text) and not part["chosen"]:
+            out["partial"] = {"searched": part["loaded"], "rows": part["total"], "from_disk": False, "kind": "excel"}
         if not isinstance(src, str) and str(text):
             try:
                 d, loaded = self._disk(sheet, start=False)
@@ -4637,21 +4879,106 @@ class Session:
             raise OpError("Export as py or ipynb.")
         return {"text": self.script(folder=folder, loads=loads), "filename": f"{stem}.py"}
 
-    def save_script(self, path: str, overwrite: bool = False, with_data: bool = False) -> dict:
+    def save_script(self, path: str, overwrite: bool = False, with_data: bool = False, keep_data: bool = False) -> dict:
         """Write the script. With `with_data`, the frames passed in from Python are saved next to it (parquet, or pickle for
-        what parquet cannot hold) and loaded by their cell, so the script runs on its own."""
+        what parquet cannot hold) and loaded by their cell, so the script runs on its own. `keep_data`: with `overwrite`, still
+        refuse to replace a data file that is not as we wrote it."""
         with self._lock:
             p = self._path(path)
             if p.is_dir() or not p.parent.is_dir():
                 raise OpError(f"{p.name} is a folder." if p.is_dir() else f"The folder {p.parent} does not exist.")
             if p.exists() and not overwrite:
                 raise Exists(f"{p.name} already exists.")
-            loads, files = ({}, []) if not with_data else self._data_files(p, overwrite)
+            loads, files = ({}, []) if not with_data else self._data_files(p, overwrite, keep_data)
             text = self.export("ipynb" if p.suffix.lower() == ".ipynb" else "py", p.parent, loads)["text"]
             p.write_text(text, encoding="utf-8", newline="\n")  # \n on every system
             self._saved = self._doc
+            if p.suffix.lower() == ".py" and p.parent.resolve() == self.cwd:  # elsewhere its paths are not the ones of the document
+                was = self._edited
+                self._edited = _Edited(p, text.encode(), self._doc, was.base if was and was.path == p else None)
             note = self._relative_names(p)
             return {"path": str(p), **({"data": [str(f) for f in files]} if with_data else {}), **({"notice": note} if note else {})}
+
+    def _save_for_editor(self) -> dict:
+        """Write the script next to the data, never over a file that is not ours or that was changed since we wrote it."""
+        title = Path(self.title).stem
+        if title == "bamboosheet":  # no name of its own: the first file that was opened gives one
+            title = next((Path(paths[0][1]).stem for s in self._doc.steps if s.info and (paths := s.info.paths)), "analysis")
+        stem = re.sub(r"[^\w-]+", "_", title).strip("_") or "analysis"
+        if stem.lower() in sys.stdlib_module_names or stem.lower() in importlib.metadata.packages_distributions():
+            stem += "_analysis"  # a pandas.py or statistics.py next to a script breaks the imports of the script
+        old, data = self._edited, self._as_edited()
+        kept, n = old.path.name if old and data is not None else None, 1
+        if old and data is not None:
+            if _signature(old.doc) == _signature(self._doc):
+                return {"path": str(old.path)}  # nothing new here: the file stays as it is, also with changes that were not loaded yet
+            if data == old.data and not old.keep and (old.base is None or any(d is old.base for d in self._hist[: self._pos + 1])):
+                try:
+                    return self.save_script(str(old.path), overwrite=True, with_data=True, keep_data=True)
+                except Exists as e:  # a data file was changed, or is the person's own: all goes under a new name
+                    kept = e.file
+        same = None if any(s.id in self._inputs for s in self._doc.steps) else self.export("py", self.cwd)["text"].encode()
+        while True:
+            p = self.cwd / f"{stem}{'' if n == 1 else f'_{n}'}.py"
+            if p.is_dir() or (p.is_file() and not os.access(p, os.R_OK)):  # taken, and not to be looked into
+                kept, n = kept or p.name, n + 1
+                continue
+            if same and p.is_file() and p.read_bytes() == same:  # saved from the same work before, in another session
+                self._edited = _Edited(p, same, self._doc)
+                return {"path": str(p)}
+            try:
+                return {**self.save_script(str(p), with_data=True), **({"kept": kept} if kept else {})}
+            except Exists:
+                kept, n = kept or p.name, n + 1
+
+    def open_editor(self) -> dict:
+        """Save the script next to the data and open it in a code editor. The script is kept when no editor can be opened."""
+        with self._lock:
+            try:
+                out = self._save_for_editor()
+            except OSError as e:
+                raise OpError(f"The script could not be saved in {self.cwd}: {e.strerror or e}.") from None
+            p = Path(out["path"])
+        name = problem = None
+        try:
+            found = editor.find()
+            if found:
+                editor.launch(*found, p)
+                name = found[1]
+            else:
+                problem = "No code editor was found. Open the file yourself, or set BAMBOOSHEET_EDITOR to the command of your editor."
+        except OpError as e:
+            problem = str(e)
+        return {**out, "editor": name, "problem": problem}
+
+    def _as_edited(self) -> bytes | None:
+        """What is in the script of the code editor now; None when it cannot be read (an editor may replace the file as it saves)."""
+        try:
+            return self._edited.path.read_bytes() if self._edited else None
+        except OSError:
+            return None
+
+    def editor_check(self) -> dict:
+        """Was the script changed in the code editor? Asked often, so it does not wait for a step that is running."""
+        old, data = self._edited, self._as_edited()
+        if old is None:
+            return {"name": None, "changed": False}
+        if data is None or data == old.data or not data.strip():  # empty: most likely in the middle of being saved
+            return {"name": old.path.name, "changed": False}
+        return {"name": old.path.name, "changed": True, "version": hashlib.sha1(data).hexdigest(),
+                "newer": _signature(old.doc) != _signature(self._doc)}  # steps were changed here too: loading replaces them
+
+    def editor_reload(self) -> dict:
+        """Load the script as it was saved in the code editor. One undo brings back the document from before."""
+        with self._lock:
+            old, data = self._edited, self._as_edited()
+            if old is None:
+                raise OpError("No script is open in a code editor.")
+            if data is None:
+                raise OpError(f"Cannot read {old.path.name}.")
+            if not data.strip():
+                raise OpError(f"{old.path.name} is empty, so nothing was loaded.")
+            return self.load_script(old.path, reuse=self._doc)
 
     def _relative_names(self, p: Path) -> str | None:
         """A sentence when hand-written code reads or writes files by relative name and the script now lives in another folder."""
@@ -4698,8 +5025,9 @@ class Session:
         except (AssertionError, TypeError, ValueError):
             return False
 
-    def _data_files(self, script: Path, overwrite: bool) -> tuple[dict, list]:
-        """Write the data passed in from Python. Returns (step id -> code that loads its frames, files written)."""
+    def _data_files(self, script: Path, overwrite: bool, keep_data: bool = False) -> tuple[dict, list]:
+        """Write the data passed in from Python. Returns (step id -> code that loads its frames, files written). All are made
+        under other names first, so a frame that cannot be saved leaves the files there were."""
         todo, taken = [], set()
         for s in self._doc.steps:
             for name, df in self._inputs.get(s.id, {}).items():
@@ -4711,23 +5039,41 @@ class Session:
                     if (script.parent / (stem + ext)).exists() and not overwrite:
                         raise Exists(f"{stem + ext} already exists.")
                 todo.append((s.id, name, df, script.parent / stem))
-        loads, written = {}, []
-        for sid, name, df, base in todo:
-            try:
-                target = base.with_name(base.name + ".parquet")
+        made, loads, written = [], {}, []  # made: (step id, name, file under another name, file)
+        try:
+            for sid, name, df, base in todo:
+                tmp = base.with_name(f".{base.name}.{os.getpid()}.parquet")
                 try:
-                    df.to_parquet(target)
-                    if not self._same_frame(df, pd.read_parquet(target)):
-                        raise ValueError("parquet changes the data")
-                except Exception:  # complex numbers, mixed kinds, Arrow lists, other dtypes: parquet cannot keep them exactly
-                    target.unlink(missing_ok=True)
-                    target = base.with_name(base.name + ".pkl")
-                    df.to_pickle(target)
-            except Exception as e:
-                for f in written:
-                    f.unlink(missing_ok=True)
-                raise OpError(f"Could not save the data of {name}: {e}") from None
-            written.append(target)
-            shown = loaders.shown(target, self.cwd) if script.parent.resolve() == self.cwd.resolve() else str(target)
-            loads.setdefault(sid, []).append(f"{name} = pd.read_{"pickle" if target.suffix == ".pkl" else "parquet"}({lit(shown)})")
+                    try:
+                        df.to_parquet(tmp)
+                        if not self._same_frame(df, pd.read_parquet(tmp)):
+                            raise ValueError("parquet changes the data")
+                        made.append((sid, name, tmp, base.with_name(base.name + ".parquet")))
+                    except Exception:  # complex numbers, mixed kinds, Arrow lists, other dtypes: parquet cannot keep them exactly
+                        tmp.unlink(missing_ok=True)
+                        tmp = tmp.with_suffix(".pkl")
+                        made.append((sid, name, tmp, base.with_name(base.name + ".pkl")))
+                        df.to_pickle(tmp)
+                except Exception as e:
+                    raise OpError(f"Could not save the data of {name}: {e}") from None
+            for _, _, tmp, target in made:
+                if keep_data and target.exists() and not (target.is_file() and os.access(target, os.R_OK)
+                                                           and _digest(target) in (self._wrote.get(target), _digest(tmp))):
+                    e = Exists(f"{target.name} was changed, so it was not written over.")
+                    e.file = target.name
+                    raise e
+            for sid, name, tmp, target in made:
+                try:
+                    digest = _digest(tmp)
+                    if not target.exists() or _digest(target) != digest:
+                        os.replace(tmp, target.resolve() if target.is_symlink() else target)
+                except OSError as e:
+                    raise OpError(f"Could not save the data of {name}: {e.strerror or e}") from None
+                self._wrote[target] = digest
+                written.append(target)
+                shown = loaders.shown(target, self.cwd) if script.parent.resolve() == self.cwd.resolve() else str(target)
+                loads.setdefault(sid, []).append(f"{name} = pd.read_{"pickle" if target.suffix == ".pkl" else "parquet"}({lit(shown)})")
+        finally:
+            for _, _, tmp, _ in made:
+                tmp.unlink(missing_ok=True)
         return {k: "\n".join(v) for k, v in loads.items()}, written

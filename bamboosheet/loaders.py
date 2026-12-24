@@ -17,6 +17,7 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
+from . import xlsxbig
 from .codegen import Generated, OpError, lit, unique_name
 
 EXTENSIONS = (".csv", ".tsv", ".txt", ".xlsx", ".xls", ".json", ".parquet", ".feather")
@@ -960,7 +961,7 @@ def _for_sheet(opts, sheet: str) -> dict:
 
 def _excel(p: Path, name: str, taken: set, shown_path: str, opts, report: dict | None = None) -> tuple[str, list[str]]:
     args, after, ambiguous = {}, {}, {}
-    with pd.ExcelFile(p) as book:
+    with xlsxbig.lazy_strings(), pd.ExcelFile(p) as book:
         sheets = list(book.sheet_names)
         wanted = opts.get("sheets")
         if wanted and not set(wanted) <= set(sheets):
@@ -1029,6 +1030,7 @@ def _sheet_settings(book, s: str, opts) -> tuple[dict, list, dict] | None:
     args.update(missing)
     if opts.get("nrows"):
         args["nrows"] = int(opts["nrows"])
+    _excel_rows(opts, args, skip, bool(header), rows)
     after, ambiguous = [], []
     for c in sample.columns:  # cells that are true/false with some blank: read_excel would make 1.0, 0.0 and blank of them
         if c not in chosen and c not in codes and sample[c].isna().any() and pd.api.types.infer_dtype(sample[c], skipna=True) == "boolean":
@@ -1040,6 +1042,34 @@ def _sheet_settings(book, s: str, opts) -> tuple[dict, list, dict] | None:
         elif kind == "date" and not pd.api.types.is_datetime64_any_dtype(inferred):
             after.append((c, _date_kind(sample[c][sample[c].map(lambda v: isinstance(v, str))], opts.get("day_first"), ambiguous, c)))
     return args, after, {"skip": skip, "header": bool(header), "columns": names, "top": top, "ambiguous": ambiguous}
+
+
+def _excel_rows(opts, args: dict, skip: int, header: bool, rows):
+    """Rows from-to of a sheet (`rows` and `keep_rows` of the options) as skiprows and nrows, like a plain range of a text file. Every nth
+    row and rows by a value are for text files: an Excel file has to be read whole to find them, so that is left to Filter."""
+    sel, keep = opts.get("rows"), opts.get("keep_rows")
+    if not sel and not keep:
+        return
+    if not isinstance(sel, dict) and sel is not None:
+        raise OpError("The rows to load must be given as from and to.")
+    sel = sel or {}
+    if int(sel.get("every") or 1) > 1 or sel.get("where"):
+        raise OpError("Every nth row, or the rows where a column has a value, can be chosen for text and Parquet files. "
+                      "In an Excel file load the rows you need (or all of them), then use Filter.")
+    try:
+        lo, keep = int(sel.get("from") or 0), int(keep or 0)
+        hi = int(sel["to"]) if sel.get("to") is not None else None
+    except (TypeError, ValueError):
+        raise OpError("The rows to load must be whole numbers.") from None
+    if lo < 0 or keep < 0 or (hi is not None and hi <= lo):
+        raise OpError('The rows must go from 0 up, and "to" must be above "from".')
+    extra = list(range(skip + header + keep, skip + header + lo)) if lo > keep else []
+    if extra:
+        args["skiprows"] = (list(range(rows)) if isinstance(rows, int) else list(rows)) + extra
+    if hi is not None:
+        args["nrows"] = keep + hi - lo if lo > keep else hi
+    else:
+        args.pop("nrows", None)
 
 
 def import_preview(path, cwd=None, options=None) -> dict:
@@ -1082,7 +1112,7 @@ def import_preview(path, cwd=None, options=None) -> dict:
             out["options"] = {**opts, **{k: facts[k] for k in ("encoding", "sep", "skip", "header", "decimal", "thousands")}}
             code = "\n".join([_call(f"{_name_of(p, opts)} = pd.read_csv({lit(shown(p, cwd))}", args), *_after_code(_name_of(p, opts), after)])
         else:
-            with pd.ExcelFile(p) as book:
+            with xlsxbig.lazy_strings(), pd.ExcelFile(p) as book:
                 sheets = list(book.sheet_names)
                 out["sheets"] = sheets
                 if opts.get("sheet") is not None and opts["sheet"] not in sheets:

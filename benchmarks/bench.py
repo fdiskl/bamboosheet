@@ -312,6 +312,11 @@ def waits(only: str | None) -> dict:
         pd.read_csv(t20, nrows=50_000).to_excel(xf, index=False)
     if xf.exists():
         timed("open xlsx 50k x 20", lambda: Session(cwd=DATA).open(str(xf)), times=2)
+    xb = DATA / "t20_200000.xlsx"  # a big sheet: only its first rows are loaded, and the rest is counted in the background
+    if not xb.exists() and (not only or "xlsx" in only):
+        pd.read_csv(t20).to_excel(xb, index=False)
+    if xb.exists():
+        timed("open big xlsx 200k x 20 (first rows)", lambda: Session(cwd=DATA).open(str(xb)), times=2)
     script = tmp / "doc.py"
     ls.save_script(str(script), overwrite=True)
     timed("script reload", lambda: Session(cwd=small.parent).load_script(str(script)))
