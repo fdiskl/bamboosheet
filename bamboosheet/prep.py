@@ -147,7 +147,12 @@ def split_rows(ctx: Ctx) -> Generated:
         todo = [share]
     elif method == "stratified":
         grouped = ctx.tmp("groups")
-        lines = [f"{grouped} = pd.Series(np.random.default_rng({seed}).random(len({s}))).groupby({key}.to_numpy(), dropna=False)",
+        try:
+            ctx.series(c).astype("object").groupby(ctx.series(c).astype("object").to_numpy(), dropna=False).ngroup()
+            unsorted = ""
+        except TypeError:  # values of different kinds that have no order (a date and a number): the groups need none
+            unsorted = ", sort=False"
+        lines = [f"{grouped} = pd.Series(np.random.default_rng({seed}).random(len({s}))).groupby({key}.to_numpy(), dropna=False{unsorted})",
                  f"{share} = (({grouped}.rank() - 1) / {grouped}.transform(\"size\")).to_numpy()",
                  f"{s}[{lit(name)}] = np.select({choose})"]
         todo = [grouped, share]

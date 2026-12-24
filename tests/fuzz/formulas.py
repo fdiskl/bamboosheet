@@ -54,6 +54,7 @@ def div(x, y):
 def power(x, y):
     if x == 0 and y == 0: raise Err("0^0")
     if x < 0 and y != int(y): raise Err("neg root")
+    if x == 0 and y < 0: raise Err("div0")
     try:
         return float(x) ** y
     except OverflowError:

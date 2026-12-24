@@ -855,7 +855,8 @@ class Emitter:
         if e.extra.get("empty"):  # nothing in the column: every cell joins as empty text
             return E(f'pd.Series("", index={self.name}.index)', P_ATOM, "str", "s")
         if e.kind == "num" and not e.intlike:  # 5.0 joins as 5
-            return E(f'({self.series(e)} + 0).map("{{:.15g}}".format, na_action="ignore").fillna("")', P_ATOM, "str", "s")  # + 0: -0.0 is written 0
+            kept = '.astype("str")' if e.extra.get("may_be_empty") else ""  # with no number at all, map gives numbers, which "" does not fill
+            return E(f'({self.series(e)} + 0).map("{{:.15g}}".format, na_action="ignore"){kept}.fillna("")', P_ATOM, "str", "s")  # + 0: -0.0 is written 0
         blanks = e.nullable or e.extra.get("blanks")
         return E(f'{self.series(e)}.astype(str)' + ('.fillna("")' if blanks else ""), P_ATOM, "str", "s")
 
@@ -901,6 +902,8 @@ class Emitter:
         if name == "INDEX" and nodes[1][0] == "call" and nodes[1][1] == "MATCH":
             return index_match(self, nodes)
         args = [self.emit(n) for n in nodes]
+        if name == "IFERROR" and (parts := _error_parts(nodes[0])):
+            return self.iferror_joined(self.no_foreign(args[0]), self.no_foreign(args[1]), [self.emit(p) for p in parts])
         if name not in ("XLOOKUP", "NETWORKDAYS", "WORKDAY", "INDEX", "MATCH", *IF_FAMILY):
             for a in args:
                 self.no_foreign(a)
@@ -908,6 +911,27 @@ class Emitter:
             for a in args[:-1] if len(args) == spec["max"] else args:
                 self.no_foreign(a)
         return spec["fn"](self, *args)
+
+    def iferror_joined(self, x: E, other: E, parts: list[E]) -> E:
+        """IFERROR around text joined with &: a blank is joined as empty text, so the error is looked for in the parts that can fail."""
+        tests = []
+        for p in parts:
+            if p.val is not None:
+                continue
+            if p.shape == "v":
+                tests.append(f"pd.notna({p.code})")
+            else:
+                finite = ".replace([np.inf, -np.inf], np.nan)" if p.kind == "num" else ""
+                tests.append(f"{self.series(p)}{finite}.notna()")
+        if not tests:
+            return x
+        test = " & ".join(tests)
+        if x.shape == "v":
+            return E(f"{x.at(P_TERNARY + 1)} if {test} else {other.at(P_TERNARY + 1)}", P_TERNARY, _merge(x, other), "v")
+        if all(p.shape == "v" for p in parts):
+            test = f"pd.Series({test}, index={self.name}.index)"
+        cast = ".astype(object)" if _differs(x, other) else ""
+        return E(f"{self.series(x)}{cast}.where({test}, {other.code})", P_ATOM, "mixed" if cast else _merge(x, other), "s")
 
     def vlookup(self, nodes: list) -> E:
         """VLOOKUP(value, prices, 2, FALSE): the first column of the sheet is searched, the second is given."""
@@ -955,6 +979,32 @@ def _merge(a: E, b: E) -> str:
     if a.kind == b.kind or b.kind == "null":
         return a.kind
     return b.kind if a.kind == "null" else "any"
+
+
+def _can_fail(node) -> bool:
+    """Is there a VALUE or a division in this piece of arithmetic, which can give an error?"""
+    tag = node[0]
+    if tag == "bin" and node[1] in _ARITH:
+        return node[1] == "/" or _can_fail(node[2]) or _can_fail(node[3])
+    if tag in ("neg", "pct"):
+        return _can_fail(node[1])
+    if tag == "call" and node[1] in ("ROUND", "ABS", "INT") and node[2]:
+        return _can_fail(node[2][0])
+    return tag == "call" and node[1] == "VALUE"
+
+
+def _error_parts(node, joined: bool = False) -> list:
+    """The parts of a text joined with & or CONCAT that can give an error."""
+    if node[0] == "cat":
+        return _error_parts(node[1], True) + _error_parts(node[2], True)
+    if node[0] == "call" and node[1] in ("CONCAT", "CONCATENATE"):
+        return [part for a in node[2] for part in _error_parts(a, True)]
+    return [node] if joined and _can_fail(node) else []
+
+
+def _fill_value(em: Emitter, other: E) -> str:
+    """other as the argument of fillna, which takes a single value or a Series but not the numpy array of an np.where."""
+    return em.series(other) if other.shape == "a" else other.code
 
 
 def _differs(a: E, b: E) -> bool:
@@ -1493,8 +1543,8 @@ def f_ifna(em: Emitter, x: E, other: E) -> E:
     if _blank_for(other, x) is not other:
         return x
     if _differs(x, other):
-        return E(f"{em.series(x)}.astype(object).fillna({other.code})", P_ATOM, "mixed", "s")
-    return E(f"{em.series(x)}.fillna({other.code})", P_ATOM, _merge(x, other), "s")
+        return E(f"{em.series(x)}.astype(object).fillna({_fill_value(em, other)})", P_ATOM, "mixed", "s")
+    return E(f"{em.series(x)}.fillna({_fill_value(em, other)})", P_ATOM, _merge(x, other), "s")
 
 
 @fn("IFBLANK", "value, other", "other where value is empty", 2)
@@ -1505,11 +1555,11 @@ def f_ifblank(em: Emitter, x: E, other: E) -> E:
         return E(f"{other.at(P_TERNARY + 1)} if pd.isna({x.code}) else {x.at(P_TERNARY + 1)}", P_TERNARY, _merge(x, other), "v")
     kind = _merge(x, other)
     if _differs(x, other):
-        return E(f"{em.series(x)}.astype(object).fillna({other.code})", P_ATOM, "mixed", "s")
+        return E(f"{em.series(x)}.astype(object).fillna({_fill_value(em, other)})", P_ATOM, "mixed", "s")
     plain = kind != "any" and x.kind != "any"
     float_into_int = x.intlike and x.nullable and not other.intlike
     if plain and not float_into_int:
-        return E(f"{em.series(x)}.fillna({other.code})", P_ATOM, kind, "s")
+        return E(f"{em.series(x)}.fillna({_fill_value(em, other)})", P_ATOM, kind, "s")
     return E(f"np.where({em.series(x)}.isna(), {other.code}, {x.code})", P_ATOM, kind, "a")
 
 
@@ -1972,15 +2022,20 @@ def f_choose(em: Emitter, index: E, *values: E) -> E:
 @fn("IFERROR", "value, other", "other where the value is an error (a division by zero or a value that is missing)", 2)
 def f_iferror(em: Emitter, x: E, other: E) -> E:
     if x.shape == "v":
-        return x
+        if x.val is not None or x.kind in ("bool", "date"):
+            return x
+        if x.code == "np.nan":  # a division by zero between two numbers
+            return other
+        failed = "pd.isna(v)" + (" or abs(v) == np.inf" if x.kind == "num" else "")
+        return E(f"(lambda v: {other.at(P_TERNARY + 1)} if {failed} else v)({x.code})", P_ATOM, _merge(x, other), "v")
     body = em.series(x)
     if x.kind == "num":
         body += ".replace([np.inf, -np.inf], np.nan)"
     if _blank_for(other, x) is not other:  # "" among numbers or dates: the error becomes a blank
         return E(body, P_ATOM, x.kind, "s", nullable=True, intlike=False)
     if _differs(x, other):  # a number column cannot take text: the result holds both
-        return E(f"{body}.astype(object).fillna({other.code})", P_ATOM, "mixed", "s")
-    return E(f"{body}.fillna({other.code})", P_ATOM, _merge(x, other), "s")
+        return E(f"{body}.astype(object).fillna({_fill_value(em, other)})", P_ATOM, "mixed", "s")
+    return E(f"{body}.fillna({_fill_value(em, other)})", P_ATOM, _merge(x, other), "s")
 
 
 # --------------------------------------------------------------------------------------------------
@@ -2172,7 +2227,7 @@ def f_xlookup(em: Emitter, key: E, look: E, result: E, default: E | None = None,
     blank_default = default is not None and default.val == "" and result.kind != "str"  # "" means "leave it blank"
     fill = ""  # a default of another kind than the result (text in a column of numbers) needs the column cast to object first
     if default is not None and not blank_default:
-        fill = (".astype(object)" if result.kind not in ("str", "any", "mixed") and default.kind == "str" else "") + f".fillna({default.code})"
+        fill = (".astype(object)" if result.kind not in ("str", "any", "mixed") and default.kind == "str" else "") + f".fillna({_fill_value(em, default)})"
     if how:  # the table need not be sorted: reindex wants it in order, and takes the nearest key
         found += f'.sort_index()'
         method = "ffill" if how < 0 else "bfill"
@@ -2422,8 +2477,12 @@ def f_value(em: Emitter, x: E) -> E:
         if number is None:
             raise OpError(f'"{x.val}" cannot be read as a number.')
         return E(repr(number), P_ATOM, "num", "v", val=number)
-    if x.shape == "v":
-        return E(f"float({em.text(x).code})", P_ATOM, "num", "v")
+    if x.shape == "v":  # read like a column of texts: the same marks, and blank where it is no number
+        text = em.text(x).code
+        if x.kind == "str":
+            text = f"str({text})"
+        clean = 'pd.to_numeric(t.replace(",", "").replace("$", "").rstrip("%"), errors="coerce") / (100 if t.endswith("%") else 1)'
+        return E(f"(lambda t: {clean})({text})", P_ATOM, "num", "v")
     marks = "$%"
     if x.col is not None and "i" in x.extra and len(em.df) <= 1_000_000:  # only the marks the data has are handled
         found = em.df.iloc[:, x.extra["i"]].dropna().astype(str)
@@ -2431,8 +2490,8 @@ def f_value(em: Emitter, x: E) -> E:
     text = em.text_series(x)
     cleaned = f'{text}.str.replace(r"[$,]", "", regex=True)' if "$" in marks else f'{text}.str.replace(",", "", regex=False)'
     if "%" not in marks:
-        return E(f'pd.to_numeric({cleaned}, errors="coerce")', P_ATOM, "num", "s")
-    return E(f'pd.to_numeric({cleaned}.str.rstrip("%"), errors="coerce") / np.where({text}.str.endswith("%", na=False), 100, 1)', P_MUL, "num", "s")
+        return E(f'pd.to_numeric({cleaned}, errors="coerce")', P_ATOM, "num", "s", extra={"may_be_empty": True})
+    return E(f'pd.to_numeric({cleaned}.str.rstrip("%"), errors="coerce") / np.where({text}.str.endswith("%", na=False), 100, 1)', P_MUL, "num", "s", extra={"may_be_empty": True})
 
 
 @fn("DATEVALUE", "text", "a date read from text such as 2024-03-01 or 1 March 2024 (blank where the text is not a date). 03/04/2024 is read month first: Change data type > Date lets you choose", 1)

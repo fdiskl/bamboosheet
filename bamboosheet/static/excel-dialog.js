@@ -2,7 +2,7 @@
 import { h, add, clear, debounce, fmtInt } from './util.js';
 import { ctx, applyState } from './ctx.js';
 import { call, mutate, ApiError } from './api.js';
-import { modal, errorBox, browser, joinPath, fmtBytes } from './dialogs.js';
+import { modal, errorBox, browser, joinPath, fmtBytes, NO_FOLDER } from './dialogs.js';
 import * as toast from './toast.js';
 import { moreOptions, revealSetting } from './more.js';
 
@@ -87,9 +87,15 @@ export function openExcelDialog({ reveal } = {}) {
     } else if (!problems.length) report.append(h('p', { class: 'nf-line ok', text: 'Everything can be carried over.' }));
   }
 
+  let busy = false;
   async function save() {
-    err.textContent = ''; ok.disabled = true;
+    if (busy) return;
+    err.textContent = ''; busy = true; ok.disabled = true;
     try {
+      const listed = await br.folderFor(name.value.trim());
+      if (!m.el.isConnected) return; // closed while the folder was still being listed
+      if (br.drives) return;
+      if (!listed) { err.textContent = NO_FOLDER; return; }
       const r = await mutate('export_xlsx', body());
       if (r?.state) applyState(r.state, true);
       m.close();
@@ -98,7 +104,7 @@ export function openExcelDialog({ reveal } = {}) {
       if (!(e instanceof ApiError)) throw e;
       if (e.status === 409 || e.exists) { overwrite = true; ok.textContent = 'Replace'; err.textContent = 'A file with this name already exists. Press Replace to overwrite it.'; }
       else err.textContent = e.message;
-    } finally { ok.disabled = false; }
+    } finally { busy = false; ok.disabled = br.drives; }
   }
   name.focus(); name.select();
   if (reveal) revealSetting(more, m.el, reveal, { summary: 'A summary page', split: 'Split sheets that are too long' }[reveal] || reveal);

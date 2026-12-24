@@ -781,6 +781,17 @@ def decimal_comma_offer(ctx: Ctx, row: int, col: int, block: list, found: list) 
     return {"kind": "decimal_comma", "label": label, "op": "set_cells", "params": {"row": row, "col": col, "values": values}, "cells": cells}
 
 
+def _writable_lines(ctx: Ctx, cols) -> list[str]:
+    """Some frames hand out columns that cannot be written into (value_counts of text, the categories of a feather file). The app
+    does not notice, because it keeps the frame from before the step and pandas copies then; the script on its own would stop."""
+    for i in cols:
+        a = ctx.series(i)._values
+        a = getattr(a, "_ndarray", getattr(a, "_data", a))  # the array under categories, dates and nullable numbers
+        if isinstance(a, np.ndarray) and not a.flags.writeable:
+            return [f"{ctx.s} = {ctx.s}.copy()  # a copy, because pandas made a column here read-only"]
+    return []
+
+
 @op("set_cells")
 def set_cells(ctx: Ctx) -> Generated:
     df = ctx.df
@@ -802,7 +813,7 @@ def set_cells(ctx: Ctx) -> Generated:
     locale = _locale(ctx)
     restore = ctx.get("restore") if isinstance(ctx.get("restore"), dict) else {}  # label -> type it had before an edit made it general
     sel = ctx.row_sel(row, n)
-    lines, shown, notices, found = [], [], [], []
+    lines, shown, notices, found = _writable_lines(ctx, range(col, col + width)), [], [], []
     for j in range(width):
         i = col + j
         series = ctx.series(i)
@@ -920,7 +931,7 @@ def fill_down(ctx: Ctx) -> Generated:
     if r1 == r0:
         raise OpError("Select the cell to copy and the cells below it, then fill down.")
     cols = [ctx.check(i) for i in range(c0, c1 + 1)]
-    code = "\n".join([*_typing_lines(ctx, cols), _copy_code(ctx, r0, r1, cols)])
+    code = "\n".join([*_writable_lines(ctx, cols), *_typing_lines(ctx, cols), _copy_code(ctx, r0, r1, cols)])
     return Generated(f"Fill down {names(ctx, cols)}", code, merge=f"edit:{ctx.s}")
 
 
@@ -981,10 +992,12 @@ def fill(ctx: Ctx) -> Generated:
     m, t = s1 - s0 + 1, r1 - s1
     label = f"Fill down {names(ctx, cols)}"
     if m == 1:
-        return Generated(label, _copy_code(ctx, s0, r1, cols), merge=f"edit:{ctx.s}")
+        return Generated(label, "\n".join([*_writable_lines(ctx, cols), _copy_code(ctx, s0, r1, cols)]), merge=f"edit:{ctx.s}")
     to, frm = ctx.row_sel(s1 + 1, t), ctx.row_sel(s0, m)
     last = ctx.row_sel(s1, 1)
-    lines = _typing_lines(ctx, cols)
+    if t == 1 and to:  # the values come as an array or a list of one, which a single cell cannot take
+        to = f"[{to}]"
+    lines = [*_writable_lines(ctx, cols), *_typing_lines(ctx, cols)]
     for i in cols:
         use = ctx.usable(i) and to and frm and last
         target = f"{ctx.s}.loc[{to}, {ctx.key(i)}]" if use else f"{ctx.s}.iloc[{s1 + 1}:{r1 + 1}, {i}]"
@@ -1447,10 +1460,15 @@ def _condition(ctx: Ctx, c: dict) -> tuple[str, bool, str]:
     if o == "between":
         values = [None if v is None else one(v) for v in (lo, hi)]
         present = [v for v in values if v is not None]
-        if len(present) == 2 and present[0] > present[1]:
+        try:
+            swapped = len(present) == 2 and present[0] > present[1]
+        except TypeError:  # a number and a text, from a column that mixes them: _orderable says so
+            swapped = False
+        if swapped:
             raise OpError("The lower limit is above the upper limit.")
         date_base(*present)
-        base = _orderable(base, series, kind, mixed, present[0])
+        # both limits must suit a column of different kinds, so a text among them is the one to check
+        base = _orderable(base, series, kind, mixed, next((v for v in present if isinstance(v, (str, bool))), present[0]))
         if len(present) == 2:
             return f"{base}.between({lit_of(present[0])}, {lit_of(present[1])})", True, f"{shown} between {short(lo)} and {short(hi)}"
         op_ = ">=" if values[1] is None else "<="
@@ -1477,7 +1495,9 @@ def _orderable(base: str, series: pd.Series, kind: str, mixed: bool, value) -> s
     if kind == "category":
         if series.cat.ordered:
             return base
-        return f'{base}.astype("{series.cat.categories.dtype}")'
+        categories = series.cat.categories
+        base = f'{base}.astype("{categories.dtype}")'
+        mixed = categories.dtype == object and pd.api.types.infer_dtype(categories).startswith("mixed")
     if mixed:
         if isinstance(value, (int, float)) and not isinstance(value, bool):
             return f'pd.to_numeric({base}, errors="coerce")'
@@ -3103,6 +3123,17 @@ def compare(ctx: Ctx) -> Generated:
     lines += [f"{gone} = {old}.index.difference({new}.index, sort=False)", f"{added} = {new}.index.difference({old}.index, sort=False)"]
     head = list(lines)  # (these four give the counts of added and removed rows)
     flags = any(value_kind(c.series(i)) == "bool" for c, ks in ((ctx, lk), (rctx, rk)) for i in ks)  # a true/false index is taken for a mask by .loc
+    # Some pairs of column types cannot be compared as they are (pd.NA in an object column against Int64 raises): those go as object
+    mixed = [c for c in shared if c not in cast and ctx.series(left_cols[c]).dtype != rctx.series(right_cols[c]).dtype]
+    if mixed:
+        trial = {"pd": pd, "np": np, ctx.s: ctx.df, other: rctx.df}
+        exec(compile("\n".join(head + [f"{old}, {new} = {old}.align({new}, join=\"inner\")"]), "<compare>", "exec"), trial)
+        for c in mixed:
+            x, y = trial[old][c], trial[new][c]
+            try:
+                (x - y).abs() > tolerance if tolerance and c in numbers else x != y
+            except (TypeError, ValueError):
+                cast[c] = "object"
 
     def pick(frame: str, index: str) -> str:
         return f"{frame}.loc[{frame}.index.isin({index})]" if flags else f"{frame}.loc[{index}]"

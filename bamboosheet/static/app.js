@@ -351,7 +351,7 @@ async function pasteBlock(rows, range) {
   let { r0, c0, r1, c1 } = range;
   if (guardRows(Math.max(r1, r0 + rows.length - 1))) return;
   const toVal = (x) => (x === '' ? null : x);
-  let block;
+  let block, dropped = 0;
   if (rows.length === 1 && rows[0].length === 1 && (r1 > r0 || c1 > c0)) {
     block = []; for (let r = r0; r <= r1; r++) block.push(new Array(c1 - c0 + 1).fill(toVal(rows[0][0])));
   } else {
@@ -359,12 +359,15 @@ async function pasteBlock(rows, range) {
     const avail = s.columns.length - c0;
     const use = Math.min(w, avail);
     block = rows.map((r) => { const o = []; for (let i = 0; i < use; i++) o.push(i < r.length ? toVal(r[i]) : null); return o; });
-    if (w > avail) toast.info(`${w - avail} column${w - avail === 1 ? '' : 's'} did not fit and ${w - avail === 1 ? 'was' : 'were'} left out.`, 7000);
+    dropped = w - use;
   }
   const need = r0 + block.length - s.rows;
   if (need > 0) { const st = await runOp('insert_rows', { at: s.rows, count: need }); if (!st) return; }
   const st = await runOp('set_cells', { row: r0, col: c0, values: block });
-  if (st) grid.select(r0, c0, r0 + block.length - 1, c0 + block[0].length - 1);
+  if (!st) return;
+  grid.select(r0, c0, r0 + block.length - 1, c0 + block[0].length - 1);
+  // after the changes, on its own line: their messages must not take its place
+  if (dropped) toast.warn(`${dropped} column${dropped === 1 ? '' : 's'} did not fit and ${dropped === 1 ? 'was' : 'were'} left out.`, 10000);
 }
 
 // ---- menus --------------------------------------------------------------------------------
@@ -502,14 +505,19 @@ updateThemeTitle();
 
 // ---- tabs and status ----------------------------------------------------------------------
 
+// A press on another tab leaves the cell editor open until the click: committing on blur would redraw the tabs under the pointer.
+$('tabs').addEventListener('mousedown', (e) => { if (grid.isEditing() && e.target.closest('.tab:not(.on):not(.add)')) e.preventDefault(); });
+
 function renderTabs() {
   const el = $('tabs');
   clear(el);
   const st = ctx.state;
   if (st.sheets.length > 6) {   // many sheets: one list with a search box, next to the tabs
-    const all = h('button', { class: 'tab all', 'aria-haspopup': 'listbox', title: 'All sheets, with search', onClick: () => {
-      listPopup(all, st.sheets.map((s) => ({ value: s.name, label: s.name })), { aria: 'Search the sheets', placeholder: 'Find a sheet', current: ctx.sheetName,
-        pick: (it) => { setSheet(it.value); grid.focus(); }, onClose: () => all.focus() });
+    const all = h('button', { class: 'tab all', 'aria-haspopup': 'listbox', title: 'All sheets, with search', onClick: async () => {
+      await grid.commitEdit(null); // first: the answer to it redraws the tabs and closes an open list
+      const at = el.querySelector('.tab.all');
+      listPopup(at, ctx.state.sheets.map((s) => ({ value: s.name, label: s.name })), { aria: 'Search the sheets', placeholder: 'Find a sheet', current: ctx.sheetName,
+        pick: (it) => { setSheet(it.value); grid.focus(); }, onClose: () => at.focus() });
     } }, `All sheets (${st.sheets.length})`, icon('chevron', 10));
     el.append(all);
   }
@@ -571,6 +579,7 @@ on('state', ({ state, sheetChanged, fromMutation }) => {
   if (!any) renderEmpty();
   closePopover();
   cancelExample();
+  if (sheetChanged) { endDiskFind(); findSeq++; findCount.textContent = ''; findCount.classList.remove('none'); }  // a count is about one sheet
   if (!editorTimer) checkEditor();  // what was just opened may be a script
   if (!hintBar.hidden && hintBar.dataset.sheet !== sheetInfo()?.name) hideHint();
   grid.setSheet(s, state.rev);
@@ -973,6 +982,27 @@ document.addEventListener('keydown', (e) => {
   else if (e.altKey && e.shiftKey && e.code === 'KeyF') { e.preventDefault(); openOpDialog('add_column'); }
   else if (e.altKey && !e.shiftKey && e.key === 'End' && !isTyping(e.target)) { e.preventDefault(); notebook.goto(notebook.state?.steps.length ?? 0); }
 });
+
+// Ctrl+S and Ctrl+O never reach the browser. From a box one types in, or over a dialog, they are taken here, before the box
+// itself can stop the key. What was typed for a cell goes in first; when it is refused, nothing is opened.
+window.addEventListener('keydown', async (e) => {
+  const k = e.key.toLowerCase(), t = e.target, dialog = document.querySelector('.backdrop');
+  if (!modKey(e) || e.shiftKey || e.altKey || (k !== 's' && k !== 'o') || !(dialog || isTyping(t))) return;
+  e.preventDefault();
+  if (dialog) return;
+  e.stopPropagation();
+  if (grid.isEditing()) {
+    const done = grid.commitEdit(null);
+    if (done && !(await done)) return;
+  } else if (bar.bound?.edited() && (t === bar.input || t.classList.contains('vinput'))) { // a single cell above the table
+    const b = bar.bound;
+    await b.commit(t.value);
+    if (b.edited()) return;
+  }
+  if (document.querySelector('.backdrop')) return;
+  if (k === 'o') openFileDialog();
+  else if (hasSheets()) atEndFirst('Save', () => saveDialog('data'));
+}, true);
 
 document.addEventListener('keydown', (e) => {
   if (e.key === '`' && e.ctrlKey) {

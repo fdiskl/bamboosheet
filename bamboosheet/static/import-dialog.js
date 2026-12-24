@@ -267,8 +267,9 @@ export function openImportDialog(opts) {
   const refresh = (now) => { if (now) { ask(true); return; } paintRaw(); later(); };
 
   // ---- the buttons
+  let busy = false;
   const go = async (force = false) => {
-    if (!res || res.error) return;
+    if (busy || !res || res.error) return;
     err.textContent = ''; okBtn.disabled = true;
     const options = payload();
     const onError = (e) => {
@@ -277,8 +278,12 @@ export function openImportDialog(opts) {
       else err.textContent = e.message;
     };
     anyway.hidden = true;
-    const st = step ? await mutation('step_update', { id: step.id, params: { path, options, ...(force ? { force: true } : {}) } }, { onError })
-      : await mutation('open', { path, replace: !!opts.replace, options }, { onError });
+    busy = true;
+    let st;
+    try {
+      st = step ? await mutation('step_update', { id: step.id, params: { path, options, ...(force ? { force: true } : {}) } }, { onError })
+        : await mutation('open', { path, replace: !!opts.replace, options }, { onError });
+    } finally { busy = false; }
     okBtn.disabled = false;
     if (st) { m.close(); ctx.grid?.focus(); }
   };

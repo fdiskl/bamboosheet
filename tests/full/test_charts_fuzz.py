@@ -66,11 +66,7 @@ def mixed(rng) -> pd.DataFrame:
     })
 
 
-HEATMAP_BUG = "product bug: a heatmap of a sheet with a blank in a text column raises TypeError (square_table)"
-KNOWN = {8: HEATMAP_BUG, 26: HEATMAP_BUG, 38: "product bug: a line split by a group, several rows per x and no summary, builds code that raises ValueError in pivot"}
-
-
-@pytest.mark.parametrize("seed", [pytest.param(i, marks=pytest.mark.xfail(reason=KNOWN[i], strict=False)) if i in KNOWN else i for i in range(80)])
+@pytest.mark.parametrize("seed", range(80))
 def test_random_settings_draw_or_refuse_in_a_sentence(seed):
     rng = random.Random(seed)
     df = mixed(rng)

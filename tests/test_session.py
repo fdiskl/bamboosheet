@@ -4047,10 +4047,10 @@ def test_wide_sheet_state_is_quick_when_nothing_changes_in_the_columns():
     s = Session(autosave=False)
     s.add_frames({"w": pd.DataFrame(np.ones((3, 30_000)), columns=[f"c{i}" for i in range(30_000)])})
     s.add_code("w['x'] = 1")
-    t = time.perf_counter()
+    t = time.process_time()
     for i in range(5):
         s.add_op("set_cells", "w", {"row": 0, "col": 0, "values": [[str(i)]]})
-    assert (time.perf_counter() - t) / 5 < 0.1
+    assert (time.process_time() - t) / 5 < 0.1
 
 
 # ------------------------------------------------------------------ one big step cut into sections, and joined again

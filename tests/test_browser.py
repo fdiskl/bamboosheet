@@ -7362,3 +7362,18 @@ def test_choosing_rows_of_a_big_excel_sheet_offers_only_what_it_can_do(browser, 
     assert page.errors == []
     page.close()
     session.close()
+
+
+def test_save_data_to_excel_warns_that_long_numbers_lose_digits(app):
+    import pandas as pd
+    app.session.add_frames({"accounts": pd.DataFrame({"account": [4611686018427387905, 7]})})
+    page = app.page
+    page.reload()
+    settle(page)
+    page.keyboard.press("Control+s")
+    modal = page.locator(".modal")
+    if modal.get_by_label("Sheet", exact=True).count():
+        choose(page, "Sheet", "accounts")
+    modal.get_by_label("File name").fill("accounts.xlsx")
+    modal.get_by_role("button", name="Save", exact=True).click()
+    sync_api.expect(page.locator(".toast")).to_contain_text('Warning: 1 number in "account" has more than 15 digits. Excel keeps only 15')

@@ -3558,8 +3558,8 @@ class Session:
         if not isinstance(d.skip, int):
             raise OpError("This file has single lines left out, so its rows cannot be read one by one.")
         if ("q", rows[-1]) not in store:
-            if d.quoted is not False and loaders._quoted_before(p, d.skip + int(bool(d.header)) + rows[-1] + 1):
-                raise OpError("This file has quoted text with line breaks before these rows, so its lines are not its rows. "
+            if loaders._lines_not_rows(p, d.skip, d.skip + int(bool(d.header)) + rows[-1] + 1, d.sep):
+                raise OpError("This file has blank lines or quoted text with line breaks before these rows, so its lines are not its rows. "
                               "Load all rows of the file to draw them.")
             store[("q", rows[-1])] = True
         for r in rows:

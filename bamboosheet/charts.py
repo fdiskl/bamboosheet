@@ -681,9 +681,13 @@ class Chart:
         self.fit = self.option("fit", FITS, None)
         if self.fit and self.kind in ("line", "area", "scatter", "box"):
             self.fit_most()
-        # bars and slices that share a name are added up
-        if self.agg is None and self.kind in ("bar", "barh", "pie") and self.x is not None:
+        # bars and slices that share a name are added up, and so are the points of a line or area split by a group: its table has
+        # one number for each x and group
+        split = self.kind in ("line", "area") and self.group is not None and not self.many()
+        if self.agg is None and self.x is not None and (self.kind in ("bar", "barh", "pie") or split):
             pair = [i for i in (self.x, self.group) if i is not None]
+            if split and p.get("panels") not in (None, False, "columns"):
+                pair.append(self.check(p["panels"]))  # each panel has a table of its own
             if self.df.iloc[:, pair].dropna().duplicated().any():
                 self.agg = "sum"
         self.panel = False  # small multiples: one picture of several axes, see `panels_setup`
@@ -1113,7 +1117,7 @@ class Chart:
         else:
             return False
         names = [str(self.df.columns[i]) for i in ids]
-        return len(set(names)) == len(names) and sorted(rows.astype(str)) == sorted(names)
+        return not rows.isna().any() and len(set(names)) == len(names) and sorted(rows.astype(str)) == sorted(names)
 
     def read_numbers(self) -> None:
         """Columns the chart reads as numbers are made ready: object columns of numbers go through pd.to_numeric, infinite
@@ -1927,7 +1931,10 @@ def tabulate(c: Chart) -> Table:
         gkey = c.key(g)
         values = f", values={c.key(ys[0])}" if ys else ""
         if agg is None:
-            expr = f"{s}.pivot(index={xkey}, columns={gkey}{values})"
+            keyed = s  # rows without an x or a group have no place in the table, and two of them would be one place twice
+            if c.df.iloc[:, [x, g]].duplicated().any():
+                keyed = f"{s}.dropna(subset=[{xkey}, {gkey}])"
+            expr = f"{keyed}.pivot(index={xkey}, columns={gkey}{values})"
             if asis:
                 expr += f".reindex(index={s}[{xkey}].dropna().unique(), columns={s}[{gkey}].dropna().unique())"
         elif agg == "count" and not ys:
@@ -1954,7 +1961,7 @@ def tabulate(c: Chart) -> Table:
     elif x is not None and agg is None:
         rows = f"{s}.dropna(subset=[{xkey}])" if c.series(x).isna().any() and not blank else s
         sort = ".sort_index()" if c.kind in ("line", "area") and not asis and not c.series(x).dropna().is_monotonic_increasing else ""
-        lines.append(f"data = {rows}.set_index({xkey})[{ysel}]{sort}")
+        lines.append(f"data = {rows}.set_index({xkey})[{ysel}]{sort}{'.dropna()' if c.kind == 'pie' else ''}")  # a blank value is no slice
         frame = len(ys) > 1
         if c.errors == "column":
             errsel = c.key(c.error_cols[0]) if len(c.error_cols) == 1 else c.keys(c.error_cols)
@@ -3554,7 +3561,12 @@ def trend_line(c: Chart) -> list[str]:
             raise OpError("A fitted line needs at least two points with different x values" + (" above 0 on a logarithmic axis." if lx or ly else "."))
 
     def fit(y: str, x: str, color: str) -> list[str]:
-        keep = f"fit = {s}[[{x}, {y}]].dropna()"
+        if x == y:  # a column against itself is taken once: taken twice, fit[x] would be a table
+            keep = f"fit = {s}[[{x}]].dropna()"
+        elif x in [c.key(i) for i in ys]:  # one round of the loop over the columns is x itself
+            keep = f"fit = {s}[list(dict.fromkeys([{x}, {y}]))].dropna()"
+        else:
+            keep = f"fit = {s}[[{x}, {y}]].dropna()"
         if lx or ly:
             mask = " & ".join(f"(fit[{k}] > 0)" for k, on in ((x, lx), (y, ly)) if on)
             keep = [keep, f"fit = fit[{mask}]"]

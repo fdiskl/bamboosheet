@@ -266,7 +266,7 @@ def gen_op(rng: random.Random, frames: dict, sheet: str):
         k = pick(rng, df, None, 2) or []
         vals = [c for c in range(nc) if c not in k]
         if not vals or len(k) < 2: return None
-        p = dict(rows=[k[0]], columns=[k[1]] if rng.random() < 0.8 else [], value=rng.choice(vals), fn=rng.choice(FUNCS[:7]), **into)
+        p = dict(rows=[k[0]], columns=[k[1]] if rng.random() < 0.8 else [], values=[dict(col=rng.choice(vals), fn=rng.choice(FUNCS[:7]))], **into)
         if rng.random() < 0.3: p["totals"] = True
         if rng.random() < 0.3: p["show_as"] = rng.choice(["percent_total", "percent_row", "percent_column", "percent_first"])
         return op, sheet, p
@@ -287,7 +287,7 @@ def gen_op(rng: random.Random, frames: dict, sheet: str):
         return op, sheet, dict(other=other, keys=[c], include=rng.random() < 0.5, **({"tolerance": 0.1} if rng.random() < .2 else {}), **({"as_text": True} if rng.random() < .2 else {}), **into)
     if op == "running":
         return op, sheet, dict(col=any_col(), how=rng.choice(["sum", "mean", "max", "std", "rank", "change", "percent_change", "previous"]), **({"window": rng.randint(1, 4)} if rng.random() < 0.5 else {}),
-                              **({"by": pick(rng, df, ("str", "cat", "int"))} if rng.random() < 0.4 else {}), **({"order": rng.randrange(nc)} if rng.random() < 0.3 else {}))
+                              **({"by": pick(rng, df, ("str", "cat", "int"))} if rng.random() < 0.4 else {}), **({"order": rng.randrange(max(nc, 1))} if rng.random() < 0.3 else {}))
     if op == "flag_outliers":
         return op, sheet, dict(col=any_col(), method=rng.choice(["iqr", "zscore"]))
     if op in ("reduce_memory", "use_row_as_header", "describe", "tidy_names", "reset_index", "correlation"):
@@ -368,7 +368,10 @@ def case(seed: int, verbose=False, work: Path | None = None) -> dict:
             sheet = rng.choice(list(fr))
             g = None
             for _ in range(8):
-                g = gen_op(rng, fr, sheet)
+                try:
+                    g = gen_op(rng, fr, sheet)
+                except (ValueError, IndexError):  # a sheet with no rows or columns: the generator has nothing to pick
+                    g = None
                 if g: break
             if not g: continue
             op, sh, params = g

@@ -271,10 +271,11 @@ export class Notebook {
 
   async runInput() {
     const code = this.input.value;
-    if (!code.trim()) return;
-    this.run.disabled = true;
-    const st = await mutation('code', { code });
-    this.run.disabled = false;
+    if (!code.trim() || this.running) return; // a second Shift+Enter must not run the same code twice
+    this.running = this.run.disabled = true;
+    let st;
+    try { st = await mutation('code', { code }); }
+    finally { this.running = this.run.disabled = false; }
     if (st) { pushHistory(code); this.input.value = ''; this.input.resetHistory?.(); this.grow(this.input, 12); }
   }
 
@@ -484,9 +485,13 @@ export class Notebook {
     const ta = h('textarea', { class: 'code-edit nb-inline-input', rows: 2, spellcheck: false, placeholder: 'Write code, or use the toolbar', 'aria-label': 'New step: write code, or use the toolbar' });
     const err = h('div', { class: 'cell-err' });
     const close = () => { if (!this.inline) return; this.inline.el.remove(); this.els.delete('inline'); this.inline = null; if (this.state) this.update(this.state); };
+    let running = false;
     const run = async () => {
-      const code = ta.value; if (!code.trim()) return;
-      const st = await mutation('code', { code });
+      const code = ta.value; if (!code.trim() || running) return;
+      running = true;
+      let st;
+      try { st = await mutation('code', { code }); }
+      finally { running = false; }
       if (st) { pushHistory(code); close(); }
     };
     const el = h('div', { class: 'nc step tl-inline', role: 'listitem' }, h('span', { class: 'tl-dot' }),

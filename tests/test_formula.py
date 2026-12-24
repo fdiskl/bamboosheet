@@ -1994,3 +1994,22 @@ def test_new_math_and_text_functions_against_numpy_and_re():
     same(calc("=STDEVIF(g,g,x)", df), df.groupby("g")["x"].transform("std"))
     assert calc('=MEDIANIF(g,"v",x)', df) == pytest.approx(2.5)
     assert calc('=STDEVIFS(x,g,"u")', df) == pytest.approx(df["x"][:2].std())
+
+
+# ---- formulas that once ended in a traceback or ignored the fallback -----------------------------------------------------
+
+
+@pytest.mark.parametrize("function", ["IFERROR", "IFNA", "IFBLANK"])
+def test_an_if_as_the_fallback(function):
+    assert calc(f"={function}(price, IF(qty > 2, 1, 2))").tolist() == [1.5, 20.0, 1, 4.0]
+
+
+def test_value_of_a_calculated_text_is_read_like_a_column_of_texts():
+    assert calc('=VALUE(MID("a $1,200", 3, 10))') == 1200
+    assert pd.isna(calc('=VALUE(MID("a b", 3, 10))'))
+    assert calc('=IFERROR(VALUE(MID("a b", 3, 10)), 5)') == 5
+
+
+def test_iferror_around_value_joined_with_text():
+    assert calc('=IFERROR(VALUE(name) & "", "x")').tolist() == ["x"] * 4
+    assert calc('=IFERROR(CONCAT(10 / price, "u"), "x")').tolist()[2] == "x"

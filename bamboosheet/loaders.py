@@ -6,12 +6,14 @@ import ast
 import codecs
 import copy
 import csv
+import datetime
 import io
 import json
 import mmap
 import os
 import re
 from collections import Counter
+from itertools import islice
 from pathlib import Path
 
 import numpy as np
@@ -309,6 +311,22 @@ def _lone_column(rows: list, text: str) -> dict | None:
     return {"sep": sep, "kind": kind, "ambiguous": thousands and decimal and not any(v.count(",") > 1 for v in with_comma)}
 
 
+def _extra_empty(rows: list) -> bool:
+    """Does every line under the header end in one empty field more than the header has ("a,b" above "1,2,")?"""
+    rows = [r for r in rows if r and (len(r) > 1 or r[0].strip())]
+    return len(rows) > 1 and all(len(r) == len(rows[0]) + 1 and not r[-1] for r in rows[1:])
+
+
+def _trailing_sep(text: str, sep: str, skip, more: bool) -> bool:
+    """A separator at the end of the data lines only. pandas would silently take the first field of each as the index, and every
+    value would move one column to the left: index_col=False stops that. `skip`: lines above the header, or the lines left out."""
+    if len(sep) > 1:
+        return False
+    lines = (_whole_lines(text) if more else text).splitlines()
+    lines = lines[skip:] if isinstance(skip, int) else [x for i, x in enumerate(lines) if i not in set(skip)]
+    return _extra_empty(list(islice(csv.reader(lines, delimiter=sep), 2001)))
+
+
 def _sniff_sep(text: str, ext: str) -> str:
     lines = text.splitlines()[:40]
     if len(text) >= _HEAD:
@@ -317,6 +335,8 @@ def _sniff_sep(text: str, ext: str) -> str:
     lone = _lone_column([r for r in csv.reader(text.splitlines()[:5000 if len(text) < _HEAD else 4999], delimiter=",")], text)
     for sep in (",", ";", "\t", "|"):
         rows = [r for r in csv.reader(lines, delimiter=sep) if r]
+        if rows and len(rows[0]) > 1 and _extra_empty(rows):  # the header has one field less than the lines under it
+            rows = rows[1:]
         counts = Counter(len(r) for r in rows)
         if not counts:
             continue
@@ -519,7 +539,11 @@ def _text_settings(p: Path, ext: str, opts, quick: bool = False) -> tuple[dict, 
         args["skiprows"] = rows
     if not header:
         args["header"] = None
-    kw = dict(sep=sep, encoding=enc, skiprows=rows, engine="python" if len(sep) > 1 else "c", **({} if header else {"header": None}))
+    trailing = bool(header) and _trailing_sep(text, sep, rows, more)
+    if trailing:
+        args["index_col"] = False
+    kw = dict(sep=sep, encoding=enc, skiprows=rows, engine="python" if len(sep) > 1 else "c", **({} if header else {"header": None}),
+              **({"index_col": False} if trailing else {}))
 
     def read(**more_args):
         return pd.read_csv(io.StringIO(_whole_lines(text)) if quick and more else p, **{**kw, **more_args})
@@ -552,7 +576,7 @@ def _text_settings(p: Path, ext: str, opts, quick: bool = False) -> tuple[dict, 
         if use:
             sample = sample[[c for c in sample.columns if c in use]]
     if len(sep) == 1 and not wide and header and not quick:
-        sample = _with_later_rows(p, enc, sep, rows, sample, use)
+        sample = _with_later_rows(p, enc, sep, rows, sample, use, trailing)
     sample, missing = _split_missing(sample)
     extra = [str(x) for x in opts.get("missing") or []]
     if extra:
@@ -617,7 +641,7 @@ def _text_settings(p: Path, ext: str, opts, quick: bool = False) -> tuple[dict, 
     args.update(missing)
     if opts.get("nrows"):
         args["nrows"] = int(opts["nrows"])
-    chunk = _select(opts, args, rows, skip, header, [str(c) for c in names], [str(c) for c in use] if use else None, raw, p)
+    chunk = _select(opts, args, rows, skip, header, [str(c) for c in names], [str(c) for c in use] if use else None, raw, p, sep)
     if wide and len(sep) == 1:  # pandas reads wide files in many small pieces otherwise, which takes about 8 times as long
         args["low_memory"] = False
     facts.update(decimal=decimal, thousands=thousands, notes=notes, columns=names, wide=wide, chunk=chunk, ambiguous=ambiguous, utc=mixed)
@@ -658,18 +682,29 @@ def _head_names(text: str, sep: str, skip, header: bool, rows) -> tuple | None:
 _WHERE = {"==": "==", "!=": "!=", "<": "<", "<=": "<=", ">": ">", ">=": ">="}
 
 
-def _quoted_before(p: Path, lines: int) -> bool:
-    """Is there a quote mark in the first `lines` lines of the file? A line break inside quotes would make lines and rows differ."""
-    seen = 0
+def _lines_not_rows(p: Path, above: int, lines: int, sep: str) -> bool:
+    """Can a line and a row differ in the first `lines` lines of the file? A line break inside quotes (any quote mark counts)
+    or a blank line, which pandas does not count, after the `above` lines over the table."""
+    blank = re.compile(b"\n[%s]*\n" % re.escape(" \t\r".replace(sep, "")).encode())
+    seen, last = 0, b"\n"  # last: the start of the line that goes on in the next block
     with p.open("rb") as f:
         while lines > seen and (block := f.read(16 << 20)):
+            block = block.replace(b"\0", b"")  # UTF-16
+            n = block.count(b"\n")
+            if n > lines - seen:
+                n = lines - seen
+                block = block[:len(block) - len(block.split(b"\n", n)[-1])]
             if b'"' in block:
                 return True
-            seen += block.count(b"\n")
+            if seen + n > above:
+                if blank.search(last + block if seen >= above else b"\n" + block.split(b"\n", above - seen)[-1]):
+                    return True
+            last = b"\n" + block[block.rfind(b"\n") + 1:]
+            seen += n
     return False
 
 
-def _select(opts, args: dict, rows, skip: int, header: bool, names: list, use, raw: bytes, p: Path | None = None) -> dict | None:
+def _select(opts, args: dict, rows, skip: int, header: bool, names: list, use, raw: bytes, p: Path, sep: str) -> dict | None:
     """Rows from-to, every nth, a condition on one column, head rows kept (`rows` and `keep_rows` of the options). A plain range
     becomes skiprows and nrows; the rest a loop over chunks, which is returned for the code ({lo, hi, every, where, keep, size})."""
     sel, keep = opts.get("rows"), opts.get("keep_rows")
@@ -695,7 +730,7 @@ def _select(opts, args: dict, rows, skip: int, header: bool, names: list, use, r
         if use and col not in use:
             raise OpError("The column of the condition must be one of the chosen columns.")
     chunk = every > 1 or where is not None
-    if not chunk and lo > keep and p is not None and _quoted_before(p, skip + bool(header) + lo):
+    if not chunk and lo > keep and _lines_not_rows(p, skip, skip + bool(header) + lo, sep):
         chunk = True  # lines are not rows here: pandas counts the rows itself, from the start of the file
     if not chunk:
         extra = list(range(skip + bool(header) + keep, skip + bool(header) + lo)) if lo > keep else []
@@ -748,6 +783,7 @@ def _whole_lines(text: str) -> str:
 
 _COMMA_NUMBER = re.compile(r"\s*([+-]?(\d{1,3}(\.\d{3})+|\d+)(,\d+)?([eE][+-]?\d+)?|[+-]?inf)\s*")
 _POINT_NUMBER = re.compile(r"\s*[+-]?\d+(\.\d+)?\s*")
+_DIGITS = re.compile(r"\+?[0-9]+")
 _DOTTED = re.compile(r"\d{1,2}\.\d{1,2}\.\d{4}")
 
 
@@ -830,10 +866,10 @@ def _is_code_each(vals: pd.Series, total: int) -> bool:
     return any(len(v) > 1 and v[0] == "0" for v in vals) or too_big or (longest >= 16 and len(vals) < total)
 
 
-_MARKED = r'[%s\n]"?(?:0\d+|N/?A|n/a|None|\+\d{7,})"?(?=[%s\r\n])'
+_MARKED = r'[%s\n]"?(?:0\d+|N/?A|n/a|None|\+\d{7,})"?(?=[%s\r\n]|\Z)'
 
 
-def _with_later_rows(p: Path, enc: str, sep: str, skip, sample: pd.DataFrame, use) -> pd.DataFrame:
+def _with_later_rows(p: Path, enc: str, sep: str, skip, sample: pd.DataFrame, use, trailing: bool = False) -> pd.DataFrame:
     """The sample plus rows from the rest of the file: every row with a code such as 01234 or a word such as NA, which may
     start far down, and in a big file some pieces from all over it."""
     if len(sample) < 2000 or enc.startswith("utf-16"):  # the sample is the whole file
@@ -859,7 +895,7 @@ def _with_later_rows(p: Path, enc: str, sep: str, skip, sample: pd.DataFrame, us
     try:
         full = pd.read_csv(p, sep=sep, encoding=enc, nrows=0, skiprows=skip).columns
         text = (x.rstrip(b"\r").decode(enc, "replace") for x in lines)
-        rows = [r for r in csv.reader(text, delimiter=sep) if len(r) == len(full)]
+        rows = [r[:len(full)] for r in csv.reader(text, delimiter=sep) if len(r) == len(full) + trailing]
         more = pd.DataFrame(rows, columns=full, dtype="str").replace({"": None})
         return pd.concat([sample, more[list(sample.columns)]], ignore_index=True)
     except (ValueError, csv.Error, KeyError):
@@ -1025,6 +1061,13 @@ def _sheet_settings(book, s: str, opts) -> tuple[dict, list, dict] | None:
     chosen = {c: k for c, k in _by_column(opts.get("kinds"), names).items() if c in sample.columns}
     codes = [c for c in sample.columns if chosen.get(c) == "text" or (isinstance(c, str) and c not in chosen and (
         _is_code(sample[c]) or all(isinstance(v, str) for v in sample[c].dropna()) and _written_unlike_a_number(sample[c].dropna().tolist())))]
+    if len(sample) == 2000:  # the sample was cut: a column of digits so far may hold 00042 further down
+        digits = [c for c in sample.columns if isinstance(c, str) and c not in chosen and c not in codes
+                  and _all(sample[c].map(lambda v: v if isinstance(v, str) else "-", na_action="ignore"), _DIGITS)]
+        loaded = {**kw, **({"nrows": int(opts["nrows"])} if opts.get("nrows") else {})}
+        _excel_rows(opts, loaded, skip, bool(header), rows)
+        if digits and (loaded.get("nrows", 2001) > 2000 or loaded.get("skiprows") != kw.get("skiprows")):
+            codes += _later_codes(book, s, sorted(names.index(c) for c in digits), {**loaded, **missing})
     if codes:
         args["dtype"] = {c: "str" for c in codes}
     args.update(missing)
@@ -1042,6 +1085,18 @@ def _sheet_settings(book, s: str, opts) -> tuple[dict, list, dict] | None:
         elif kind == "date" and not pd.api.types.is_datetime64_any_dtype(inferred):
             after.append((c, _date_kind(sample[c][sample[c].map(lambda v: isinstance(v, str))], opts.get("day_first"), ambiguous, c)))
     return args, after, {"skip": skip, "header": bool(header), "columns": names, "top": top, "ambiguous": ambiguous}
+
+
+def _later_codes(book, s: str, positions: list, kw: dict) -> list:
+    """Which of these columns (digits in the sample) hold a code in the rows that are loaded: read_excel would make 42 of the text "00042".
+    Reads the sheet again, these columns only."""
+    full = pd.read_excel(book, sheet_name=s, usecols=positions, dtype=object, **kw)
+    out = []
+    for c in full.columns:
+        vals = full[c].dropna().tolist()
+        if _is_code(full[c].map(str, na_action="ignore")) or all(isinstance(v, str) for v in vals) and _written_unlike_a_number(vals):
+            out.append(c)
+    return out
 
 
 def _excel_rows(opts, args: dict, skip: int, header: bool, rows):
@@ -1185,8 +1240,12 @@ def _written_unlike_a_number(values: list) -> bool:
     return bool(vals) and any(not re.fullmatch(r"-?(0|[1-9]\d*)(\.\d*[1-9])?", v) for v in vals)
 
 
+# the names of the columns that read_json turns into dates
+_JSON_DATE_NAME = re.compile(r".*(_at|_time)|modified|date|datetime|timestamp.*", re.I | re.S)
+
+
 def _json(p: Path, name: str, shown_path: str) -> str:
-    args, after = [], []
+    args, after, columns = [], [], {}
     if p.stat().st_size <= 64 << 20:
         raw = p.read_bytes()
         enc = "utf-8-sig" if raw.startswith(codecs.BOM_UTF8) else _decode(raw, False)[0]
@@ -1212,22 +1271,66 @@ def _json(p: Path, name: str, shown_path: str) -> str:
                 return f"import json\nfrom pathlib import Path\n\n{code}"
             if not any(isinstance(v, (list, dict)) for v in data.values()):  # one record
                 raise OpError(f"{p.name} holds a single record, not a table. A table is a list of records: [{{...}}, {{...}}].")
+            index = dict.fromkeys(i for v in data.values() if isinstance(v, dict) for i in v)  # {column: {row: value}} or {column: [values]}
+            columns = {k: [v.get(i) for i in index] if isinstance(v, dict) else v if isinstance(v, list) else [v] for k, v in data.items()}
         elif isinstance(data, list) and all(isinstance(r, dict) for r in data):
-            texts = {}  # numbers written as texts, such as "01234", stay as they are
-            for r in data:
-                for k, v in r.items():
-                    if isinstance(v, str) and k not in texts and v[:1] in "0123456789+-.":
-                        texts[k] = None
-            ids = [k for k in texts if all(isinstance(r.get(k), (str, type(None))) for r in data) and (
-                _is_code(pd.Series([r.get(k) for r in data], dtype=object)) or _written_unlike_a_number([r.get(k) for r in data]))]
-            if ids:
-                args.append("dtype={" + ", ".join(f'{lit(c)}: "str"' for c in ids) + "}")
-            dates = [k for k in texts if k not in ids and _all(pd.Series([r.get(k) for r in data[:2000]], dtype=object).astype("str"), _ISO)]
-            after = [f'{name}[{lit(c)}] = pd.to_datetime({name}[{lit(c)}], format="ISO8601")' for c in dates]
-            flags = {k for r in data for k, v in r.items() if isinstance(v, bool)}  # true/false with a null: read_json makes 1.0, 0.0 and blank of them
-            after += [f'{name}[{lit(c)}] = {name}[{lit(c)}].astype("boolean")' for c in flags
-                      if all(isinstance(r.get(c), (bool, type(None))) for r in data) and any(r.get(c) is None for r in data)]
+            columns = {k: [r.get(k) for r in data] for k in dict.fromkeys(k for r in data for k in r)}
+        if columns and all(re.fullmatch(r"-?\d+", k) for k in columns):  # read_json makes numbers of such column names
+            columns = {int(k): v for k, v in columns.items()}
+        texts = [k for k, vals in columns.items() if any(isinstance(v, str) and v[:1] in tuple("0123456789+-.") for v in vals)]
+        # numbers written as texts, such as "01234", stay as they are
+        ids = [k for k in texts if all(isinstance(v, (str, type(None))) for v in columns[k]) and (
+            _is_code(pd.Series(columns[k], dtype=object)) or _written_unlike_a_number(columns[k]))]
+        dates = [k for k in texts if k not in ids and _all(pd.Series(columns[k], dtype=object).astype("str"), _ISO)]
+        after = [f'{name}[{lit(c)}] = pd.to_datetime({name}[{lit(c)}], format="ISO8601")' for c in dates]
+        flags = [k for k, vals in columns.items()  # true/false with a null: read_json makes 1.0, 0.0 and blank of them
+                 if any(isinstance(v, bool) for v in vals) and all(isinstance(v, (bool, type(None))) for v in vals) and any(v is None for v in vals)]
+        after += [f'{name}[{lit(c)}] = {name}[{lit(c)}].astype("boolean")' for c in flags]
+        # read_json makes dates of the texts in columns with names like "date", month first when they could be read two ways
+        unclear = [k for k, vals in columns.items() if isinstance(k, str) and _JSON_DATE_NAME.fullmatch(k) and any(map(_not_iso, vals))]
+        if unclear:
+            lines = "lines=True" in args
+            now = pd.read_json(io.StringIO(text), lines=lines)
+            unclear = [k for k in unclear if k in now and pd.api.types.is_datetime64_any_dtype(now[k])]
+        if unclear:  # dtype=False keeps the text, and also turns off what read_json does to the other columns: that is written out
+            raw = pd.read_json(io.StringIO(text), lines=lines, dtype=False)
+            done = {*unclear, *ids, *dates, *flags}
+            after = [*(x for c in now.columns if c not in done and (x := _as_read(f"{name}[{lit(c)}]", now[c], raw[c]))), *after]
+            args.append("dtype=False")
+        elif ids:
+            args.append("dtype={" + ", ".join(f'{lit(c)}: "str"' for c in ids) + "}")
     return "\n".join([f"{name} = pd.read_json({', '.join([lit(shown_path), *args])})", *after])
+
+
+def _not_iso(v) -> bool:
+    """A text that is neither an ISO date nor a number."""
+    if not isinstance(v, str) or v in ("", "NaT") or _ISO_ZONE.match(v):
+        return False
+    try:
+        float(v)
+    except ValueError:
+        return True
+    return False
+
+
+def _as_read(ref: str, now: pd.Series, raw: pd.Series) -> str | None:
+    """The line that turns a column of read_json(dtype=False) (`raw`) into what plain read_json gives (`now`)."""
+    if now.dtype == raw.dtype:
+        return None
+    if now.dtype.kind in "if":
+        return f'{ref} = {ref}.astype("{now.dtype}")'
+    if not pd.api.types.is_datetime64_any_dtype(now):
+        return None
+    if all(isinstance(v, str) and _ISO_ZONE.match(v) for v in raw.dropna()):
+        return f'{ref} = pd.to_datetime({ref}, format="ISO8601")'
+    numbers = pd.to_numeric(raw, errors="coerce")  # epoch numbers: find their unit
+    for unit in ("s", "ms", "us", "ns"):
+        try:
+            if ((pd.to_datetime(numbers, unit=unit) == now) | now.isna()).all():
+                return f'{ref} = pd.to_datetime(pd.to_numeric({ref}), unit="{unit}")'
+        except (ValueError, OverflowError, TypeError):
+            pass
+    return None
 
 
 def import_notice(report: dict) -> str | None:
@@ -1240,7 +1343,7 @@ def import_notice(report: dict) -> str | None:
         for c, kind in after:
             try:
                 if how == "text":
-                    keep = {k: v for k, v in args.items() if k in ("sep", "encoding", "skiprows", "header", "nrows", "keep_default_na", "na_values")}
+                    keep = {k: v for k, v in args.items() if k in ("sep", "encoding", "skiprows", "header", "index_col", "nrows", "keep_default_na", "na_values")}
                     engine = {"engine": "python"} if len(args.get("sep", ",")) > 1 else {}
                     raw = pd.read_csv(p, usecols=[c], dtype=str, **keep, **engine)[c]
                 else:
@@ -1299,7 +1402,7 @@ def save_code(sheet: str, df: pd.DataFrame, path: Path, cwd=None, options: dict 
     plain = row_numbers_only(df)
     if ext == ".json":  # to_json cannot leave the index out of records, so move a real index into a column
         frame = sheet if plain else f"{sheet}.reset_index()"
-        dates = ', date_format="iso", date_unit="us"' if any(str(t).startswith("datetime") for t in df.dtypes) else ""
+        dates = ', date_format="iso", date_unit="us"' if _has_dates(df) or (not plain and _has_dates(df.index.to_frame())) else ""
         if any(str(t).lower().startswith("float") for t in df.dtypes):
             dates += ", double_precision=15"  # pandas keeps 10 digits otherwise
         return f'{frame}.to_json({target}, orient="records", indent=2{dates})'
@@ -1322,6 +1425,18 @@ def save_code(sheet: str, df: pd.DataFrame, path: Path, cwd=None, options: dict 
     return "\n".join([*lines, f"{frame}.{method}({target}{', index=False' if plain else ''}{extra})"])
 
 
+def _has_dates(df: pd.DataFrame) -> bool:
+    """Dates anywhere, also plain date objects (what .dt.date gives): to_json writes epoch numbers unless told otherwise."""
+    for j, t in enumerate(df.dtypes):
+        if str(t).startswith("datetime"):
+            return True
+        if t == object or isinstance(t, pd.CategoricalDtype):
+            values = t.categories if isinstance(t, pd.CategoricalDtype) else df.iloc[:, j]
+            if any(isinstance(v, datetime.date) for v in values):
+                return True
+    return False
+
+
 def _has_formula_text(df: pd.DataFrame) -> bool:
     """Does a cell, a column name or the index hold text that starts with =?"""
     def starts(values) -> bool:
@@ -1337,12 +1452,28 @@ def _has_formula_text(df: pd.DataFrame) -> bool:
     return False
 
 
+def _long_ints(col: pd.Series) -> list:
+    """The whole numbers of a column that have 16 digits or more, as Python ints. Numbers held as text or as floats are not looked at."""
+    t = col.dtype
+    if isinstance(t, pd.CategoricalDtype):
+        col = col.astype(object)
+        t = col.dtype
+    if pd.api.types.is_integer_dtype(t):
+        a = col.dropna().to_numpy()
+        return a[(a >= 10**15) | (a <= -10**15)].tolist() if len(a) else []
+    if t != object or pd.api.types.infer_dtype(col, skipna=True) not in ("integer", "mixed", "mixed-integer"):
+        return []
+    return [int(v) for v in col if isinstance(v, (int, np.integer)) and not isinstance(v, bool) and abs(int(v)) >= 10**15]
+
+
 def save_notice(df: pd.DataFrame, ext: str) -> str | None:
     """What a file type cannot keep of this sheet, said in plain words (None when it keeps everything)."""
     said = []
-    for j, t in enumerate(df.dtypes):
-        name = df.columns[j]
-        col = df.iloc[:, j]
+    columns = [(df.columns[j], df.iloc[:, j]) for j in range(df.shape[1])]
+    if ext in (".xlsx", ".json") and not row_numbers_only(df):  # a real index is written too
+        columns = [(n if n is not None else "index", pd.Series(df.index.get_level_values(i))) for i, n in enumerate(df.index.names)] + columns
+    for name, col in columns:
+        t = col.dtype
         if ext == ".json" and pd.api.types.is_float_dtype(t):
             n = int(np.isinf(col.to_numpy(dtype="float64", na_value=np.nan)).sum())
             if n:
@@ -1351,14 +1482,16 @@ def save_notice(df: pd.DataFrame, ext: str) -> str | None:
         if ext in (".xlsx", ".json") and pd.api.types.is_timedelta64_dtype(t):
             said.append(f'The durations in "{name}" are written as numbers ({"days" if ext == ".xlsx" else "milliseconds"}), so they come back as numbers, not durations. '
                         "Save as .parquet or .csv to keep them.")
-        if ext == ".json" and pd.api.types.is_integer_dtype(t) and col.isna().any() and (col.dropna().abs() > 2**53).any():
-            said.append(f'"{name}" has blanks and numbers above 9,007,199,254,740,992: a JSON file opens it as decimal numbers, which lose the last digits. '
-                        "Save as .csv or .parquet to keep them.")
-        if ext == ".xlsx" and pd.api.types.is_integer_dtype(t) and len(col.dropna()):
-            n = int((col.dropna().abs() > 2**53).sum())
+        if ext == ".json" and col.isna().any() and (pd.api.types.is_integer_dtype(t) or (t == object and pd.api.types.infer_dtype(col, skipna=True) == "integer")):
+            if any(float(v) != v for v in _long_ints(col)):  # read back as floats: only numbers a float cannot hold change
+                said.append(f'"{name}" has blanks and very long numbers, so when this JSON file is opened again they are read as decimal numbers, '
+                            "which lose the last digits. Save as .csv or .parquet to keep them.")
+        if ext == ".xlsx":
+            # Excel keeps 15 digits (zeros at the end do not count), in a number that holds about 16
+            n = sum(len(str(abs(v)).rstrip("0")) > 15 or float(v) != v for v in _long_ints(col))
             if n:
-                said.append(f'{n} {"number" if n == 1 else "numbers"} in "{name}" above 9,007,199,254,740,992 {"loses its" if n == 1 else "lose their"} last digits in an Excel file '
-                            "(it keeps 15 digits). Save as .csv or .parquet to keep them, or make the column text first.")
+                said.append(f'{n:,} {"number" if n == 1 else "numbers"} in "{name}" {"has" if n == 1 else "have"} more than 15 digits. Excel keeps only 15, so the last digits '
+                            'are changed in this file. To keep them, save as .csv or .parquet, or use "Excel workbook", which writes them as text.')
     return " ".join(said) or None
 
 
@@ -1412,12 +1545,13 @@ def estimate(path, cwd=None) -> Estimate | None:
             for _ in range(skip + 1):
                 top = raw.find(b"\n", top) + 1 or top
             body = raw[top:] or raw
+            index = {"index_col": False} if not _no_header(text, sep, skip) and _trailing_sep(text, sep, skip, size > len(raw)) else {}
             rows = max(1, round((size - top) * max(1, body.count(b"\n")) / len(body)))
             if _no_header(text, sep, skip) or len(next(csv.reader(text.splitlines()[skip:skip + 1], delimiter=sep[-1]), [])) > _WIDE:
                 kw = dict(header=None) if _no_header(text, sep, skip) else {}
-                sample = pd.read_csv(p, sep=sep, encoding=enc, skiprows=skip, nrows=50, low_memory=False, **kw)
+                sample = pd.read_csv(p, sep=sep, encoding=enc, skiprows=skip, nrows=50, low_memory=False, **kw, **index)
                 return _text_estimate(_scaled(sample.memory_usage(deep=True, index=False), len(sample), rows), size)
-            kw = dict(sep=sep, encoding=enc, skiprows=skip, nrows=20000, engine="python" if len(sep) > 1 else "c")
+            kw = dict(sep=sep, encoding=enc, skiprows=skip, nrows=20000, engine="python" if len(sep) > 1 else "c", **index)
             probe = pd.read_csv(p, dtype=str, **{**kw, "nrows": 2000})
             dates = [c for c in probe.columns if _is_iso_dates(probe[c])]
             sample = pd.read_csv(p, parse_dates=dates, **kw)
