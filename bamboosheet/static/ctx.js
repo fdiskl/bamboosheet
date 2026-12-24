@@ -23,6 +23,7 @@ export function applyState(st, fromMutation) {
 
 export function setSheet(name) {
   if (name === ctx.sheetName) return;
+  ctx.grid?.commitEdit(null); // an open cell editor belongs to the sheet it was typed in: kept, while sheetName still names that sheet
   ctx.sheetName = name; ctx.lostSheet = null;
   emit('state', { state: ctx.state, sheetChanged: true, fromMutation: false });
 }

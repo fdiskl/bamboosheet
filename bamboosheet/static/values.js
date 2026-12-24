@@ -124,7 +124,7 @@ export class ValueBar {
       if (this.grid.isEditing()) return;
       if (!isNew && (v.formula || v.was_formula)) input.value = v.formula || v.was_formula;
       input.select(); el.classList.add('on');
-      this.bar.bind({ name: isNew ? 'new' : v.name, typed: (t) => { input.value = t; input.dataset.edited = '1'; }, commit, cancel: () => { revert(); } }, input.value);
+      this.bar.bind({ name: isNew ? 'new' : v.name, typed: (t) => { input.value = t; input.dataset.edited = '1'; }, edited: () => input.dataset.edited === '1', commit, cancel: () => { revert(); } }, input.value);
       if (v && v.was_formula && !v.formula) this.bar.setNote('Calculated before the rows changed', { label: 'Calculate again here', run: () => commit(v.was_formula) });
       else if (v && !v.formula && v.code_from) this.bar.setNote(`From step ${v.step ?? ''}: ${String(v.code_from.code || '').split('\n')[0].trim().slice(0, 90)}`, { label: 'Show the step', run: () => this.onStep?.(v.code_from.id) });
     });

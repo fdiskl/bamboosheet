@@ -477,13 +477,16 @@ function showCode(code) {
     if (r.open && !opened) { const x = ctrls.find((c) => c.f.key === r.open); if (x?.f.more) { opened = true; more.reveal(); flash(x.wrap, `${x.f.short || x.f.label || x.f.text}, in More options`); } }
   };
   m.foot.append(why, h('button', { class: 'btn', type: 'button', onClick: () => m.close() }, 'Cancel'), okBtn);
+  let busy = false;   // a second Enter must not apply twice; the disabled button does not stop the form's submit
   async function apply() {
+    if (busy) return;
     err.textContent = ''; tried = true;
     let p; try { p = params(); } catch (e) { err.textContent = e.message; return; }
-    okBtn.disabled = true;
+    busy = true; okBtn.disabled = true;
     const onError = (e) => { err.textContent = e.message; };
-    const st = step ? await mutation('step_update', { id: step.id, params: p }, { onError }) : await runOp(op, p, { sheet: sheet !== undefined ? sheet : ctx.sheetName, onError });
-    okBtn.disabled = false;
+    let st;
+    try { st = step ? await mutation('step_update', { id: step.id, params: p }, { onError }) : await runOp(op, p, { sheet: sheet !== undefined ? sheet : ctx.sheetName, onError }); }
+    finally { busy = false; okBtn.disabled = false; }
     if (st) {
       m.close(); ctx.grid?.focus();
       if (op === 'compare' && !step) { // the counts are in the label of the step, which is out of sight in the panel
@@ -972,12 +975,14 @@ export async function openOpDialog(op, opts = {}) {
 const LAST = 'bamboosheet.lastdir';
 const rememberDir = (p) => { try { localStorage.setItem(LAST, p); } catch { /* storage blocked */ } };
 const lastDir = () => { try { return localStorage.getItem(LAST) || undefined; } catch { return undefined; } };
-export const joinPath = (dir, name) => (name.startsWith('/') || /^[A-Za-z]:[\\/]/.test(name) ? name : dir.replace(/[\\/]+$/, '') + '/' + name);
+const isFullPath = (name) => name.startsWith('/') || /^[A-Za-z]:[\\/]/.test(name);
+export const joinPath = (dir, name) => (isFullPath(name) ? name : dir.replace(/[\\/]+$/, '') + '/' + name);
 const fmtSize = (n) => (n == null ? '' : n < 1024 ? n + ' B' : n < 1048576 ? (n / 1024).toFixed(0) + ' KB' : (n / 1048576).toFixed(1) + ' MB');
 
 const DRIVES = '::drives';
+export const NO_FOLDER = 'The folder could not be listed. Choose another folder, or type a full path.';
 export function browser({ onFile, onActivate, onDrives, mode }) {
-  let cur = '', parent = null, drives = false;
+  let cur = '', parent = null, drives = false, pending = null, asked = 0;
   const pathIn = h('input', { class: 'path', spellcheck: false, 'aria-label': 'Folder' });
   const up = h('button', { type: 'button', class: 'btn small', title: 'Parent folder', onClick: () => parent && go(parent) }, icon('up', 12));
   const list = h('div', { class: 'files', role: 'listbox', 'aria-label': 'Files' });
@@ -991,10 +996,22 @@ export function browser({ onFile, onActivate, onDrives, mode }) {
     for (const row of list.children) { const hit = !q || row.querySelector('.fname')?.textContent.toLowerCase().includes(q); row.hidden = !hit; if (hit) shown++; }
     msg.textContent = q && !shown && list.children.length ? 'No file here has this in its name.' : '';
   };
-  async function go(path) {
+  function go(path) {
+    const my = ++asked;
+    pending = load(path, my).then((listed) => { if (my === asked) pending = null; return listed; });
+    return pending;
+  }
+  // For OK / Enter: wait for the listing that is on its way. False: there is no folder to put this name in.
+  async function folderFor(name) {
+    let listed = true;
+    while (pending) listed = await pending;
+    return isFullPath(name) || (listed && !!cur);
+  }
+  async function load(path, my) {
     msg.textContent = '';
     try {
       const r = await call('ls', path ? { path } : {});
+      if (my !== asked) return true; // another folder was asked for since
       cur = r.path; parent = r.parent; drives = !!r.drives || r.path === DRIVES;
       pathIn.value = drives ? 'This PC' : cur; if (!drives) rememberDir(cur);
       onDrives?.(drives);
@@ -1015,11 +1032,12 @@ export function browser({ onFile, onActivate, onDrives, mode }) {
       }
       if (!r.entries.length) msg.textContent = 'This folder is empty.';
       narrow = ''
-    } catch (e) { msg.textContent = e.message; }
+      return true;
+    } catch (e) { if (my === asked) msg.textContent = e.message; return false; }
   }
   pathIn.addEventListener('keydown', (e) => { if (e.isComposing) return; if (e.key === 'Enter') { e.preventDefault(); go(pathIn.value.trim() === 'This PC' ? DRIVES : pathIn.value.trim()); } });
   go(lastDir());
-  return { el, go, narrow: (q) => { narrow = q; applyNarrow(); }, get cur() { return cur; }, get drives() { return drives; } };
+  return { el, go, folderFor, narrow: (q) => { narrow = q; applyNarrow(); }, get cur() { return cur; }, get drives() { return drives; } };
 }
 
 export function openFileDialog({ reveal } = {}) {
@@ -1040,17 +1058,22 @@ export function openFileDialog({ reveal } = {}) {
   const withSettings = h('button', { class: 'btn', title: 'See the lines of the file and choose how it is read', onClick: () => go(true) }, 'Open with settings\u2026');
   m.foot.append(h('button', { class: 'btn', onClick: () => m.close() }, 'Cancel'), withSettings, ok);
   name.addEventListener('keydown', (e) => { if (e.key === 'Enter') { e.preventDefault(); go(); } });
+  let busy = false;
   async function go(settings = false) {
-    if (br.drives) { err.textContent = 'Open a drive and pick a file in it.'; return; }
+    if (busy) return;
     if (!name.value.trim()) { err.textContent = 'Pick a file first.'; return; }
-    err.textContent = ''; ok.disabled = true;
+    err.textContent = ''; busy = true; ok.disabled = true;
+    const listed = await br.folderFor(name.value.trim());
+    if (!m.el.isConnected) return; // closed while the folder was still being listed
+    const stop = br.drives ? 'Open a drive and pick a file in it.' : !listed ? NO_FOLDER : !name.value.trim() ? 'Pick a file first.' : '';
+    if (stop) { err.textContent = stop; busy = false; ok.disabled = false; return; }
     const path = joinPath(br.cur, name.value.trim());
-    if (settings === true) { ok.disabled = false; m.close(); openImportDialog({ path, replace: replace.checked }); return; }
+    if (settings === true) { m.close(); openImportDialog({ path, replace: replace.checked }); return; }
     const st = await mutation('open', { path, replace: replace.checked, ask: true }, { onError: (e) => {
       if (e.body?.large) { m.close(); largeDialog(e, path, replace.checked); }
       else if (e.body?.import) { m.close(); openImportDialog({ path, replace: replace.checked, reason: e.message }); }
       else err.textContent = e.message;
-    } });
+    } }).finally(() => { busy = false; });
     ok.disabled = false;
     if (st) { m.close(); ctx.grid?.focus(); }
   }
@@ -1099,12 +1122,17 @@ export function saveDialog(kind, { reveal } = {}) {
       h('div', { class: 'fhelp', text: isData ? 'The format follows the extension: .csv, .xlsx, .parquet or .json.' : 'A .py file with # %% cells. Use .ipynb from Export code for a notebook.' })), isData ? csvBox.el : null, err]);
   showCsv();
   m.foot.append(h('button', { class: 'btn', onClick: () => m.close() }, 'Cancel'), ok);
-  name.addEventListener('keydown', (e) => { if (e.key === 'Enter') { e.preventDefault(); if (!confirmPart) go(); } });   // once a part was asked about, only a click on the button confirms
+  name.addEventListener('keydown', (e) => { if (e.key === 'Enter') { e.preventDefault(); if (!e.repeat && !confirmPart) go(); } });   // once a part was asked about, only a click on the button confirms
+  let busy = false;
   async function go() {
-    if (br.drives) { err.textContent = 'Open a drive and a folder first. Files cannot be saved in This PC.'; return; }
+    if (busy) return;
     if (!name.value.trim()) { err.textContent = 'Type a file name.'; return; }
+    busy = true; ok.disabled = true;
+    const listed = await br.folderFor(name.value.trim());
+    if (!m.el.isConnected) return; // closed while the folder was still being listed
+    const stop = br.drives ? 'Open a drive and a folder first. Files cannot be saved in This PC.' : !listed ? NO_FOLDER : !name.value.trim() ? 'Type a file name.' : '';
+    if (stop) { err.textContent = stop; busy = false; ok.disabled = br.drives; return; }
     const path = joinPath(br.cur, name.value.trim());
-    ok.disabled = true;
     const onError = (e) => {
       if (e.body?.part) {   // the sheet holds only a part of its file: said before anything is written, and asked again
         confirmPart = true; err.textContent = e.message;
@@ -1124,7 +1152,7 @@ export function saveDialog(kind, { reveal } = {}) {
     try {
       if (isData) r = await mutation('save_data', { sheet: sheetSel ? sheetSel.value : ctx.sheetName, path, overwrite, ...(confirmPart ? { confirm_part: true } : {}), ...(csvNow() ? { options: { sep: sepSel.value, decimal: decSel.value, encoding: encSel.value } } : {}) }, { onError });
       else r = await mutation('save_script', { path, overwrite, ...(dataOpt && withData.checked ? { with_data: true } : {}) }, { onError });
-    } finally { ok.disabled = false; }
+    } finally { busy = false; ok.disabled = false; }
     if (r) {
       m.close();
       const t = await import('./toast.js');

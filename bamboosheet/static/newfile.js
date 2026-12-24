@@ -1,7 +1,7 @@
 // "Run the same steps on a new file": choose the file, read what is the same and what is not, then run every step on it.
 import { h, add, clear, fmtInt } from './util.js';
 import { ctx, mutation, call, runOp } from './ctx.js';
-import { modal, errorBox, browser, joinPath } from './dialogs.js';
+import { modal, errorBox, browser, joinPath, NO_FOLDER } from './dialogs.js';
 import * as toast from './toast.js';
 
 const opens = () => (ctx.state?.steps || []).filter((s) => s.op === 'open' && s.params?.path);
@@ -41,8 +41,12 @@ export async function openNewFile({ step, goStep }) {
     const intro = h('p', { class: 'plain', text: introText() });
     add(m.body, [intro, pickSrc, br.el, h('div', { class: 'field' }, h('label', { class: 'flabel', text: 'File' }), name), err]);
     go.onclick = async () => {
-      if (br.drives || !name.value.trim()) { err.textContent = 'Pick a file first.'; return; }
+      if (!name.value.trim()) { err.textContent = 'Pick a file first.'; return; }
       err.textContent = ''; go.disabled = true;
+      const listed = await br.folderFor(name.value.trim());
+      if (!m.el.isConnected) return; // closed while the folder was still being listed
+      const stop = br.drives || !name.value.trim() ? 'Pick a file first.' : !listed ? NO_FOLDER : '';
+      if (stop) { err.textContent = stop; go.disabled = false; return; }
       const path = joinPath(br.cur, name.value.trim());
       try { await compareView(path); } catch (e) { err.textContent = e.message; } finally { go.disabled = false; }
     };

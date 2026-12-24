@@ -30,6 +30,13 @@ export function info(message, ms = 4000, action) {
   setTimeout(() => { el.remove(); if (infoEl === el) infoEl = null; }, ms);
 }
 
+// A warning about something that was not done. A line of its own: neither a message nor the line about a step replaces it.
+export function warn(message, ms = 10000) {
+  const el = h('div', { class: 'fx-toast warn', role: 'alert' }, h('span', { class: 'msg', text: message }));
+  ensure().append(el);
+  setTimeout(() => el.remove(), ms);
+}
+
 // A quiet line about what a step did. Not a toast: it never asks for anything, and it stands out only when `warn` is set.
 let fx = null;
 export function effect(text, warn = false, ms = 6000) {
