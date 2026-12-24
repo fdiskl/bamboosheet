@@ -797,6 +797,27 @@ def _big_whole_numbers_with_blanks(col: pd.Series) -> bool:
 def _is_code(col: pd.Series) -> bool:
     """Digits that are a name, not an amount: 01234, +358401234567, or so long that a number would lose digits."""
     vals = col.dropna()
+    if isinstance(vals.dtype, pd.StringDtype):  # text from read_csv: looked at as a whole, not value by value (ten times quicker)
+        return _is_code_text(vals, len(col))
+    return _is_code_each(vals, len(col))
+
+
+def _is_code_text(vals: pd.Series, total: int) -> bool:
+    """`_is_code_each` on a column of text, with the string methods of pandas. [0-9] and not \\d: only ASCII digits count."""
+    if not len(vals) or not vals.str.fullmatch(r"\+?[0-9]+(\.[0-9]+)?").all():
+        return False
+    if not vals.str.fullmatch(r"\+?[0-9]+").all():  # with decimals among them: only a leading zero (007 above 1.50) makes it a code
+        return bool(vals.str.match(r"\+?0[0-9]").any())
+    size = vals.str.len()
+    if (vals.str.startswith("+") & (size > 7)).any():  # phone numbers
+        return True
+    longest = int(size.max())
+    too_big = longest >= 19 and any(not -(2**63) <= int(v) < 2**63 for v in vals)  # what int64 holds is read as a number
+    return bool((vals.str.startswith("0") & (size > 1)).any()) or too_big or (longest >= 16 and len(vals) < total)
+
+
+def _is_code_each(vals: pd.Series, total: int) -> bool:
+    """The same, value by value: for values of any kind (and what the tests compare the quick one with)."""
     if not len(vals) or not all(isinstance(v, str) and v.isascii() and re.fullmatch(r"\+?\d+(\.\d+)?", v) for v in vals):
         return False
     if not all(v.removeprefix("+").isdigit() for v in vals):  # with decimals among them: only a leading zero (007 above 1.50) makes it a code
@@ -805,7 +826,7 @@ def _is_code(col: pd.Series) -> bool:
         return True
     longest = int(vals.str.len().max())
     too_big = longest >= 19 and any(not -(2**63) <= int(v) < 2**63 for v in vals)  # what int64 holds is read as a number
-    return any(len(v) > 1 and v[0] == "0" for v in vals) or too_big or (longest >= 16 and len(vals) < len(col))
+    return any(len(v) > 1 and v[0] == "0" for v in vals) or too_big or (longest >= 16 and len(vals) < total)
 
 
 _MARKED = r'[%s\n]"?(?:0\d+|N/?A|n/a|None|\+\d{7,})"?(?=[%s\r\n])'
@@ -846,7 +867,12 @@ def _with_later_rows(p: Path, enc: str, sep: str, skip, sample: pd.DataFrame, us
 
 def _header_row(rows: list) -> int:
     """Index of the header when a title or notes stand above the table, else 0. rows: lists of cell values."""
-    filled = [sum(bool(v.strip()) if isinstance(v, str) else (v is not None and v == v and str(v).strip() != "") for v in r) for r in rows]
+    def count(r):
+        try:
+            return sum(map(bool, map(str.strip, r)))  # a row of text, the usual case: ten times quicker in a wide file
+        except TypeError:
+            return sum(bool(v.strip()) if isinstance(v, str) else (v is not None and v == v and str(v).strip() != "") for v in r)
+    filled = [count(r) for r in rows]
     if len(rows) < 3:
         return 0
     width = Counter(n for n in filled if n).most_common(1)
