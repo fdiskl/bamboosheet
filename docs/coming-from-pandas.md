@@ -21,4 +21,5 @@ by_region = sales.groupby("region", as_index=False).agg(total_sum=("total", "sum
 - Edit, move, switch off or delete any step. The later ones run again.
 - Write your own code in the box at the bottom right. Shift+Enter runs it.
 - **Export code** gives a script or a Jupyter notebook that runs without BambooSheet.
+- **Continue in code editor** (above the steps) saves that script next to your data and opens it in VS Code, Cursor, Zed, PyCharm or another editor it finds. It never replaces a script you changed: the next one gets a new name. Set `BAMBOOSHEET_EDITOR` to choose the editor yourself.
 - To use other packages, install BambooSheet in the same environment as them.

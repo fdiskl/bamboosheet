@@ -555,6 +555,8 @@ pre.code.more-l.more-r { -webkit-mask-image: linear-gradient(to right, transpare
 pre.code .cl { display: block; }
 #panel.wrap pre.code .cl, #panel.wrap .preview pre.code .cl { padding-left: 2ch; text-indent: -2ch; }
 .panel-head .tspacer { flex: 1; }
+.panel-head .tbtn { flex: none; white-space: nowrap; }
+.panel-head .tbtn.to-editor { flex: 0 1 auto; min-width: 0; display: block; overflow: hidden; text-overflow: ellipsis; }
 .panel-head .tbtn.txt[aria-pressed="true"] { background: var(--chrome2); color: var(--ink); font-weight: 600; }
 
 .rtable th.new, .rtable td.new { background: var(--hover); }

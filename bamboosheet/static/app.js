@@ -383,6 +383,20 @@ async function exportScript(format, mode) {
   } catch (e) { toast.error(e.message); }
 }
 
+let openingEditor = false;
+async function openInEditor() {
+  if (openingEditor) return;
+  openingEditor = true;
+  editorBtn.disabled = true;
+  try {
+    const r = await mutation('open_editor', {});
+    if (!r) return;
+    const saved = `Saved ${r.path}` + (r.data?.length ? ` and ${r.data.length} data file${r.data.length === 1 ? '' : 's'}` : '');
+    if (r.problem) toast.error(`${saved}. ${r.problem}`);
+    else toast.info(`${saved} and opened it in ${r.editor}. Changes you make there do not show here.`, 8000);
+  } finally { openingEditor = false; editorBtn.disabled = !hasSheets(); }
+}
+
 // ---- toolbar ------------------------------------------------------------------------------
 
 const tb = {};
@@ -524,6 +538,7 @@ on('state', ({ state, sheetChanged, fromMutation }) => {
   renderBars();
   tb.undo.disabled = !state.can_undo; tb.redo.disabled = !state.can_redo;
   for (const k of ['save', 'sort', 'filter', 'clean', 'reshape', 'export']) tb[k].disabled = !any;
+  editorBtn.disabled = !any || openingEditor;
   tb.chart.disabled = !any || !s?.columns.length;
   $('shape').textContent = s ? `${fmtInt(s.rows)} rows × ${fmtInt(s.columns.length)} columns` : '';
   $('shape').disabled = !s || !s.columns.length;
@@ -895,7 +910,8 @@ function setWrap(on, remember = true) {
 // A small menu for what is rarely changed. The panel is closed with the Code button, so there is no second close button here.
 const panelMenuBtn = h('button', { class: 'tbtn', title: 'Settings of the code panel', 'aria-label': 'Panel settings', 'aria-haspopup': 'menu',
   onClick: () => showMenu([{ label: 'Wrap long lines', checkbox: true, checked: wrapBtn.getAttribute('aria-pressed') === 'true', action: () => setWrap(wrapBtn.getAttribute('aria-pressed') !== 'true') }], { anchor: panelMenuBtn }) }, icon('dots', 14));
-const panelHead = h('div', { class: 'panel-head' }, h('span', { class: 'panel-title', text: 'Code' }), h('span', { class: 'tspacer' }), panelMenuBtn);
+const editorBtn = h('button', { class: 'tbtn txt to-editor', type: 'button', title: 'Save the script next to your data and open it in your code editor', onClick: () => openInEditor() }, 'Continue in code editor');
+const panelHead = h('div', { class: 'panel-head' }, h('span', { class: 'panel-title', text: 'Code' }), h('span', { class: 'tspacer' }), editorBtn, panelMenuBtn);
 $('panel').prepend(panelHead);
 try { if (localStorage.getItem('bamboosheet.wrap') !== '0') setWrap(true, false); } catch { setWrap(true, false); }
 applyPanel();
@@ -1041,7 +1057,7 @@ function atEndFirst(what, action) {
 defineAppCommands({
   ctx, grid, info, openOpDialog, runOp, mutation, call, toast,
   openFileDialog, saveDialog, atEndFirst, openChartDialog, openSuggestions, suggestionCount, mergeSimilar, fillByExample, showColumns,
-  openOverview, exportScript, shortcutsDialog, openPopover, openFormatDialog, openHighlightDialog, setNumberFormat, copyRemote, clearRange, fillDown,
+  openOverview, exportScript, openInEditor, shortcutsDialog, openPopover, openFormatDialog, openHighlightDialog, setNumberFormat, copyRemote, clearRange, fillDown,
   showFullValue, markXRow, wideSheet, confirmDialog, pasteAsSheet, openFind, goToColumnDialog, notebook, togglePanel, openImportDialog,
   panelHidden: () => $('app').classList.contains('panel-hidden'),
   openPalette: openCommandSearch,

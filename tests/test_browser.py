@@ -1283,6 +1283,21 @@ def test_save_script_offers_the_data_when_it_came_from_python(browser, tmp_path,
     session.close()
 
 
+def test_continue_in_code_editor_saves_the_script_and_says_where(app, tmp_path, monkeypatch):
+    from bamboosheet import editor
+    opened = []
+    monkeypatch.setattr(editor, "find", lambda: (["ed"], "Ed"))
+    monkeypatch.setattr(editor, "launch", lambda cmd, name, path: opened.append(path))
+    page = app.page
+    page.locator(".panel-head").get_by_role("button", name="Continue in code editor").click()
+    page.locator(".toast", has_text="opened it in Ed").wait_for()
+    assert opened == [tmp_path / "sales.py"] and opened[0].exists()
+    monkeypatch.setattr(editor, "find", lambda: None)
+    page.get_by_role("button", name="Export code").click()
+    page.get_by_role("menuitem", name="Continue in code editor").click()
+    page.locator(".toast.error", has_text="No code editor was found").wait_for()
+
+
 def test_save_script_has_no_data_option_for_plain_files(app):
     page = app.page
     page.get_by_role("button", name="Export code").click()

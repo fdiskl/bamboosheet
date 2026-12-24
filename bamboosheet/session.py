@@ -11,6 +11,7 @@ import functools
 import ctypes
 import hashlib
 import importlib
+import importlib.metadata
 import io
 import json
 import math
@@ -40,7 +41,7 @@ import numpy as np
 import pandas as pd
 
 from . import complete as completion
-from . import columns as columns_view, disk, grid, live, loaders, memory, reuse, same, xlsxbig
+from . import columns as columns_view, disk, editor, grid, live, loaders, memory, reuse, same, xlsxbig
 from .codegen import Generated, OpError, lit
 
 if int(pd.__version__.split(".")[0]) < 3:  # snapshots rely on copy-on-write
@@ -1269,6 +1270,7 @@ class Session:
         self._guard = _Guard()
         self.autosave = autosave
         self.title = title
+        self._edited: tuple | None = None  # (path, bytes) of the script last written for the code editor
         self.cwd = Path(cwd or os.getcwd()).resolve()
         self.rev = 0
         self.url = None
@@ -4836,6 +4838,49 @@ class Session:
             self._saved = self._doc
             note = self._relative_names(p)
             return {"path": str(p), **({"data": [str(f) for f in files]} if with_data else {}), **({"notice": note} if note else {})}
+
+    def _save_for_editor(self) -> dict:
+        """Write the script next to the data, never over a file that is not ours or that was changed since we wrote it."""
+        title = Path(self.title).stem
+        if title == "bamboosheet":  # no name of its own: the first file that was opened gives one
+            title = next((Path(paths[0][1]).stem for s in self._doc.steps if s.info and (paths := s.info.paths)), "analysis")
+        stem = re.sub(r"[^\w-]+", "_", title).strip("_") or "analysis"
+        if stem.lower() in sys.stdlib_module_names or stem.lower() in importlib.metadata.packages_distributions():
+            stem += "_analysis"  # a pandas.py or statistics.py next to a script breaks the imports of the script
+        old = self._edited
+        if old and old[0].parent == self.cwd and re.fullmatch(re.escape(stem) + r"(_\d+)?", old[0].stem):
+            try:
+                if old[0].read_bytes() == old[1]:
+                    return self.save_script(str(old[0]), overwrite=True, with_data=True)
+            except OSError:
+                pass  # deleted or moved: a new one is written
+        n = 1
+        while True:
+            try:
+                return self.save_script(str(self.cwd / f"{stem}{'' if n == 1 else f'_{n}'}.py"), with_data=True)
+            except Exists:
+                n += 1
+
+    def open_editor(self) -> dict:
+        """Save the script next to the data and open it in a code editor. The script is kept when no editor can be opened."""
+        with self._lock:
+            try:
+                out = self._save_for_editor()
+            except OSError as e:
+                raise OpError(f"The script could not be saved in {self.cwd}: {e.strerror or e}.") from None
+            p = Path(out["path"])
+            self._edited = (p, p.read_bytes())
+        name = problem = None
+        try:
+            found = editor.find()
+            if found:
+                editor.launch(*found, p)
+                name = found[1]
+            else:
+                problem = "No code editor was found. Open the file yourself, or set BAMBOOSHEET_EDITOR to the command of your editor."
+        except OpError as e:
+            problem = str(e)
+        return {**out, "editor": name, "problem": problem}
 
     def _relative_names(self, p: Path) -> str | None:
         """A sentence when hand-written code reads or writes files by relative name and the script now lives in another folder."""
