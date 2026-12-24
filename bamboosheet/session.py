@@ -40,7 +40,7 @@ import numpy as np
 import pandas as pd
 
 from . import complete as completion
-from . import columns as columns_view, disk, grid, live, loaders, memory, reuse, same
+from . import columns as columns_view, disk, grid, live, loaders, memory, reuse, same, xlsxbig
 from .codegen import Generated, OpError, lit
 
 if int(pd.__version__.split(".")[0]) < 3:  # snapshots rely on copy-on-write
@@ -92,6 +92,36 @@ def _drives() -> list[str] | None:
         return list(os.listdrives())
     except AttributeError:  # Python before 3.12
         return [f"{c}:\\" for c in "ABCDEFGHIJKLMNOPQRSTUVWXYZ" if os.path.exists(f"{c}:\\")]
+
+
+def _excel_reads(code: str) -> dict:
+    """{sheet variable: {"sheet": name of the sheet in the file or None, "kw": the literal arguments}} of the `x = pd.read_excel(...)` lines."""
+    out = {}
+    try:
+        tree = ast.parse(code)
+    except SyntaxError:
+        return out
+    for node in tree.body:
+        call = node.value if isinstance(node, ast.Assign) else None
+        if (isinstance(call, ast.Call) and isinstance(call.func, ast.Attribute) and call.func.attr == "read_excel"
+                and len(node.targets) == 1 and isinstance(node.targets[0], ast.Name)):
+            kw = {}
+            for k in call.keywords:
+                if k.arg:
+                    try:
+                        kw[k.arg] = ast.literal_eval(k.value)
+                    except Exception:
+                        kw[k.arg] = None  # such as skiprows=[*range(3)]
+            out[node.targets[0].id] = {"sheet": kw.get("sheet_name"), "kw": kw}
+    return out
+
+
+def _only_part(part: dict | None) -> str | None:
+    """The sentence after a save of a sheet that holds a part of its file."""
+    if not part:
+        return None
+    words = Session._part_words(part)
+    return f"The saved file holds {words}, not the whole file."
 
 
 class Exists(OpError):
@@ -1273,7 +1303,7 @@ class Session:
         unsafe = notes and not reuse.harmless(ns, code)
         if unsafe:
             same.part(ns, code)
-        with self._as_script():
+        with self._as_script(), (xlsxbig.lazy_strings() if "read_excel" in code else contextlib.nullcontext()):  # a big sheet's first rows need not all its strings
             try:
                 return _execute(ns, code, render, cwd=self.cwd, guard=self._guard, edit=edit, notes=notes, dark=dark, resize=resize, transparent=transparent, keep=keep)
             except OpError as e:
@@ -2599,7 +2629,7 @@ class Session:
         if not force:
             self._fits(p, options.get("columns"), options.get("nrows"))  # taking the limit off a file must be asked about as well
         report: dict = {}
-        g = loaders.open_code(p, _frames(before), self.cwd, report, again=True, **options)[0]
+        g = self._reading(p, lambda: loaders.open_code(p, _frames(before), self.cwd, report, again=True, **options))[0]
         self._ambiguous = report.get("ambiguous_dates", [])
         g = replace(g, notice=_import_notice(report))
         made = list(dict.fromkeys(n.id for s in ast.parse(g.code).body if isinstance(s, ast.Assign) for n in s.targets
@@ -3189,7 +3219,7 @@ class Session:
         rel = loaders.shown(p, self.cwd)
         return ((rel, str(p)),) if rel != str(p) else ()
 
-    def save_data(self, sheet: str, path: str, overwrite: bool = False, options: dict | None = None) -> dict:
+    def save_data(self, sheet: str, path: str, overwrite: bool = False, options: dict | None = None, confirm_part: bool = False) -> dict:
         with self._lock:
             self._at_end()
             df, p = self._frame(sheet), self._path(path)
@@ -3198,6 +3228,9 @@ class Session:
                 raise OpError(f"{p.name} is a folder. Add a file name.")
             if not p.parent.is_dir():
                 raise OpError(f"The folder {p.parent} does not exist.")
+            part = self._file_part(sheet)
+            if part and not confirm_part:
+                self._ask_part(part, p)
             if p.exists() and not overwrite:
                 raise Exists(f"{p.name} already exists.")
             if p.suffix.lower() == ".xlsx" and (len(df) + 1 > XLSX_ROWS or df.shape[1] + (not loaders.row_numbers_only(df)) > XLSX_COLS):
@@ -3206,7 +3239,21 @@ class Session:
             self._write_safely(df, p, code, ours=True)
             doc = self._doc
             return self._commit(replace(doc, saves=doc.saves + (Save(f"Save {sheet} to {p.name}", code, self._paths(p)),)), self._ns,
-                                notice=loaders.save_notice(df, p.suffix.lower()))
+                                notice=" ".join(x for x in (loaders.save_notice(df, p.suffix.lower()), _only_part(part)) if x) or None)
+
+    def _ask_part(self, part: dict, target: Path):
+        """A sheet that holds only a part of its file is saved only when that was said first (and said again, more strongly, when the
+        file to write is the file the part came from: it would be replaced by the part)."""
+        words = self._part_words(part)
+        try:
+            same = target.exists() and part["path"].exists() and os.path.samefile(target, part["path"])
+        except OSError:
+            same = False
+        if same:
+            raise Large(f"Saving here would replace {part['name']} itself with {words}. The rest of the file would be lost. "
+                        "Choose another name, or load all rows first.", part=True, replace_source=True, loaded=part["loaded"], total=part["total"])
+        raise Large(f"This sheet holds {words}. Only these rows are saved. Load all rows first to save the whole file.",
+                    part=True, replace_source=False, loaded=part["loaded"], total=part["total"])
 
     def export_xlsx(self, path: str, overwrite: bool = False, sheets: list | None = None, charts: str = "excel", steps: bool = True,
                     summary: bool = False, split: bool = False) -> dict:
@@ -3771,8 +3818,8 @@ class Session:
             doc = self._doc if not replace_doc else Doc()
             frames = {} if replace_doc else _frames(self._ns)
             report: dict = {}
-            gens = loaders.open_code(p, frames, self.cwd, report, **opts,
-                                     again=any(lit(loaders.shown(Path(p), self.cwd)) in x.code for x in self._doc.steps))
+            gens = self._reading(p, lambda: loaders.open_code(p, frames, self.cwd, report, **opts,
+                                                              again=any(lit(loaders.shown(Path(p), self.cwd)) in x.code for x in self._doc.steps)))
             base = _new_ns()
             settings = {"path": str(p), "options": copy.deepcopy(opts)}  # what the load step is made from: Edit opens the window with it
             steps, ns = self._apply(gens, doc.head, base if replace_doc else self._ns, "open", None, settings, paths=self._paths(p))
@@ -3799,6 +3846,9 @@ class Session:
         params = step.info.params
         opts = params.get("options") or {}
         p = Path(str(params.get("path") or ""))
+        if p.suffix.lower() == ".xlsx":
+            return ("An Excel file cannot be looked at from disk, only loaded. Load all rows, or save the data as Parquet or CSV to scroll "
+                    "through it without loading it.")
         if p.suffix.lower() not in (*loaders.TEXT, ".parquet", ".feather"):
             return "Only text, parquet and feather files can be looked at from disk."
         if opts.get("rows") or opts.get("every") or opts.get("where") or opts.get("drop"):
@@ -3883,6 +3933,12 @@ class Session:
         `rows` is the best figure (a guess while the index is still running), `rows_known` the rows counted so far."""
         with self._lock:
             src = self._disk_source(sheet)
+            excel = self._excel_sheet(sheet)
+            part = self._file_part(sheet) if excel else None
+            if excel and part is None:
+                return {"available": False, "whole": True, "why": "The whole sheet is loaded."}
+            if part:
+                return self._excel_disk(part)
         if isinstance(src, str):
             return {"available": False, "why": src}
         try:
@@ -3899,6 +3955,28 @@ class Session:
             out["why"] = "The file has changed on disk since it was opened. Open it again to see the new rows."
         return out
 
+    def _excel_sheet(self, sheet) -> bool:
+        """Was this sheet read from an Excel file by an open step?"""
+        return any(s.info and s.info.op == "open" and not s.off and isinstance(s.info.params, dict)
+                   and str(s.info.params.get("path") or "").lower().endswith(".xlsx") and sheet in _excel_reads(s.code) for s in self._doc.head)
+
+    def _excel_disk(self, part: dict) -> dict:
+        """The answer of `disk` for a sheet that holds a part of an Excel file. Such a file cannot be scrolled through from disk:
+        `kind: "excel"` tells the page to say how much is loaded and to offer loading, not to extend the grid."""
+        p, found = part["path"], xlsxbig.facts(part["path"]) or {}
+        read = part["read"]
+        name = read["sheet"] if isinstance(read["sheet"], str) else next(iter(found), None)
+        counted = part["chosen"] or self._excel_counted(p, read)   # asked first: a count that ends in between is then seen only by the next answer
+        total = self._excel_total(p, read) if not part["chosen"] else None  # starts the count, which the page asks about again
+        info = found.get(name)
+        out = {"available": True, "kind": "excel", "path": str(p), "bytes": p.stat().st_size, "loaded": part["loaded"],
+               "rows": total, "rows_known": part["loaded"], "done": counted, "chosen": part["chosen"],
+               "touched": part["touched"], "first": part["first"], "estimate_gb": None, "changed": False,
+               "seconds": round(info.seconds(), 1) if info else None}
+        if total is not None and total <= part["loaded"] and not part["touched"] and not part["chosen"]:
+            return {"available": False, "whole": True, "why": "The whole sheet is loaded."}
+        return out
+
     def disk_rows(self, sheet: str, start: int, stop: int, c0: int | None = None, c1: int | None = None) -> dict:
         """Rows start..stop-1 of the file, the same cells as `rows`, read from disk (only the columns c0..c1)."""
         d, loaded = self._disk(sheet)
@@ -3912,6 +3990,9 @@ class Session:
     def _open_step(self, sheet: str) -> tuple:
         """(the load step that made `sheet`, its path, its options)."""
         made = [s for s in self._doc.steps if s.info and s.info.op == "open" and s.info.made == sheet and not s.off]
+        if not made:  # a sheet of a workbook that is not the one shown first
+            made = [s for s in self._doc.steps if s.info and s.info.op == "open" and not s.off and isinstance(s.info.params, dict)
+                    and str(s.info.params.get("path") or "").lower().endswith(".xlsx") and sheet in _excel_reads(s.code)]
         if len(made) != 1 or not isinstance(made[0].info.params, dict):
             raise OpError("This sheet was not opened from a file in one piece of settings, so there is nothing to choose.")
         params = made[0].info.params
@@ -3925,8 +4006,8 @@ class Session:
         would take {rows, estimate_gb (the most memory it takes while reading), result_gb (what stays), total_rows, free_gb, seconds, exact, fits}."""
         with self._lock:
             step, p, opts = self._open_step(sheet)
-            if p.suffix.lower() not in (*loaders.TEXT, ".parquet", ".feather"):
-                raise OpError("Only text, parquet and feather files can be loaded in parts.")
+            if p.suffix.lower() not in (*loaders.TEXT, ".parquet", ".feather", ".xlsx"):
+                raise OpError("Only text, parquet, feather and Excel files can be loaded in parts.")
             if columns is not None and not (isinstance(columns, list) and columns and all_str(columns)):
                 raise OpError("Choose at least one column to load.")
             if keep_rows is not None and (isinstance(keep_rows, bool) or not isinstance(keep_rows, int) or keep_rows < 0):
@@ -3940,7 +4021,7 @@ class Session:
                 new["columns"] = opts["columns"]
             sel = {k: v for k, v in (rows or {}).items() if v is not None}
             if not all:
-                if not sel and not keep_rows and not rows:
+                if not sel and not keep_rows and not rows and columns is None:
                     raise OpError("Say what to load: all, rows or columns.")
                 plain = not sel.get("every", 1) > 1 and not sel.get("where") and not sel.get("from")
                 if plain and sel.get("to"):
@@ -3965,6 +4046,8 @@ class Session:
         d = self._disks_for(p)
         if d is not None and d.done:
             total = d.n
+        if p.suffix.lower() == ".xlsx":  # the rows of the first sheet, once they have been counted in the file
+            total = self._excel_total(p, {"sheet": None, "kw": {}})
         count = total
         exact = not sel.get("where")
         if opts.get("nrows"):
@@ -3977,6 +4060,11 @@ class Session:
         need, peak = est.need(opts.get("columns"), rows_read), est.peak(opts.get("columns"), rows_read)
         reads = min(1.0, (int(sel["to"]) / total) if sel.get("to") and total else 1.0)
         seconds = round(p.stat().st_size * reads / disk.rate(len(est.columns or []) > 500), 1)
+        if p.suffix.lower() == ".xlsx":  # Excel is read at about 13 MB of sheet text a second, whatever the disk
+            sheets = xlsxbig.facts(p) or {}
+            first = next(iter(sheets.values()), None)
+            if first is not None:
+                seconds = round(first.seconds() * (min(1.0, count / total) if total and count else 1.0), 1)
         return {"rows": count if exact else None, "total_rows": total, "estimate_gb": peak / gb, "result_gb": need / gb,
                 "free_gb": free / gb if free else None, "seconds": seconds, "exact": exact, "fits": not free or peak <= OPEN_SHARE * free}
 
@@ -4057,12 +4145,104 @@ class Session:
             hits = [j for j in hits if (j > after if step == 1 else j < after)]
         return (hits[0] if step == 1 else hits[-1]) if hits else None
 
+    def _reading(self, p: Path, read):
+        """Look at the settings of a file (`read` does it). An Excel sheet is looked at by reading some thousands of its rows, which takes
+        seconds for a big one: that can be stopped as well."""
+        if p.suffix.lower() != ".xlsx":
+            return read()
+        return self._guard.run(read)
+
+    def _file_part(self, sheet) -> dict | None:
+        """When `sheet` holds only a part of the file it was read from: {kind, path, name, first, chosen, loaded, touched, total, exact}.
+        `first`: rows asked for from the top, `chosen`: rows picked in another way, `loaded`: rows in the sheet now, `touched`: other steps
+        have worked on the sheet since, `total`: rows of the file as far as it is known from the file (None while it is not), `exact`:
+        it was counted. None for a sheet that holds its whole file (or did not come from one). Reads nothing."""
+        df = self._ns.get(sheet) if isinstance(sheet, str) else None
+        if not isinstance(df, pd.DataFrame):
+            return None
+        head = [s for s in self._doc.head if not s.off]
+        for st in head:
+            if not (st.info and st.info.op == "open" and isinstance(st.info.params, dict)):
+                continue
+            opts = st.info.params.get("options") or {}
+            p = Path(str(st.info.params.get("path") or ""))
+            ext = p.suffix.lower()
+            read = None
+            if ext == ".xlsx":
+                read = _excel_reads(st.code).get(sheet)
+                if not read:
+                    continue
+            elif not (st.info.made == sheet and ext in (*loaders.TEXT, ".parquet", ".feather")):
+                continue
+            first, chosen = opts.get("nrows"), bool(opts.get("rows") or opts.get("keep_rows"))
+            if not first and not chosen:
+                return None
+            mark = re.compile(rf"(?<![\w]){re.escape(sheet)}(?![\w])")
+            touched = any(o is not st and (o.info and o.info.sheet == sheet or mark.search(o.code)) for o in head)
+            if first and not chosen and not touched and len(df) < int(first):
+                return None  # the file had fewer rows than were asked for
+            total, exact = None, False
+            if ext == ".xlsx":
+                total = self._excel_total(p, read, start=False)  # found in the file, but "about": blank rows and formulas may make it differ
+            else:
+                have = self._disks.get(sheet)
+                if have:
+                    try:
+                        total, exact = (int(have[1].n), True) if have[1].done else (int(have[1].rows_estimate()), False)
+                    except Exception:
+                        total = None
+            if first and not chosen and total is not None and total <= int(first) and (exact or ext == ".xlsx"):
+                return None
+            return {"kind": "excel" if ext == ".xlsx" else "text" if ext in loaders.TEXT else "parquet", "path": p, "name": p.name, "first": int(first or 0),
+                    "chosen": chosen, "loaded": len(df), "touched": touched, "total": total or None, "exact": exact, "read": read}
+        return None
+
+    @staticmethod
+    def _excel_counted(p: Path, read: dict) -> bool:
+        """The count of a sheet's rows has ended, with a number or without (then the page stops asking and says "more rows")."""
+        found = xlsxbig.facts(p) or {}
+        name = read["sheet"] if isinstance(read["sheet"], str) else next(iter(found), None)
+        return name not in found or xlsxbig.last_row(p, found[name].part, False)["done"]
+
+    def _excel_total(self, p: Path, read: dict, start: bool = True) -> int | None:
+        """Rows a sheet of an Excel file has below its header, counted in the file (in the background, asked again later); else None."""
+        found = xlsxbig.facts(p) or {}
+        name = read["sheet"] if isinstance(read["sheet"], str) else next(iter(found), None)
+        if name not in found:
+            return None
+        got = xlsxbig.last_row(p, found[name].part, start)
+        if not got["done"] or got["row"] is None:
+            return None
+        skip = read["kw"].get("skiprows")
+        skip = skip if isinstance(skip, int) else len(skip) if isinstance(skip, list) else 0
+        return max(0, got["row"] - skip - (0 if "header" in read["kw"] and read["kw"]["header"] is None else 1))
+
+    @staticmethod
+    def _part_words(part: dict, about: bool = True) -> str:
+        """What a sheet holds of its file, as words that follow "holds", "with" or "is": 'only the first 20,000 of about 1,000,000 rows of data.xlsx'."""
+        n, name, total = part["loaded"], part["name"], part["total"]
+        count = f"{'' if part['exact'] else 'about '}{total:,}" if total else None
+        if part["chosen"]:
+            return f"only some of the rows of {name}, chosen when it was opened"
+        if part["touched"]:
+            first = part["first"]
+            return (f"the result of steps on only the first {first:,} rows of {name}" +
+                    (f" (the file has {count} rows)" if total and total > first else " (the file has more rows)"))
+        if total and total > n:
+            return f"only the first {n:,} of {count} rows of {name}"
+        return f"only the first {n:,} rows of {name} (the file has more rows)"
+
     def _first_rows(self, p: Path, opts: dict) -> int | None:
         """How many rows to load first when the file is big, else None."""
         ext = p.suffix.lower()
         try:
             if loaders.is_big_text(p):
                 return loaders.first_rows(p, options=opts)
+            if ext == ".xlsx":  # decided from the zip's table and the sheet's own size tag: nothing is read
+                wanted = opts.get("sheets")
+                found = {n: x for n, x in (xlsxbig.facts(p) or {}).items() if not wanted or n in wanted}
+                big = [x for x in found.values() if x.big]
+                return min(x.first_rows() for x in big) if big else None
             if ext in (".parquet", ".feather") and p.stat().st_size > (64 << 20):
                 est = loaders.estimate(p)
                 free = memory.available()
@@ -4359,6 +4539,10 @@ class Session:
         out = self._find_loaded(sheet, text, row, col, direction)
         with self._lock:
             src = self._disk_source(sheet) if isinstance(sheet, str) else "no sheet"
+        with self._lock:
+            part = self._file_part(sheet) if self._excel_sheet(sheet) else None
+        if part and str(text) and not part["chosen"]:
+            out["partial"] = {"searched": part["loaded"], "rows": part["total"], "from_disk": False, "kind": "excel"}
         if not isinstance(src, str) and str(text):
             try:
                 d, loaded = self._disk(sheet, start=False)

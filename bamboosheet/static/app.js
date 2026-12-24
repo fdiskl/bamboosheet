@@ -753,7 +753,9 @@ async function doFind(dir, typing = false) {
       }
       if (!partial) { findCount.textContent = 'No matches'; findCount.classList.add('none'); return; }
       if (partial.from_disk === false) { // not a text file: the rest cannot be read for a search
-        saySearch(`No match in the first ${fmtInt(partial.searched)} of ${fmtInt(partial.rows)} rows. The rest of this file cannot be searched; "Load all" reads it.`, { none: true });
+        saySearch(partial.kind === 'excel'
+          ? `No match in the first ${fmtInt(partial.searched)} rows${partial.rows ? ` of about ${fmtInt(partial.rows)}` : ''}. The rest of an Excel file cannot be searched until it is loaded: use "Load all". A Parquet or CSV copy can be searched without loading it.`
+          : `No match in the first ${fmtInt(partial.searched)} of ${fmtInt(partial.rows)} rows. The rest of this file cannot be searched; "Load all" reads it.`, { none: true });
         return;
       }
     }

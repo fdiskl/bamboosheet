@@ -558,25 +558,14 @@ def _plan_sheet(session, name: str, df: pd.DataFrame, view: dict, split: bool, x
 
 
 def _start_of_file(session, name: str) -> str | None:
-    """'first N rows of M' for a sheet that is only the loaded start of a bigger file."""
+    """'first N rows of M' for a sheet that is only a part of the file it was read from (text, Parquet or Excel)."""
     try:
-        src = session._disk_source(name)
+        part = session._file_part(name)
     except Exception:
         return None
-    if isinstance(src, str):
+    if not part:
         return None
-    loaded = len(session._ns[name])
-    total = None
-    have = getattr(session, "_disks", {}).get(name)  # only what is already known: asking must not start reading a big file
-    if have:
-        try:
-            d = have[1]
-            total = (max(loaded, int(d.n)), True) if d.done else (max(loaded, int(d.rows_estimate())), False)
-        except Exception:
-            total = None
-    if total and total[0] and total[0] > loaded:
-        return f'The sheet "{name}" is only the first {loaded:,} rows of {"about " * (not total[1])}{int(total[0]):,} in the file {src[1].name}.'
-    return f'The sheet "{name}" is only the first {loaded:,} rows of the file {src[1].name}; the file has more.'
+    return f'The sheet "{name}" holds {session._part_words(part)}.'
 
 
 # ---------------------------------------------------------------------------------------------------------------------------

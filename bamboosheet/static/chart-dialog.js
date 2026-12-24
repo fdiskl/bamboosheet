@@ -6,6 +6,7 @@ import { ctx, sheetInfo, mutation, call } from './ctx.js';
 import * as toast from './toast.js';
 import { modal, errorBox } from './dialogs.js';
 import { openExportDialog } from './export-dialog.js';
+import { diskNow, loadAll } from './big.js';
 import { hint } from './shortcuts.js';
 import { showMenu } from './menus.js';
 import { HELP } from './help.js';
@@ -1170,6 +1171,13 @@ export function openChartDialog(opts = {}) {
   function paintPartial() {
     clear(partialBox);
     const g = ctx.grid;
+    const xl = diskNow();
+    if (xl && xl.kind === 'excel' && xl.sheet === sheet.name) {   // an Excel file is not read from disk: only the loaded rows can be drawn
+      const n = (x) => Number(x).toLocaleString('en-US');
+      partialBox.append(h('span', { text: `Only the first ${n(xl.loaded)}${xl.rows ? ` of about ${n(xl.rows)}` : ''} rows are loaded, and the chart shows these. ` }),
+        h('button', { type: 'button', class: 'btn small', onClick: () => { loadAll(); } }, 'Load all rows'));
+      return;
+    }
     if (!g || !g.disk || g.disk.sheet !== sheet.name) return;
     const needs = v.rowMode && v.rows.some((r) => r >= g.loadedRows);
     if (v.fromFile) {
