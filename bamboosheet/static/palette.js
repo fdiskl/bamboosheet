@@ -30,6 +30,7 @@ export function openPalette({ args = () => ({}), initial = '' } = {}) {
   const choose = (r) => {
     const c = r.c;
     const why = whyNot(c, a);
+    if (c.info) { note.textContent = c.about; note.classList.remove('warn'); return; }
     if (why) { note.textContent = `${resolve(c.name, a)}: ${why}`; note.classList.add('warn'); return; }
     const q = input.value.trim();
     const f = r.fill;
@@ -57,7 +58,7 @@ export function openPalette({ args = () => ({}), initial = '' } = {}) {
     if (r.fill && c.fills === 'cols' && k > 0) r.fill = null; // plain columns are only filled in for the best match: for the others it is a guess
     const el = h('div', { class: 'pal-item' + (why ? ' dim' : ''), role: 'option', id: 'pal-' + k, 'aria-selected': 'false', onClick: () => choose(r), onMousemove: () => { if (active !== k) setActive(k); } },
       h('div', { class: 'pal-top' }, h('span', { class: 'pal-name', text: name }), key ? caps(key) : null, h('span', { class: 'pal-where', text: where })),
-      h('div', { class: 'pal-help', text: oneLine(c) || resolve(c.sub, a) || '' }),
+      h('div', { class: 'pal-help', text: c.info ? c.about : oneLine(c) || resolve(c.sub, a) || '' }),
       r.fill?.note ? h('div', { class: 'pal-fill', text: 'Opens with: ' + r.fill.note }) : null,
       why ? h('div', { class: 'pal-needs', text: why }) : null);
     r.el = el;
@@ -78,11 +79,11 @@ export function openPalette({ args = () => ({}), initial = '' } = {}) {
     if (my !== seq) return;
     if (!res.list.length) {
       const near = res.near || [];
-      list.append(h('div', { class: 'pal-empty' }, h('p', { text: `Nothing matches “${q}”.` }),
-        near.length ? h('p', { text: 'The nearest are:' }) : null,
+      list.append(h('div', { class: 'pal-empty' }, h('p', { text: `Nothing found for “${q}”.` }),
+        near.length ? h('p', { text: 'Perhaps one of these:' }) : null,
         ...near.map((x) => { const r = { c: x.c }; return row(r, rows.push(r) - 1, ''); })));
       if (rows.length) setActive(0);
-      note.textContent = `No command is called “${q}”. Try other words, such as “duplicates” or “join”.`;
+      note.textContent = 'Try other words, such as “duplicates” or “join”.';
       return;
     }
     // A clear first match: the best few, and a way to see the rest. Otherwise a longer list. Formulas and settings have their own small headings.

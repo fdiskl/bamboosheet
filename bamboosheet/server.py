@@ -103,7 +103,7 @@ def routes(s: Session) -> dict:
         "step_edit": lambda b: s.edit_step(_arg(b, "id", int), _arg(b, "code", str)),
         "step_update": lambda b: s.update_step(_arg(b, "id", int), _arg(b, "params", dict), _arg(b, "force", bool, False)),
         "replace_source_check": lambda b: s.replace_source_check(_arg(b, "id", int), _arg(b, "path", str), _arg(b, "force", bool, False)),
-        "replace_source": lambda b: s.replace_source(_arg(b, "id", int), _arg(b, "path", str), _arg(b, "rename", dict, None), _arg(b, "force", bool, False)),
+        "replace_source": lambda b: s.replace_source(_arg(b, "id", int), _arg(b, "path", str), _arg(b, "rename", dict, None), _arg(b, "force", bool, False), _arg(b, "sheet_name", str, None)),
         "refresh": lambda b: s.refresh(sheet(b)),
         "sample": lambda b: s.sample(_arg(b, "replace", bool, False)),
         "view_set": lambda b: s.view_set(sheet(b), b.get("view")),

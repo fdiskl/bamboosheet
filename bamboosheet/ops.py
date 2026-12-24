@@ -742,6 +742,45 @@ def _blank_cast(series: pd.Series, values: list):
     return None
 
 
+_COMMA_FORMS = (
+    re.compile(r"[+-]?\d+,\d+"),  # 3,50
+    re.compile(r"[+-]?\d{1,3}(?:\.\d{3})+,\d+"),  # 1.234,56
+    re.compile(r"[+-]?\d{1,3}(?:[ \u00a0\u202f]\d{3})+,\d+"),  # 1 234,56
+    re.compile(r"[+-]?\d{1,3}(?:\.\d{3}){2,}"),  # 1.234.567
+)
+_THOUSANDS = re.compile(r"[+-]?\d{1,3},\d{3}")  # 1,234: a thousand separator or a decimal comma, nobody can tell
+
+
+def comma_number(text) -> str | None:
+    """The same number written with a decimal point, when `text` is unambiguously a number written with a decimal comma ("3,50" -> "3.50",
+    "1.234,56" -> "1234.56"), else None. "1,234" is ambiguous (1234 or 1.234) and never gets an answer; it is read as 1234, as Excel does."""
+    t = text.strip() if isinstance(text, str) else ""
+    if not t or _THOUSANDS.fullmatch(t) or not any(f.fullmatch(t) for f in _COMMA_FORMS):
+        return None
+    return re.sub(r"[. \u00a0\u202f]", "", t).replace(",", ".")
+
+
+def decimal_comma_offer(ctx: Ctx, row: int, col: int, block: list, found: list) -> dict | None:
+    """After typed text turned a number column into a general one: what to offer instead. `found` = [(row, col, typed text)] of the cells
+    that are numbers written with a decimal comma. The answer: `{kind: "decimal_comma", label: "Use 3.50 instead", op: "set_cells",
+    params: {row, col, values} (the same edit with those cells written with a point; apply it after an Undo), cells: [{row, col, typed,
+    use, number}]}`, or None. Nothing is converted by itself."""
+    cells = []
+    values = [list(r) for r in block]
+    for r, c, typed in found:
+        use = comma_number(typed)
+        if use is None:
+            continue
+        number = float(use)
+        cells.append({"row": r, "col": c, "typed": typed.strip(), "use": use, "number": int(number) if number.is_integer() and "." not in use else number})
+        values[r - row][c - col] = use
+    if not cells:
+        return None
+    uses = [c["use"] for c in cells]
+    label = "Use " + ", ".join(uses[:3]) + (f" and {len(uses) - 3} more" if len(uses) > 3 else "") + " instead"
+    return {"kind": "decimal_comma", "label": label, "op": "set_cells", "params": {"row": row, "col": col, "values": values}, "cells": cells}
+
+
 @op("set_cells")
 def set_cells(ctx: Ctx) -> Generated:
     df = ctx.df
@@ -763,7 +802,7 @@ def set_cells(ctx: Ctx) -> Generated:
     locale = _locale(ctx)
     restore = ctx.get("restore") if isinstance(ctx.get("restore"), dict) else {}  # label -> type it had before an edit made it general
     sel = ctx.row_sel(row, n)
-    lines, shown, notices = [], [], []
+    lines, shown, notices, found = [], [], [], []
     for j in range(width):
         i = col + j
         series = ctx.series(i)
@@ -789,6 +828,8 @@ def set_cells(ctx: Ctx) -> Generated:
         if cast:
             lines.append(ctx.set_column(i, f"{ctx.col_expr(i)}.{cast}"))
             notices.append(_type_notice(ctx.name(i), dtype, cast, values, [r[j] for r in block]))
+            if cast == "astype(object)" and kind_of(dtype) in ("int", "float"):  # "3,50" typed where the file writes "3.5"
+                found += [(row + k, i, r[j]) for k, (r, v) in enumerate(zip(block, values)) if isinstance(v, str) and comma_number(r[j])]
         codes = [na if v is MISSING else value_lit(v) for v in values]
         if sel and ctx.usable(i):
             target = f"{ctx.s}.loc[{sel}, {ctx.key(i)}]"
@@ -802,7 +843,7 @@ def set_cells(ctx: Ctx) -> Generated:
             notices.append(f"{ctx.name(i)} holds only numbers again, so it is a number column again.")
         shown.append(i)
     notice = " ".join(n for n in notices if n) or None
-    return Generated(f"Edit {names(ctx, shown)}", "\n".join(lines), merge=f"edit:{ctx.s}", notice=notice)
+    return Generated(f"Edit {names(ctx, shown)}", "\n".join(lines), merge=f"edit:{ctx.s}", notice=notice, offer=decimal_comma_offer(ctx, row, col, block, found) if found else None)
 
 
 def _locale(ctx: Ctx) -> dict | None:
@@ -1001,12 +1042,13 @@ def _values(ctx: Ctx) -> dict:
     return v if isinstance(v, dict) else {}
 
 
-def _formula(ctx: Ctx, target: str | None = None) -> tuple[list[str], str]:
-    """(statements to run first, the expression to assign). A column that uses its own row above needs a loop: statements."""
+def _formula(ctx: Ctx, target: str | None = None, notes: list | None = None) -> tuple[list[str], str]:
+    """(statements to run first, the expression to assign). A column that uses its own row above needs a loop: statements.
+    `notes` receives what is worth telling about the code (a calculation done in decimals)."""
     text = ctx.get("formula")
     if text is None or not str(text).strip().lstrip("="):
         return [], ""
-    *pre, expr = formula.translate(str(text), ctx.df, ctx.s, ctx.frames, target=target, values=_values(ctx)).split("\n")
+    *pre, expr = formula.translate(str(text), ctx.df, ctx.s, ctx.frames, target=target, values=_values(ctx), notes=notes).split("\n")
     return pre, expr
 
 
@@ -1062,7 +1104,8 @@ def rename_value(ctx: Ctx) -> Generated:
 @op("set_column")
 def set_column(ctx: Ctx) -> Generated:
     i = ctx.pos()
-    pre, expr = _formula(ctx, ctx.name(i))
+    notes: list = []
+    pre, expr = _formula(ctx, ctx.name(i), notes)
     if not expr:
         raise OpError("Type a formula such as =price*2.")
     code = _after(pre, ctx.set_column(i, expr))
@@ -1072,7 +1115,8 @@ def set_column(ctx: Ctx) -> Generated:
         notice = (f"{short(name, 40)} now holds the result. It uses its own old values, so it is calculated once and is not a live formula. "
                   f"For the row above write {name}[i-1].")
         return Generated(f"Set {short(name)} = {short(body, 40)}", code, notice=notice)
-    return Generated(f"Set {short(ctx.name(i))} = formula", code, formula=(ctx.name(i), _typed(ctx)), notice=formula.blank_notice(str(ctx.get("formula")), ctx.df))
+    return Generated(f"Set {short(ctx.name(i))} = formula", code, formula=(ctx.name(i), _typed(ctx)),
+                     notice=" ".join([n for n in (formula.blank_notice(str(ctx.get("formula")), ctx.df), *notes) if n]) or None)
 
 
 @op("add_column")
@@ -1082,13 +1126,14 @@ def add_column(ctx: Ctx) -> Generated:
         raise OpError("Give the new column a name.")
     if _has_label(ctx.df, name):
         raise OpError(f'There is already a column called "{name}".')
-    pre, expr = _formula(ctx, name)
+    notes: list = []
+    pre, expr = _formula(ctx, name, notes)
     expr = expr or "None"
     at = ctx.get("at")
     n = ctx.df.shape[1]
     label = f"Add column {short(name)}"
     typed = (name, _typed(ctx)) if expr != "None" else None
-    notice = formula.blank_notice(str(ctx.get("formula")), ctx.df) if expr != "None" else None
+    notice = " ".join([n for n in (formula.blank_notice(str(ctx.get("formula")), ctx.df), *notes) if n]) or None if expr != "None" else None
     if at is None or ctx.num("at", minimum=0) >= n:
         return Generated(label, _after(pre, f"{ctx.s}[{lit(name)}] = {expr}"), formula=typed, notice=notice)
     return Generated(label, _after(pre, f"{ctx.s}.insert({ctx.num('at')}, {lit(name)}, {expr})"), formula=typed, notice=notice)
@@ -1169,8 +1214,11 @@ def insert_rows(ctx: Ctx) -> Generated:
     lines: list[str] = []
     if ctx.default_index:
         parts, tail = [f"{s}.iloc[:{at}]", blank, f"{s}.iloc[{at}:]"], ["ignore_index=True"]
-    else:  # the new rows get no label
-        new = f"{blank}.set_axis([{'pd.NaT' if isinstance(ctx.df.index, pd.DatetimeIndex) else 'None'}] * {count})"
+    else:
+        if pd.api.types.is_integer_dtype(ctx.df.index.dtype) and n:  # row numbers stay whole numbers: the new rows go on after the highest one
+            new = f"{s}.iloc[:0].reindex(range({s}.index.max() + 1, {s}.index.max() + {count + 1}))"
+        else:  # text, dates, repeated labels: the new rows get no label
+            new = f"{blank}.set_axis([{'pd.NaT' if isinstance(ctx.df.index, pd.DatetimeIndex) else 'None'}] * {count})"
         above = _row_labels(ctx, at - 1, 1) if 0 < at < n else None
         if above:  # below the row with this label, wherever it is by then
             at = ctx.tmp("at")
@@ -1922,26 +1970,8 @@ def text_clean(ctx: Ctx) -> Generated:
     return Generated(f"{verb} {names(ctx, cols)}", code)
 
 
-@op("replace")
-def replace(ctx: Ctx) -> Generated:
-    explicit = ctx.poss()
-    cols = explicit or list(range(ctx.df.shape[1]))
-    find, new = ctx.text("find"), ctx.text("replace", "")
-    whole = bool(ctx.get("whole_cell", False))
-    if find == "":
-        raise OpError("Enter the text to find.")
-    label = f"Replace {short(find)} with {short(new) if new else 'nothing'}"
-    if not whole:
-        todo = []
-        for i in cols:
-            if _plain_text(ctx.series(i)):
-                todo.append(i)
-            elif explicit:
-                raise OpError(f'"{ctx.name(i)}" does not hold text, so it can only be changed by whole cells.')
-        if not todo:
-            raise OpError("There is no text column to search.")
-        code = per_column(ctx, todo, lambda ref, i: f"{ref}.str.replace({lit(find)}, {lit(new)}, regex=False)")
-        return Generated(label, code)
+def _whole_cell_items(ctx: Ctx, cols: list[int], find: str, new: str, explicit: bool) -> list:
+    """[(column, cast, call)] that change the cells equal to `find` (read as the column's own kind of value) to `new`."""
     items = []
     shared: dict = {}  # columns of the same plain type (not object, category) are worked out once
     for i in cols:
@@ -1975,6 +2005,35 @@ def replace(ctx: Ctx) -> Generated:
         items.append((i, cast, f"replace({value_lit(found)}, {code_new})"))
         if memo:
             shared[series.dtype] = (cast, f"replace({value_lit(found)}, {code_new})")
+    return items
+
+
+@op("replace")
+def replace(ctx: Ctx) -> Generated:
+    explicit = ctx.poss()
+    cols = explicit or list(range(ctx.df.shape[1]))
+    find, new = ctx.text("find"), ctx.text("replace", "")
+    whole = bool(ctx.get("whole_cell", False))
+    if find == "":
+        raise OpError("Enter the text to find.")
+    label = f"Replace {short(find)} with {short(new) if new else 'nothing'}"
+    if not whole:
+        # Text is searched for the part; numbers, dates and the like have no part to find: only a cell that is exactly the value counts.
+        todo = [i for i in cols if _plain_text(ctx.series(i))]
+        other = [i for i in cols if i not in todo] if explicit else []  # chosen columns only: a replace over the whole sheet stays with the text
+        items = _whole_cell_items(ctx, other, find, new, True) if other else []
+        if not todo and not items:
+            raise OpError("There is no text column to search.")
+        lines = [per_column(ctx, todo, lambda ref, i: f"{ref}.str.replace({lit(find)}, {lit(new)}, regex=False)")] if todo else []
+        if items:
+            lines.append(_group_lines(ctx, items))
+        hit = [i for i, _, _ in items]
+        notice = None
+        if hit:
+            notice = (f"{names(ctx, hit)} {'holds' if len(hit) == 1 else 'hold'} numbers or other values that are not text, so only cells that are exactly "
+                      f"{short(find, 30)} are replaced there" + (", and text in the other columns is replaced wherever it occurs." if todo else "."))
+        return Generated(label, "\n".join(lines), notice=notice)
+    items = _whole_cell_items(ctx, cols, find, new, bool(explicit))
     if not items:
         raise OpError(f'"{find}" cannot occur in {"those columns" if explicit else "this sheet"}.')
     return Generated(label, _group_lines(ctx, items))
@@ -2105,12 +2164,14 @@ def _fill_blank(ctx: Ctx, code: str, i: int, by: str | None) -> str:
     return f'{code}{"" if text else ".astype(\"string\")"}.fillna("(blank)")'
 
 
-def _show_as(name: str, show: str, columns: bool, totals: bool) -> str:
+def _show_as(name: str, show: str, columns: bool, totals: bool, additive: bool = True) -> str:
     """Each cell as a fraction of the grand total, of its row or of its column (the Total row and column are the divisors)."""
     if show in ("percent_row", "percent_first") and not columns:
         raise OpError("Percent of row and of the first column need a column field. Add one, or use percent of total.")
     if show == "percent_first":  # cohorts: every column as a share of the first one
         return f"{name} = {name}.div({name}.iloc[:, 0], axis=0)"
+    if totals and not additive and show == "percent_total":  # the Total of a mean is not the sum of the means: the shares are those of the cells, as without Total
+        return f"{name} = {name} / np.nansum({name}.iloc[:-1, :-1])" if columns else f"{name} = {name}.div(np.nansum({name}.iloc[:-1]))"
     if totals:
         if columns:
             div = {"percent_total": f"{name} / {name}.iloc[-1, -1]", "percent_row": f"{name}.div({name}.iloc[:, -1], axis=0)", "percent_column": f"{name}.div({name}.iloc[-1])"}
@@ -2188,14 +2249,17 @@ def pivot(ctx: Ctx) -> Generated:
     rename = len(set(key_cols)) < len(key_cols)
     holes = any(ctx.series(i).isna().any() for i, _ in rows)
     fns = {fn for _, fn in values}
+    additive = fns <= {"sum", "count"}  # a share of the total is a share of the sum of the cells for the others
     one = len(values) == 1
 
     derived = {}  # key name -> code, for keys that are made from a column
 
-    def make(i, by, blank):
+    def expr_of(i, by, blank):
         code = ctx.grouper(i, by, rename) if by else ctx.ref(i)
-        if blank:
-            code = _fill_blank(ctx, code, i, by)
+        return _fill_blank(ctx, code, i, by) if blank else code
+
+    def make(i, by, blank):
+        code = expr_of(i, by, blank)
         if not (by or blank):
             return ctx.key(i)
         if ctx.get("totals"):  # margins need real column names, so the keys go into a copy of the sheet first
@@ -2223,8 +2287,7 @@ def pivot(ctx: Ctx) -> Generated:
         if fns & {"first", "last"}:
             raise OpError("Totals cannot be added to a first or last value. Use another summary, or turn the totals off.")
         args.append('margins=True, margins_name="Total"')
-    if holes:
-        args.append("dropna=False")
+    args.append("dropna=False")  # a group whose values are all blank is still a row and a column (its mean is blank), as a blank key is
     parts = [ident(ctx.name(i)) + (f"_{by}" if by else "") for i, by in rows]
     by_part = "_by_" + "_".join(ident(ctx.name(i)) + (f"_{by}" if by else "") for i, by in columns) if columns else "_summary"
     name = ctx.fresh("_".join(parts) + by_part)
@@ -2237,8 +2300,20 @@ def pivot(ctx: Ctx) -> Generated:
         made = [f"{k}={v}" if plain else f"{lit(k)}: {v}" for k, v in derived.items()]
         source = wrap(f"{ctx.s}.assign(", made, ")") if plain else wrap(f"{ctx.s}.assign(**{{", made, "})")
     lines = [wrap(f"{name} = {source}.pivot_table(", args, ")")]
+    totals = bool(ctx.get("totals"))
+
+    def present(group, blank=False):
+        return "pd.MultiIndex.from_arrays([" + ", ".join(expr_of(i, by, blank and bool(ctx.series(i).isna().any())) for i, by in group) + "])"
+
+    # dropna=False makes every combination of the row keys (and of the column keys) a row (a column), also those the data never has
+    if len(rows) > 1:
+        lines.append(f"{name} = {name}[{name}.index.isin({present(rows)})" + (f' | ({name}.index.get_level_values(0) == "Total")' if totals else "") + "]")
+    if len(columns) > 1:
+        k = len(columns)
+        keys_ = f"{name}.columns.droplevel(list(range({name}.columns.nlevels - {k})))"
+        lines.append(f"{name} = {name}.loc[:, {keys_}.isin({present(columns, True)})" + (f' | ({name}.columns.get_level_values(-{k}) == "Total")' if totals else "") + "]")
     if show and show != "percent_first":
-        lines.append(_show_as(name, show, bool(columns), bool(ctx.get("totals"))))
+        lines.append(_show_as(name, show, bool(columns), totals, additive))
     wide_columns = bool(columns) and (len(columns) > 1 or not one)
     reorder = _column_order(ctx, columns, one, show) if columns else None
     if reorder:
@@ -2254,7 +2329,7 @@ def pivot(ctx: Ctx) -> Generated:
         tail = ["(blank)"] + (["Total"] if ctx.get("totals") else [])
         lines.append(f"{name} = {name}[[c for c in {name}.columns if c not in {lit(tail)}] + {lit(tail)}]")
     if show == "percent_first":  # after the (blank) column has gone last
-        lines.append(_show_as(name, show, bool(columns), bool(ctx.get("totals"))))
+        lines.append(_show_as(name, show, bool(columns), totals, additive))
     lines.append(f"{name} = {name}.rename_axis(columns=None).reset_index()")
     if len(columns) == 1 and columns[0][1] is None:
         clash = {str(ctx.label(i)) for i, _ in rows} & {str(v) for v in ctx.series(columns[0][0]).dropna().unique()}
@@ -2301,12 +2376,15 @@ def unpivot(ctx: Ctx) -> Generated:
     return ctx.new(wrap(f"{ctx.s}.melt(", args, ")"), "Unpivot " + (names(ctx, values) if values else "other columns"), f"{ctx.s}_long")
 
 
-def _check_validate(ctx: Ctx, rctx: Ctx, lcols: list[int], rcols: list[int], validate: str) -> None:
-    """Say in plain words which side repeats its keys, before pandas would stop with an error."""
+def _check_validate(ctx: Ctx, rctx: Ctx, lcols: list[int], rcols: list[int], validate: str, blanks_apart: bool = False) -> None:
+    """Say in plain words which side repeats its keys, before pandas would stop with an error. `blanks_apart`: rows with a blank key
+    do not take part in the match, so they do not count as repeats."""
     for side, sheet_ctx, cols, needed in (("left", ctx, lcols, validate in ("one_to_one", "one_to_many")), ("right", rctx, rcols, validate in ("one_to_one", "many_to_one"))):
         if not needed:
             continue
         keys = sheet_ctx.df.iloc[:, cols]  # blank keys match each other in a merge, so they count as repeats
+        if blanks_apart:
+            keys = keys[~keys.isna().any(axis=1)]
         if keys.duplicated().any():
             where = sheet_ctx.s
             example = keys[keys.duplicated(keep=False)].iloc[0].tolist()
@@ -2349,18 +2427,53 @@ def join(ctx: Ctx) -> Generated:
         args = [f"left_on={arg(lkeys)}", f"right_on={arg(rkeys)}"]
     if how != "inner":
         args.append(f'how="{how}"')
+    # pandas matches a blank key with a blank key. A lookup does not, and neither does Excel: say so in the code when both sheets have blanks
+    lblank = ctx.df.iloc[:, lcols].isna().any(axis=1)
+    rblank = rctx.df.iloc[:, rcols].isna().any(axis=1)
+    nl, nr = int(lblank.sum()), int(rblank.sum())
+    apart = bool(nl and nr)
     validate = ctx.get("validate")
     if validate:
         names_ = {"one_to_one": "one_to_one", "one_to_many": "one_to_many", "many_to_one": "many_to_one", "many_to_many": "many_to_many"}
         if validate not in names_:
             raise OpError(f'"validate" must be one of {", ".join(names_)}.')
-        _check_validate(ctx, rctx, lcols, rcols, validate)
+        _check_validate(ctx, rctx, lcols, rcols, validate, apart)
         args.append(f'validate="{validate}"')
     indicator = ctx.get("indicator")
     if indicator:
         args.append("indicator=True" if indicator is True else f"indicator={lit(str(indicator))}")
-    expr = wrap(f"{ctx.s}.merge({other}, ", args, ")")
-    return ctx.new(expr, f"Join {ctx.s} with {other}", f"{ctx.s}_{other}")
+    if not apart:
+        expr = wrap(f"{ctx.s}.merge({other}, ", args, ")")
+        return ctx.new(expr, f"Join {ctx.s} with {other}", f"{ctx.s}_{other}")
+    rows = lambda n: f"{n} row" + ("" if n == 1 else "s")  # noqa: E731
+    notice = (f"{rows(nl)} of {ctx.s} and {rows(nr)} of {other} have a blank key. A blank key matches nothing here "
+              "(pandas would match blank keys with each other), "
+              + ("so those rows stay in the result without a partner." if how != "inner" else "so those rows are not in the result."))
+    lcodes, rcodes = "[" + ", ".join(lkeys) + "]", "[" + ", ".join(rkeys) + "]"
+    ls, rs = f"{ctx.s}.dropna(subset={lcodes})", f"{other}.dropna(subset={rcodes})"
+    def merge(left, right, parts):
+        one_line = f"{left}.merge({right}, {', '.join(parts)})"
+        return one_line if len(one_line) <= LINE else f"{left}.merge(\n    {right},\n" + "".join(f"    {p},\n" for p in parts) + ")"
+
+    def blank_rows(name, keys, codes):
+        return f"{name}[{name}[{keys[0]}].isna()]" if one else f"{name}[{name}[{codes}].isna().any(axis=1)]"
+
+    if how == "inner":  # a row with a blank key cannot be in the result
+        expr = merge(ls, rs, args)
+    elif how == "left" and not validate:  # the blank keys of the left sheet find nothing in a right sheet that has none
+        expr = merge(ctx.s, rs, args)
+    elif how == "right" and not validate:
+        expr = merge(ls, other, args)
+    else:  # the rows with a blank key stay, each without a partner, and are put under the rows that were matched (pandas would count them as repeated keys)
+        rest = [a for a in args if not a.startswith(("how=", "validate="))]
+        pieces = [merge(ls, rs, args)]
+        if how in ("left", "outer"):
+            pieces.append(merge(blank_rows(ctx.s, lkeys, lcodes), f"{other}.iloc[:0]", [*rest, 'how="left"']))
+        if how in ("right", "outer"):
+            pieces.append(merge(f"{ctx.s}.iloc[:0]", blank_rows(other, rkeys, rcodes), [*rest, 'how="right"']))
+        expr = "pd.concat(\n    [\n" + "".join("        " + p.replace("\n", "\n        ") + ",\n" for p in pieces) + "    ],\n    ignore_index=True,\n)"
+    g = ctx.new(expr, f"Join {ctx.s} with {other}", f"{ctx.s}_{other}")
+    return dataclasses.replace(g, notice=notice)
 
 
 @op("lookup")
@@ -2530,7 +2643,8 @@ def running(ctx: Ctx) -> Generated:
     holes = any(ctx.series(b).isna().any() for b in by)
     blanks = bool(ctx.series(i).isna().any())
     notice = None
-    value = f"{src}[{ctx.key(i)}]" if not by else f"{src}.groupby({ctx.key_arg(by)}{', dropna=False' if holes else ''})[{ctx.key(i)}]"
+    group = f"{src}.groupby({ctx.key_arg(by)}, dropna=False, sort=False).ngroup()" if holes and any(is_nullable(ctx.series(b).dtype) for b in by) else None  # pandas cannot transform groups named <NA>
+    value = f"{src}[{ctx.key(i)}]" if not by else f"{src}.groupby({group or ctx.key_arg(by) + (', dropna=False' if holes else '')})[{ctx.key(i)}]"
     if how == "rank":
         expr = f'{value}.rank(ascending=False, method="min")'
     elif how in ("mean", "std") or (window and how in ("sum", "max")):
@@ -2550,7 +2664,7 @@ def running(ctx: Ctx) -> Generated:
     else:
         expr = f"{value}.{method}()"
     if window and min_rows is None and how in ("sum", "mean", "max", "std"):
-        notice = f"The first {window - 1} rows{' of each group' if by else ''} stay blank, because the window of {window} rows is not full yet. Set the fewest rows (min_rows) to get a value earlier."
+        notice = f"The first {window - 1} rows{' of each group' if by else ''} stay blank, because the window of {window} rows is not full yet."
     label = f"{word.capitalize()} of {short(ctx.name(i))}" + (f" by {names(ctx, by)}" if by else "")
     return Generated(label, f"{ctx.s}[{lit(name)}] = {expr}", notice=notice)
 
@@ -2642,7 +2756,7 @@ def use_row_as_header(ctx: Ctx) -> Generated:
         raise OpError("The columns have two levels. Flatten them first.")
     below_rows = df.iloc[row + 1 :]
     keep = len(df.columns)  # trailing columns with no header and nothing under it are not data
-    while keep > 1 and _blank_cell(df.iloc[row, keep - 1]) and below_rows.iloc[:, keep - 1].map(_blank_cell).all():
+    while keep > 1 and _blank_cell(df.iloc[row, keep - 1]) and below_rows.iloc[:, keep - 1].astype(object).map(_blank_cell).astype(bool).all():  # (dates and categories have no .all())
         keep -= 1
     taken: set[str] = set()
     new = []
@@ -2988,20 +3102,25 @@ def compare(ctx: Ctx) -> Generated:
     lines = [f"{old} = {side(ctx, lk, True)}", f"{new} = {side(rctx, rk, False)}"]
     lines += [f"{gone} = {old}.index.difference({new}.index, sort=False)", f"{added} = {new}.index.difference({old}.index, sort=False)"]
     head = list(lines)  # (these four give the counts of added and removed rows)
+    flags = any(value_kind(c.series(i)) == "bool" for c, ks in ((ctx, lk), (rctx, rk)) for i in ks)  # a true/false index is taken for a mask by .loc
+
+    def pick(frame: str, index: str) -> str:
+        return f"{frame}.loc[{frame}.index.isin({index})]" if flags else f"{frame}.loc[{index}]"
+
     include = ctx.get("include", True) is not False  # a line per filled column of an added or removed row, so that a new item shows its name and price
     unequal, differ = ctx.tmp("unequal"), ctx.tmp("differ")
     if include:
         who = {"removed": (old, gone, "old"), "added": (new, added, "new")}
         parts = []
         for change, (frame, index, field) in who.items():
-            parts.append(f"{frame}.loc[{index}].astype(object).rename_axis(columns=\"column\").stack().dropna().rename({lit(field)}).reset_index(\"column\").assign(change={lit(change)})")
+            parts.append(f"{pick(frame, index)}.astype(object).rename_axis(columns=\"column\").stack().dropna().rename({lit(field)}).reset_index(\"column\").assign(change={lit(change)})")
         lines.append(f"{changes} = [")
         lines += [f"    {part}," for part in parts]
         lines.append("]")
         scratch = {"pd": pd, "np": np, ctx.s: ctx.df, other: rctx.df}
         exec(compile("\n".join(head), "<compare>", "exec"), scratch)  # which rows have no filled column at all: they keep a plain line
         for place, (change, (frame, index, field)) in enumerate(who.items()):
-            side_df = scratch[frame].loc[scratch[index]]
+            side_df = scratch[frame].loc[scratch[frame].index.isin(scratch[index])]
             if len(side_df) and bool(side_df.isna().all(axis=1).any()):
                 lines.append(f"{changes}.append(pd.DataFrame({{\"change\": {lit(change)}}}, index={index}.difference({changes}[{place}].index)))")
     lines.append(f"{old}, {new} = {old}.align({new}, join=\"inner\")")

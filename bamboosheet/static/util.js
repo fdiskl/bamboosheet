@@ -58,6 +58,7 @@ const ICONS = {
   sort: 'M4 3v10 M1.5 10.5L4 13l2.5-2.5 M9 4h5 M9 7.5h3.5 M9 11h2',
   chart: 'M2.5 13.5h11 M4.5 12V8 M8 12V4 M11.5 12V6.5',
   chevron: 'M4 6l4 4 4-4',
+  dots: 'M3.2 8h.01 M8 8h.01 M12.8 8h.01',
   plus: 'M8 3v10 M3 8h10',
   close: 'M4 4l8 8 M12 4l-8 8',
   filter: 'M2 3h12l-4.5 5.5v4l-3 1.5v-5.5z',
@@ -83,7 +84,7 @@ const ICONS = {
 
 export function icon(name, size = 14) {
   return svg('svg', { class: 'icon', width: size, height: size, viewBox: '0 0 16 16', fill: 'none', stroke: 'currentColor',
-    'stroke-width': 1.4, 'stroke-linecap': 'round', 'stroke-linejoin': 'round', 'aria-hidden': 'true' },
+    'stroke-width': name === 'dots' ? 2.6 : 1.4, 'stroke-linecap': 'round', 'stroke-linejoin': 'round', 'aria-hidden': 'true' },
   svg('path', { d: ICONS[name] || '' }));
 }
 
@@ -170,10 +171,12 @@ const OPWORDS = { eq: 'is', ne: 'is not', gt: '>', ge: '≥', lt: '<', le: '≤'
 // "region is North or South", "price > 10": the chips say what the filter keeps, in the column's own words.
 export function filterText(f, step, s) {
   const conds = step?.params?.conditions;
-  if (!conds || !conds.length || !s) return f.label.replace(/^Filter /, '');
+  const plain = f.label.replace(/^Filter /, '');
+  // The steps keep columns by position at the time of the step; only the engine knows where the column is now (f.col). Without it, the words written when the filter was made.
+  if (!conds || !conds.length || !s || f.col == null || !s.columns[f.col] || conds.some((c) => c.formula != null)) return plain;
   const show = (x) => (x === null ? '(blank)' : x === '' ? '(empty)' : String(x));
   const one = (c) => {
-    const name = s.columns[c.col]?.label ?? c.col;
+    const name = s.columns[f.col].label;
     if (c.op === 'between') return `${name} is between ${show(c.value?.[0])} and ${show(c.value?.[1])}`;
     if (c.op === 'blank' || c.op === 'not_blank') return `${name} ${OPWORDS[c.op]}`;
     if (c.op === 'in' || c.op === 'not_in') {

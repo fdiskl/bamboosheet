@@ -3,7 +3,7 @@
 Same rules as ops.py: the code is plain pandas/numpy (no scikit-learn), blanks stay blank, and everything that is left out, left blank or
 computed from more rows than the user may expect is said in the notice. Statistics that depend on the rows (a median, the levels of a
 column, a target mean) come from `fit` = {"col": c, "value": v} when it is given: only the rows where column c equals v. Then they are used
-for all rows. Read PLAN.md, "Preparing data for models".
+for all rows.
 """
 
 from __future__ import annotations
@@ -137,6 +137,9 @@ def split_rows(ctx: Ctx) -> Generated:
     test = ", ".join(f"{share} < {b!r}" for b in bounds)
     choose = f"[{test}], {lit(labels[:-1])}, {lit(labels[-1])}"
     key = ctx.ref(c) if c is not None else None
+    if c is not None and isinstance(ctx.series(c).dtype, pd.CategoricalDtype):
+        key = f'{key}.astype("object")'  # a mapped category column cannot be compared with a share
+    number = ".astype(float)" if c is not None and is_nullable(ctx.series(c).dtype) else ""  # a share that may be <NA> cannot be tested in np.select
     s = ctx.s
     if method == "random":
         lines = [f"{share} = np.random.default_rng({seed}).permutation(len({s})) / len({s})",
@@ -149,13 +152,13 @@ def split_rows(ctx: Ctx) -> Generated:
                  f"{s}[{lit(name)}] = np.select({choose})"]
         todo = [grouped, share]
     elif method == "time":
-        lines = [f'{share} = ({key}.rank(method="min") - 1) / {key}.count()',
+        lines = [f'{share} = (({key}.rank(method="min") - 1) / {key}.count()){number}',
                  f"{s}[{lit(name)}] = np.select([{share}.isna(), {test}], [None, {', '.join(lit(x) for x in labels[:-1])}], {lit(labels[-1])})"]
         todo = [share]
     else:
         sizes = ctx.tmp("sizes")
         lines = [f"{sizes} = {key}.value_counts().sample(frac=1, random_state={seed})",
-                 f"{share} = {key}.map(({sizes}.cumsum() - {sizes}) / {sizes}.sum())",
+                 f"{share} = {key}.map(({sizes}.cumsum() - {sizes}) / {sizes}.sum()){number}",
                  f"{s}[{lit(name)}] = np.select([{share}.isna(), {test}], [None, {', '.join(lit(x) for x in labels[:-1])}], {lit(labels[-1])})"]
         todo = [sizes, share]
     lines.append(f"del {', '.join(todo)}")
@@ -166,7 +169,7 @@ def split_rows(ctx: Ctx) -> Generated:
     notes = [f"Rows per part: {', '.join(shown)}."]
     blank = int(out.isna().sum())
     if blank:
-        notes.append(f"{_count(blank, 'row')} stay blank because {ctx.name(c)} is blank there.")
+        notes.append(f"{_count(blank, 'row')} stay{'s' if blank == 1 else ''} blank because {ctx.name(c)} is blank there.")
     empty = [k for k in labels if not counts.get(k, 0)]
     if empty:
         notes.append(f"No row went to {_shown(empty)}: there are too few {'groups' if method == 'group' else 'rows'} for that share.")
@@ -175,7 +178,9 @@ def split_rows(ctx: Ctx) -> Generated:
     if method == "stratified":
         column = ctx.series(c)
         classes = column.value_counts()
-        if len(classes) == 1:
+        if len(classes) == 0:
+            notes.append(f"{ctx.name(c)} is blank in every row, so the rows are split as one group.")
+        elif len(classes) == 1:
             notes.append(f"Only one class in {ctx.name(c)}, so every part has it.")
         elif len(classes) <= 20:
             rare = classes.index[-1]
@@ -250,13 +255,14 @@ def transform(ctx: Ctx) -> Generated:
     if by:
         holes = any(ctx.series(b).isna().any() for b in by)
         g = ctx.tmp("g")
-        lines.append(f"{g} = {s}.groupby({ctx.key_arg(by)}{', dropna=False' if holes else ''})[{ctx.key(cols[0]) if one else ctx.keys(cols)}]")
+        group = f"{s}.groupby({ctx.key_arg(by)}, dropna=False, sort=False).ngroup()" if holes and any(is_nullable(ctx.series(b).dtype) for b in by) else None  # pandas cannot transform groups named <NA>
+        lines.append(f"{g} = {s}.groupby({group or ctx.key_arg(by) + (', dropna=False' if holes else '')})[{ctx.key(cols[0]) if one else ctx.keys(cols)}]")
         tail = [g]
         expr = {
             "standardize": f'({data} - {g}.transform("mean")) / {g}.transform("std").replace(0, np.nan)',
             "minmax": f'({data} - {g}.transform("min")) / ({g}.transform("max") - {g}.transform("min")).replace(0, np.nan)',
             "robust": f'({data} - {g}.transform("median")) / {g}.transform(lambda v: v.quantile(0.75) - v.quantile(0.25)).replace(0, np.nan)',
-            "clip": f"{g}.transform(lambda v: v.clip(*v.quantile([{low!r}, {high!r}])))",
+            "clip": f"{g}.transform(lambda v: v{'.astype(float)' if any(is_nullable(ctx.series(i).dtype) for i in cols) else ''}.clip(*v.quantile([{low!r}, {high!r}])))",
             "rank": f"{g}.rank(pct=True)",
         }[how]
         notes += _group_notes(ctx, cols, by, how)
@@ -287,13 +293,19 @@ def transform(ctx: Ctx) -> Generated:
     return Generated(label, "\n".join(lines), notice=" ".join(notes) or None)
 
 
+def _group_ids(keys: list[pd.Series]) -> pd.Series:
+    """The number of the group of every row (a blank key is a group): pandas cannot transform groups that are named <NA>."""
+    frame = pd.DataFrame({j: k.to_numpy() for j, k in enumerate(keys)}, index=keys[0].index)
+    return frame.groupby(list(frame.columns), dropna=False, sort=False).ngroup()
+
+
 def _group_notes(ctx: Ctx, cols: list[int], by: list[int], how: str) -> list[str]:
     if how not in ("standardize", "minmax", "robust"):
         return []
     keys = [ctx.series(b) for b in by]
     notes = []
     for i in cols[:3]:
-        g = ctx.series(i).groupby(keys if len(keys) > 1 else keys[0], dropna=False)
+        g = ctx.series(i).groupby(_group_ids(keys))
         flat = g.transform(lambda v: v.nunique() < 2 or v.dropna().empty)
         n = int(flat.sum())
         if n:
@@ -307,9 +319,9 @@ def _transform_notes(ctx: Ctx, cols: list[int], how: str, fit: Fit | None, low, 
         parts = []
         keys = [ctx.series(b) for b in by]
         for i, c in zip(cols, range(len(cols))):
-            x = ctx.series(i)
+            x = ctx.series(i).astype("float64")  # a count of values outside the limits: blanks of a nullable column would not compare
             if by:
-                g = x.groupby(keys if len(keys) > 1 else keys[0], dropna=False)
+                g = x.groupby(_group_ids(keys))
                 lo, hi = g.transform(lambda v: v.quantile(low)), g.transform(lambda v: v.quantile(high))
                 a, b = int((x < lo).sum()), int((x > hi).sum())
                 limits = ""
@@ -482,14 +494,17 @@ def encode(ctx: Ctx) -> Generated:
         else:  # rare
             name = _fresh(ctx, f"{ctx.name(i)}_rare", used)
             counts = fitted.value_counts()
+            counts = counts[counts > 0]  # the unused levels of a category column are no levels here
             source = f"{s}.loc[{fit.code}, {ctx.key(i)}]" if fit else ctx.ref(i)
-            base = ctx.ref(i) if ctx.kind(i) == "str" else f'{ctx.ref(i)}.astype("object")'
-            seen = f"{ctx.ref(i)}.map({source}.value_counts())" + (".fillna(0)" if fit else "")
-            cond = f"{seen} < {min_count}" + (f" & {ctx.ref(i)}.notna()" if fit else "")
-            lines.append(f"{s}[{lit(name)}] = {base}.mask({cond if not fit else '(' + cond.replace(' & ', ') & (') + ')'}, {lit(other)})")
+            category = isinstance(series.dtype, pd.CategoricalDtype)  # a mapped category column cannot be compared with <
+            base = ctx.ref(i) if ctx.kind(i) == "str" and not category else f'{ctx.ref(i)}.astype("object")'
+            seen = f"{base if category else ctx.ref(i)}.map({source}.value_counts())" + (".fillna(0)" if fit else "")
+            guard = bool(fit) or category or is_nullable(series.dtype)  # a blank is not a level: <NA> < 2 is not false
+            cond = f"{seen} < {min_count}" + (f" & {ctx.ref(i)}.notna()" if guard else "")
+            lines.append(f"{s}[{lit(name)}] = {base}.mask({cond if not guard else '(' + cond.replace(' & ', ') & (') + ')'}, {lit(other)})")
             made.append(name)
             rare = counts[counts < min_count]
-            hit = series.map(counts).fillna(0).lt(min_count) & series.notna() if fit else series.map(counts).lt(min_count)
+            hit = series.astype(object).map(counts).fillna(0).lt(min_count) & series.notna()
             msg = f"{short(ctx.name(i))}: {_count(len(rare), 'level')} with fewer than {min_count} rows{where} became {other}"
             if len(rare):
                 msg += f" ({_shown(rare.index.tolist())}; {_count(int(hit.sum()), 'row')})"
@@ -685,7 +700,7 @@ def sample_rows(ctx: Ctx) -> Generated:
     if by:
         holes = any(ctx.series(b).isna().any() for b in by)
         keys = [ctx.series(b) for b in by]
-        sizes = ctx.series(by[0]).groupby(keys if len(keys) > 1 else keys[0], dropna=False).size()
+        sizes = ctx.series(by[0]).groupby(keys if len(keys) > 1 else keys[0], dropna=False, sort=False).size()  # (sort=False: a column of different kinds cannot be sorted)
         sizes = sizes[sizes > 0]
         arg = f"n={n}" if n is not None else f"frac={frac!r}"
         if n is not None and (sizes < n).any():
@@ -694,7 +709,10 @@ def sample_rows(ctx: Ctx) -> Generated:
                           f"Use a share (frac) instead, or a smaller number.")
         grouper = ctx.key_arg(by)
         tail = f", dropna=False" if holes else ""
-        if shuffle:
+        if holes or any(ctx.kind(b) not in ("str", "int", "float", "bool", "date", "category") for b in by):  # groupby(...).sample cannot take a blank key: the number of the group of every row (blank keys are a group) does the grouping
+            picked = f"pd.Series(np.arange(len({s}))).groupby({s}.groupby({grouper}, dropna=False, sort=False).ngroup().to_numpy()).sample({arg}, random_state={seed})"
+            expr = f"{s}.iloc[{picked}].sample(frac=1, random_state={seed})" if shuffle else f"{s}.iloc[np.sort({picked})]"
+        elif shuffle:
             expr = f"{s}.groupby({grouper}{tail}, group_keys=False).sample({arg}, random_state={seed}).sample(frac=1, random_state={seed})"
         else:
             expr = (f"{s}.iloc[np.sort(pd.Series(np.arange(len({s}))).groupby({ctx.col_expr(by[0])}.to_numpy(), dropna=False)"

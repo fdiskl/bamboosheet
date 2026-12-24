@@ -326,6 +326,58 @@ def _shape(*es: E) -> str:
     return "s" if "s" in shapes else "a" if "a" in shapes else "v"
 
 
+def _int_info(dtype):
+    """(bits, signed, can hold blanks) of a whole-number dtype."""
+    from .ops import is_nullable
+
+    base = getattr(dtype, "numpy_dtype", dtype)
+    return (np.dtype(base).itemsize * 8, np.dtype(base).kind == "i", is_nullable(dtype))
+
+
+def _lazy_span(s: pd.Series):
+    box: list = []
+
+    def span():
+        if not box:
+            v = s.dropna()
+            box.append((int(v.min()), int(v.max())) if len(v) else (0, 0))
+        return box[0]
+
+    return span
+
+
+def _int_bounds(bits: int, signed: bool) -> tuple[int, int]:
+    return (-(1 << (bits - 1)), (1 << (bits - 1)) - 1) if signed else (0, (1 << bits) - 1)
+
+
+def _span(e: E):
+    """The smallest and largest whole number e can be (from the data and the numbers written in the formula), else None."""
+    if isinstance(e.val, int) and not isinstance(e.val, bool):
+        return (e.val, e.val)
+    f = e.extra.get("span")
+    return f() if callable(f) else f
+
+
+def _interval(op: str, a: tuple, b: tuple):
+    """The range of whole numbers `a op b` can take (exact, Python integers cannot wrap), None when it is far too large to matter."""
+    if op == "+":
+        return (a[0] + b[0], a[1] + b[1])
+    if op == "-":
+        return (a[0] - b[1], a[1] - b[0])
+    if op == "*":
+        c = [x * y for x in a for y in b]
+        return (min(c), max(c))
+    m = max(abs(a[0]), abs(a[1]))  # **, with a power of 0 or more
+    if m > 1 and b[1] * m.bit_length() > 200:
+        return None
+    top = max(m ** b[1], 1)
+    return ((0 if a[0] == 0 else a[0] ** b[0]), top) if a[0] >= 0 else (-top, top)
+
+
+_WRAP_NOTE = ("Some results do not fit in whole numbers of 64 bits (about 9.2 quintillion), so they are worked out as decimal numbers (floats): "
+              "a result above 9 quadrillion is rounded to about 15 digits.")
+
+
 def _fold(op: str, l: E, r: E):
     """The value of arithmetic on two numbers written in the formula (None when there are none or it has no value)."""
     a, b = l.val, r.val
@@ -400,6 +452,7 @@ class Emitter:
         self.frames = frames or {}
         self.values = values or {}
         self._labels: list[str] | None = None
+        self.notes: list[str] = []  # things worth telling about the code that was made (a calculation done in decimals)
 
     @property
     def labels(self) -> list[str]:
@@ -536,13 +589,14 @@ class Emitter:
             code = f'{cell} / pd.Timedelta("1D")' if kind_of(dtype) == "timedelta" else f'pd.to_timedelta({cell}{clock}) / pd.Timedelta("1D")'
             return E(code, P_MUL, "num", "s", nullable=True, extra={"i": i, "blanks": bool(s.isna().any()), "clock": True, "times": False, "tz": False,
                                                                  "empty": bool(len(s)) and bool(s.isna().all()), "dups": lambda: bool(s.dropna().duplicated().any())})
+        whole = _int_info(dtype) if kind_of(dtype) == "int" else None
         return E(
             f"{self.name}[{key}]",
             kind=kind,
             nullable=is_nullable(dtype),
             intlike=kind_of(dtype) == "int",
             col=key,
-            extra={"i": i, "blanks": same.remember(("blanks",), s, lambda: bool(s.isna().any())),
+            extra={**({"ints": whole, "n": len(s), "ser": s, "span": _lazy_span(s)} if whole else {}), "i": i, "blanks": same.remember(("blanks",), s, lambda: bool(s.isna().any())),
                    "times": kind == "date" and not getattr(dtype, "tz", None) and bool(len(s)) and bool((s.dropna().dt.normalize() != s.dropna()).any()),
                    "empty": bool(len(s)) and same.remember(("empty",), s, lambda: bool(s.isna().all())), "tz": getattr(dtype, "tz", None) is not None,
                    "dups": lambda: same.remember(("dups",), s, lambda: bool(s.dropna().duplicated().any()))},
@@ -613,7 +667,86 @@ class Emitter:
         if x.val is not None and x.kind == "num":
             return E(repr(-x.val), P_UNARY, "num", "v", val=-x.val)
         x = self.numeric(x)
-        return E(f"-{x.at(P_UNARY)}", P_UNARY, "num", x.shape)
+        x, _, known = self.no_wrap("neg", x)
+        return E(f"-{x.at(P_UNARY)}", P_UNARY, "num", x.shape, extra=known)
+
+    def no_wrap(self, op: str, l: E, r: E | None = None) -> tuple[E, E | None, dict]:
+        """Whole numbers that would not fit their type after `l op r` (a year cubed in 32 bits, 200 - 250 in unsigned 8 bits, two
+        numbers of 2**62 in 64 bits) wrap around without a word. A column of a small type is made 64 bits wide, and a result that
+        would not fit in 64 bits is worked out in decimals, with a note. Returns (l, r, what is known of the result)."""
+        both = [e for e in (l, r) if e is not None]
+        if op == "**" and r is not None:
+            sl, sr = _span(l), _span(r)
+            if sl is not None and sr is not None and sr[0] < 0:  # a whole number to a negative power is a fraction (pandas refuses it)
+                return self._decimal(l), r, {}
+        spans = [_span(e) for e in both]
+        known = [e.extra["ints"] for e in both if e.extra.get("ints")]
+        if not known or any(sp is None for sp in spans):
+            return l, r, {}
+        if len(known) > 1:
+            base = np.promote_types(*(np.dtype(f"{'i' if sg else 'u'}{b // 8}") for b, sg, _ in known[:2]))
+            if base.kind not in "iu":
+                return l, r, {}
+            bits, signed = base.itemsize * 8, base.kind == "i"
+        else:
+            bits, signed = known[0][:2]
+        nullable = any(k[2] for k in known)
+        if op == "neg":
+            res = (-spans[0][1], -spans[0][0])
+        else:
+            res = _interval(op, spans[0], spans[1])
+        if res is not None:
+            if _int_bounds(bits, signed)[0] <= res[0] and res[1] <= _int_bounds(bits, signed)[1]:
+                return l, r, {"ints": (bits, signed, nullable), "span": res}
+            lo, hi = _int_bounds(64, True)
+            small = lambda e: bool(e.extra.get("ints")) and (e.extra["ints"][0] < 64 or not e.extra["ints"][1])  # noqa: E731
+            if lo <= res[0] and res[1] <= hi and all(lo <= sp[0] and sp[1] <= hi for sp in spans):
+                wide = [self._widen(e) if small(e) else e for e in both]
+                return wide[0], (wide[1] if r is not None else None), {"ints": (64, True, nullable), "span": res}
+        first = next(e for e in both if e.extra.get("ints"))
+        cast = self._decimal(first)
+        if _WRAP_NOTE not in self.notes:
+            self.notes.append(_WRAP_NOTE)
+        if first is l:
+            return cast, r, {}
+        return l, cast, {}
+
+    def total_wraps(self, x: E, cumulative: bool = False) -> E:
+        """x, made safe for a total or running total: the sum of whole numbers wraps around when it does not fit. A running total
+        of a small type is made 64 bits wide when it needs it; what does not fit in 64 bits is added up as decimals, with a note."""
+        ints, ser = x.extra.get("ints"), x.extra.get("ser")
+        sp = _span(x)
+        if not ints or ser is None or sp is None or x.shape != "s":
+            return x
+        bits, signed, _ = ints
+        room = _int_bounds(bits, signed)[1] if cumulative else _int_bounds(64, True)[1]  # a total of a small type is added up in 64 bits
+        if len(ser) * max(abs(sp[0]), abs(sp[1])) <= room:
+            return x
+        biggest = float(ser.dropna().astype("float64").abs().sum())  # no running total can be larger than the sum of the sizes
+        if biggest <= room:
+            return x
+        if cumulative and biggest < 0.9 * _int_bounds(64, True)[1] and (bits < 64 or not signed):
+            return self._widen(x)
+        if biggest < 0.9 * _int_bounds(64, True)[1] and not cumulative:
+            return x
+        if _WRAP_NOTE not in self.notes:
+            self.notes.append(_WRAP_NOTE)
+        return self._decimal(x)
+
+    @staticmethod
+    def _widen(e: E) -> E:
+        bits, signed, nullable = e.extra["ints"]
+        return E(f'{e.at(P_ATOM)}.astype("{"Int64" if nullable else "int64"}")', P_ATOM, "num", e.shape, nullable=e.nullable,
+                 extra={**{k: v for k, v in e.extra.items() if k != "ser"}, "ints": (64, True, nullable)})
+
+    @staticmethod
+    def _decimal(e: E) -> E:
+        """e as decimal numbers (a whole number written in the formula gets a decimal point)."""
+        if e.val is not None and e.shape == "v" and isinstance(e.val, int):
+            return E(repr(float(e.val)), kind="num", shape="v", val=float(e.val))
+        if e.shape == "v":
+            return e
+        return E(f"{e.at(P_ATOM)}.astype(float)", P_ATOM, "num", e.shape, nullable=e.nullable)
 
     def binary(self, op: str, l: E, r: E) -> E:
         shape = _shape(l, r)
@@ -639,11 +772,15 @@ class Emitter:
                 return E("np.nan", kind="num", shape="v")
         if op == "**":
             l, r = self.numeric(l), self.numeric(r)
-            return E(f"{l.at(P_ATOM)} ** {r.at(P_UNARY)}", P_POW, "num", shape, val=_fold(op, l, r))
+            l, r, known = self.no_wrap(op, l, r)
+            return E(f"{l.at(P_ATOM)} ** {r.at(P_UNARY)}", P_POW, "num", shape, val=_fold(op, l, r), extra=known)
         if op in ("/", "%", "//") and r.val == 0 and r.shape == "v" and l.shape == "v":  # Excel: #DIV/0!, a blank cell here
             return E("np.nan", P_ATOM, "num", "v")
         prec = P_ADD if op in ("+", "-") else P_MUL
-        return E(f"{l.at(prec)} {op} {r.at(prec + 1)}", prec, "num", shape, val=_fold(op, l, r))
+        known = {}
+        if op in ("+", "-", "*"):
+            l, r, known = self.no_wrap(op, l, r)
+        return E(f"{l.at(prec)} {op} {r.at(prec + 1)}", prec, "num", shape, val=_fold(op, l, r), extra=known)
 
     def blank_test(self, op: str, l: E, r: E) -> E | None:
         """x = "" is true for a blank cell, like in Excel."""
@@ -713,12 +850,12 @@ class Emitter:
             return E(lit(s), kind="str", shape="v", val=s)
         if e.shape == "v":
             if e.kind == "num" and not e.intlike:
-                return E(f'"{{:.15g}}".format({e.code})', P_ATOM, "str", "v")
+                return E(f'"{{:.15g}}".format({e.at(P_ADD)} + 0)', P_ATOM, "str", "v")  # + 0: -0.0 is written 0, as Excel does
             return E(f"str({e.code})", P_ATOM, "str", "v")
         if e.extra.get("empty"):  # nothing in the column: every cell joins as empty text
             return E(f'pd.Series("", index={self.name}.index)', P_ATOM, "str", "s")
         if e.kind == "num" and not e.intlike:  # 5.0 joins as 5
-            return E(f'{self.series(e)}.map("{{:.15g}}".format, na_action="ignore").fillna("")', P_ATOM, "str", "s")
+            return E(f'({self.series(e)} + 0).map("{{:.15g}}".format, na_action="ignore").fillna("")', P_ATOM, "str", "s")  # + 0: -0.0 is written 0
         blanks = e.nullable or e.extra.get("blanks")
         return E(f'{self.series(e)}.astype(str)' + ('.fillna("")' if blanks else ""), P_ATOM, "str", "s")
 
@@ -1225,7 +1362,20 @@ def _date_part(em: Emitter, x: E, part: str, kind: str = "num") -> str:
 def _date(name: str, part: str, help: str, kind="num", call=False):
     @fn(name, "date", help, 1)
     def run(em: Emitter, x: E) -> E:
-        return E(_date_part(em, x, part + ("()" if call else "")), P_ATOM, kind, x.shape)
+        code = _date_part(em, x, part + ("()" if call else ""))
+        if kind != "num" or call or x.kind != "date" or x.shape != "s" or x.col is None or x.extra.get("blanks"):
+            return E(code, P_ATOM, kind, x.shape)
+        # the parts of a date column without blanks are 32 bits wide in pandas: 64 bits, so that YEAR(d) ^ 3 does not wrap around
+        s = em.df.iloc[:, x.extra["i"]]
+        box: list = []
+
+        def span():
+            if not box:
+                v = getattr(s.dt, part).dropna()
+                box.append((int(v.min()), int(v.max())) if len(v) else (0, 0))
+            return box[0]
+
+        return E(f'{code}.astype("int64")', P_ATOM, kind, "s", extra={"ints": (64, True, False), "span": span, "n": len(s)})
 
     return run
 
@@ -1515,7 +1665,7 @@ def blank_notice(text: str, df: pd.DataFrame) -> str | None:
         names: list = []
         _names(node[3], names)
         if n and not any(x in guarded for x in names):
-            divs[tuple(names)] = [n, names]
+            divs[tuple(names)] = [n, names, not isinstance(a, pd.Series) and not isinstance(b, pd.Series)]  # two single numbers give blank, not inf
 
     def walk(node, guarded: list, safe: list = ()):
         tag = node[0]
@@ -1594,8 +1744,10 @@ def blank_notice(text: str, df: pd.DataFrame) -> str | None:
         n, bl, op, _ = max(cmp_.values(), key=lambda v: v[0])
         notes.append(f"In {n:,} {'row' if n == 1 else 'rows'} the comparison looks at a blank value ({who(bl)}); a blank is never greater, smaller or equal, "
                      f"so {'that row gives' if n == 1 else 'those rows give'} {'TRUE' if op == '!=' else 'FALSE'}, not blank.")
-    if divs:
-        n, names = max(divs.values(), key=lambda v: v[0])
+    if divs and all(v[2] for v in divs.values()):
+        notes.append("The formula divides by zero, so it is blank in every row (Excel shows #DIV/0!). Check the numbers it divides.")
+    elif divs:
+        n, names, _ = max((v for v in divs.values() if not v[2]), key=lambda v: v[0])
         notes.append(f"{n:,} {'row divides' if n == 1 else 'rows divide'} by zero and {'gives' if n == 1 else 'give'} inf (infinity)"
                      + (f", because {who(list(dict.fromkeys(names)))} is 0 there" if names else "")
                      + ". Wrap the division in IFERROR(..., BLANK()) to leave those rows blank.")
@@ -1609,6 +1761,8 @@ def _series_fn(name: str, help: str, template: str, kind: str | None = None):
             raise OpError(f"{name} needs a column, not a single value.")
         if kind == "num":
             x = _num(em, x, name)
+            if name == "CUMSUM":
+                x = em.total_wraps(x, cumulative=True)
         elif x.kind == "mixed":
             raise OpError(f"{name} needs a column of one kind of value, but this holds numbers and text mixed.")
         return E(template.format(em.series(x)), P_ATOM, kind or x.kind, "s")
@@ -1724,6 +1878,8 @@ def _aggregate(name: str, method: str, help: str, keep_kind: bool = False, text_
             x = args[0]
             if x.shape == "v":
                 return E(x.code if method != "count" else "1", P_ATOM, kind, "v", val=x.val)
+            if name == "SUM":
+                x = em.total_wraps(x)
             return E(f"{em.series(x)}.{method}({extra})", P_ATOM, kind, "v")
         if name in ("MAX", "MIN"):
             series = [a for a in args if a.shape != "v"]
@@ -1738,9 +1894,23 @@ def _aggregate(name: str, method: str, help: str, keep_kind: bool = False, text_
         else:
             pieces = [em.series(a) if a.shape != "v" else f"pd.Series({a.code}, index={em.name}.index)" for a in args]
             frame = f"pd.concat([{', '.join(pieces)}], axis=1)"
+        if name == "SUM" and _sum_wraps(args):  # whole numbers that add up to more than 64 bits hold: decimals, as in the other formulas
+            if _WRAP_NOTE not in em.notes:
+                em.notes.append(_WRAP_NOTE)
+            frame += ".astype(float)"
         return E(f"{frame}.{method}(axis=1{', ' + extra if extra else ''})", P_ATOM, kind, "s", intlike=method == "count")
 
     return run
+
+
+def _sum_wraps(args) -> bool:
+    """Do these whole numbers, added up in a row, possibly come to more than a 64-bit number holds? (False when a value is not a whole number.)"""
+    spans = [_span(a) for a in args]
+    if any(sp is None for sp in spans) or not all(a.extra.get("ints") or isinstance(a.val, int) and not isinstance(a.val, bool) for a in args):
+        return False
+    low, high = sum(sp[0] for sp in spans), sum(sp[1] for sp in spans)
+    bounds = _int_bounds(64, True)
+    return low < bounds[0] or high > bounds[1]
 
 
 _aggregate("SUM", "sum", "total")
@@ -1865,6 +2035,8 @@ def _mask(em: Emitter, r: E, c: E, name: str) -> tuple[str, bool]:
     if isinstance(raw, bool):
         return f"{ref} {_PY_OP[op]} {raw}", False
     if isinstance(raw, (int, float)):
+        if r.kind == "str" and op not in ("=", "<>"):  # as in Excel, text is never larger or smaller than a number: no row meets it
+            return f"pd.Series(False, index={em.name}.index)", True
         return f"{ref} {_PY_OP[op]} {raw!r}", False
     if op not in ("=", "<>"):
         raise OpError(f'"{op}" compares numbers or dates, but "{raw}" is text.')
@@ -2207,7 +2379,7 @@ def f_text(em: Emitter, x: E, fmt: E) -> E:
         series = em.series(x)
         if outside:
             return E(f'{series}.map(lambda v: {one("v")}, na_action="ignore").fillna("")', P_ATOM, "str", "s")
-        shown = f"{series}.mul(1 + 4e-16)" if rounds else series
+        shown = f"({series}.mul(1 + 4e-16) + 0)" if rounds else f"({series} + 0)"  # + 0: -0.0 is written 0, not -0
         return E(f'{shown}.map({lit(template)}.format, na_action="ignore").fillna("")', P_ATOM, "str", "s")
     neg = made[1][0]
     body = f"{lit(neg)}.format(abs(v){nudge}) if v < 0 else {lit(template)}.format(v{nudge})"
@@ -2676,7 +2848,7 @@ _date("SECOND", "second", "the second of a time, 0 to 59")
 
 @fn("NOW", "", "the date and time now", 0)
 def f_now(em: Emitter) -> E:
-    return E("pd.Timestamp.now()", P_ATOM, "date", "v")
+    return E("pd.Timestamp.now()", P_ATOM, "date", "v", extra={"times": True})  # with a time of day: NOW() - TODAY() is a fraction of a day
 
 
 def _days(em: Emitter, e: E) -> str:
@@ -2733,8 +2905,83 @@ def f_workday(em: Emitter, start: E, days: E, hol: E | None = None) -> E:
     return E(_unblank(em, f"pd.Series({core}, index={em.name}.index)", start), P_ATOM, "date", "s")
 
 
+_READ_FAILED = re.compile(r"Did not expect|The formula has a character I do not understand|There is no function called|\"[^\"]+\" needs numbers")  # the formula could not be read, or a column name was read as something else
+
+
+def _unbracketed(body: str) -> str:
+    return re.sub(r"\[(?:[^\[\]]|\[[^\[\]]*\]|\]\])*\]", lambda m: " " * len(m.group()), body)
+
+
+def _bracketed(label: str) -> str:
+    return "[" + label.replace("]", "]]") + "]"
+
+
+_QUOTES = re.compile(r"`([^`]+)`|'([^']+)'|\u2018([^\u2019]+)\u2019|\u201c([^\u201d]+)\u201d|\u00ab([^\u00bb]+)\u00bb")
+_ARITHMETIC = re.compile(r'(?:[-+*/^]\s*"([^"]+)")|(?:"([^"]+)"\s*[-+*/^])')
+
+
+def _name_hint(body: str, df: pd.DataFrame) -> str | None:
+    """When a formula cannot be read because a column name with a space (or other special characters) is not in square brackets, or is in
+    quotes or backticks, the sentence that says so and names the real column; else None."""
+    labels = [str(c) for c in df.columns]
+    if not labels or len(labels) > 50_000:
+        return None
+    flat = {re.sub(r"[\W_]+", "", c.casefold()): c for c in reversed(labels) if re.sub(r"[\W_]+", "", c.casefold())}
+
+    def column(text: str) -> str | None:
+        key = re.sub(r"[\W_]+", "", text.casefold())
+        return next((c for c in labels if c == text), None) or flat.get(key)
+
+    plain = _masked(body)  # without texts and column names in brackets
+    for m in _QUOTES.finditer(plain):
+        text = next(g for g in m.groups() if g is not None)
+        if found := column(text):
+            return f"A column name does not go in quotes or backticks. Put it in square brackets: {_bracketed(found)}."
+    for m in _ARITHMETIC.finditer(_unbracketed(body)):
+        text = next(g for g in m.groups() if g is not None)
+        if found := column(text):
+            return f"A column name does not go in quotes: a quote makes it text, and text cannot be calculated with. Put it in square brackets: {_bracketed(found)}."
+    lower = plain.casefold()
+    for label in labels:  # the whole name is there, only without brackets
+        if len(label) > 1 and label == label.strip() and label.split() and label.split()[0].casefold() in lower and not re.fullmatch(r"\w+", label) and re.search(r"(?<!\w)" + r"\s+".join(map(re.escape, label.split())) + r"(?!\w)", plain, re.I):
+            spaced = " " in label.strip()
+            return (f"Column names with spaces go in square brackets: {_bracketed(label)}." if spaced
+                    else f"Column names with special characters go in square brackets: {_bracketed(label)}.")
+    try:
+        toks = tokenize(body)
+    except OpError:
+        return None
+    run: list = []
+    for tok in [*toks, Tok("end", "", len(body))]:
+        if tok.kind in ("name", "num") and run and body[run[-1].pos + len(run[-1].text): tok.pos].strip() == "" and body[run[-1].pos + len(run[-1].text): tok.pos]:
+            run.append(tok)
+            continue
+        if len(run) > 1:
+            typed = body[run[0].pos: run[-1].pos + len(run[-1].text)]
+            if (found := column(typed)):
+                return f"Column names with spaces go in square brackets: {_bracketed(found)}."
+            near = difflib.get_close_matches(typed.casefold(), [c.casefold() for c in labels], n=1, cutoff=0.85)
+            if near:
+                found = next(c for c in labels if c.casefold() == near[0])
+                return f'"{typed}" is not a column. Column names with spaces go in square brackets. Did you mean {_bracketed(found)}?'
+        run = [tok] if tok.kind in ("name", "num") else []
+    return None
+
+
 def translate(text: str, df: pd.DataFrame, name: str, frames: dict[str, pd.DataFrame] | None = None, target: str | None = None,
-              values: dict | None = None) -> str:
+              values: dict | None = None, notes: list | None = None) -> str:
+    """The code of a formula. `notes`: a list that receives what is worth telling about the code (a calculation done in decimals)."""
+    try:
+        return _translate(text, df, name, frames, target, values, notes)
+    except OpError as e:
+        hint = _name_hint(str(text or "").strip().removeprefix("="), df) if _READ_FAILED.match(str(e)) else None
+        if hint:
+            raise OpError(hint) from None
+        raise
+
+
+def _translate(text: str, df: pd.DataFrame, name: str, frames: dict[str, pd.DataFrame] | None = None, target: str | None = None,
+               values: dict | None = None, notes: list | None = None) -> str:
     """'=price*qty' -> 'sales["price"] * sales["qty"]'. Raises OpError with a plain sentence.
 
     `target` is the label of the column the formula is written into. A formula that uses the row above of that column
@@ -2756,7 +3003,10 @@ def translate(text: str, df: pd.DataFrame, name: str, frames: dict[str, pd.DataF
         code = _recurrence(tree, em, str(target), body)
         if code is not None:
             return code
-    return em.no_foreign(em.emit(tree)).code
+    code = em.no_foreign(em.emit(tree)).code
+    if notes is not None:
+        notes.extend(n for n in em.notes if n not in notes)
+    return code
 
 
 def _masked(body: str) -> str:
@@ -2771,6 +3021,16 @@ def _absolute_cells(body: str, values: dict) -> None:
 
 
 def translate_value(text: str, df: pd.DataFrame, name: str, frames: dict | None = None, values: dict | None = None) -> str:
+    try:
+        return _translate_value(text, df, name, frames, values)
+    except OpError as e:
+        hint = _name_hint(str(text or "").strip().removeprefix("="), df) if _READ_FAILED.match(str(e)) else None
+        if hint:
+            raise OpError(hint) from None
+        raise
+
+
+def _translate_value(text: str, df: pd.DataFrame, name: str, frames: dict | None = None, values: dict | None = None) -> str:
     """The code of a formula that has to give ONE value (a number, text, date or true/false), for a single cell.
 
     `=AVERAGE(price)` -> `sales["price"].mean()`, `=100` -> `100`. A formula that gives a whole column is refused in words."""
@@ -3207,6 +3467,10 @@ class _Writer:
             return "PI()"
         if isinstance(node, ast.Attribute) and node.attr in _DT_PARTS and isinstance(node.value, ast.Attribute) and node.value.attr == "dt":
             return f"{_DT_PARTS[node.attr]}({self.write(node.value.value)})"
+        if (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr == "astype" and len(node.args) == 1 and not node.keywords
+                and isinstance(node.args[0], ast.Constant) and node.args[0].value == "int64" and isinstance(node.func.value, ast.Attribute)
+                and node.func.value.attr in _DT_PARTS and isinstance(node.func.value.value, ast.Attribute) and node.func.value.value.attr == "dt"):
+            return f"{_DT_PARTS[node.func.value.attr]}({self.write(node.func.value.value.value)})"  # a date part made 64 bits wide
         if isinstance(node, ast.Call):
             return self.call(node)
         raise _NoFormula
@@ -3276,6 +3540,9 @@ def _canonical(tree: ast.AST) -> str:
         def visit_Call(self, node):
             self.generic_visit(node)
             f = node.func
+            if (isinstance(f, ast.Attribute) and f.attr == "astype" and len(node.args) == 1 and not node.keywords and isinstance(node.args[0], ast.Constant)
+                    and node.args[0].value == "int64" and isinstance(f.value, ast.Attribute) and f.value.attr in _DT_PARTS):
+                return f.value  # a date part made 64 bits wide is the same formula as the part
             if isinstance(f, ast.Attribute) and f.attr == "shift" and len(node.args) == 1 and not node.keywords:
                 a = node.args[0]
                 if isinstance(a, ast.Constant) and a.value == 1 and type(a.value) is int:

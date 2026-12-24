@@ -2,6 +2,7 @@
 import { allHints } from './shortcuts.js';
 import { h, add, svg, clear, icon, fmtInt, fmtStat, clamp, debounce, sortWords, filterText } from './util.js';
 import { ctx, runOp, call, mutation } from './ctx.js';
+import { moreOptions } from './more.js';
 
 let current = null;
 
@@ -32,6 +33,7 @@ export function showMenu(items, { x, y, anchor, onClose } = {}) {
   const ticks = items.some((it) => it.checked !== undefined);
   for (const it of items) {
     if (it.sep) { el.append(h('div', { class: 'msep', role: 'separator' })); continue; }
+    if (it.heading) { el.append(h('div', { class: 'mhead', role: 'presentation', text: it.heading })); continue; }
     const b = h('button', { class: 'mi' + (it.danger ? ' danger' : ''), role: it.checked !== undefined ? (it.checkbox ? 'menuitemcheckbox' : 'menuitemradio') : 'menuitem', 'data-help': it.help || null, 'data-code': it.code || null, 'aria-checked': it.checked === undefined ? null : String(!!it.checked), disabled: !!it.disabled, title: it.why || null, tabindex: -1,
       onClick: () => { closeMenu(); it.action?.(); } },
     h('span', { class: 'mi-label' }, ticks ? h('span', { class: 'tick' }, it.checked ? icon('check', 12) : null) : null, it.label, it.sub ? h('span', { class: 'mi-sub' + (it.plain ? ' plain' : ''), text: it.sub }) : null), menuKey(it) ? h('span', { class: 'mi-key', text: menuKey(it) }) : null);
@@ -89,7 +91,7 @@ export function openPopover(grid, c, anchor) {
   const beforeStep = fstep ? fstep.id : undefined;
   const body = h('div', { class: 'pop-body' });
   const el = h('div', { class: 'popover', role: 'dialog', 'aria-label': 'Filter ' + col.label },
-    h('div', { class: 'pop-head' }, h('div', {}, h('div', { class: 'pop-title', text: col.label }), h('div', { class: 'pop-sub', text: fstep ? `${col.kind}, filtered` : `${col.kind}, ${col.dtype}` })),
+    h('div', { class: 'pop-head' }, h('div', {}, h('div', { class: 'pop-title', text: col.label }), h('div', { class: 'pop-sub', text: fstep ? `${col.kind}, filtered` : col.kind })),
       h('button', { class: 'tbtn', title: 'Close', 'aria-label': 'Close', onClick: () => { closePopover(); grid.focus(); } }, icon('close', 12))),
     body);
   document.body.append(el);
@@ -102,7 +104,7 @@ export function openPopover(grid, c, anchor) {
   const down = (e) => { if (!el.contains(e.target) && !e.target.closest?.('.menu')) closePopover(); };
   const key = (e) => {
     if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); closePopover(); grid.focus(); }
-    else if (e.key === 'Enter' && (el.contains(e.target) || e.target === document.body) && e.target.tagName !== 'BUTTON') { e.preventDefault(); e.stopPropagation(); apply(); }
+    else if (e.key === 'Enter' && (el.contains(e.target) || e.target === document.body) && !['BUTTON', 'SUMMARY'].includes(e.target.tagName)) { e.preventDefault(); e.stopPropagation(); apply(); }
   };
   document.addEventListener('mousedown', down, true);
   document.addEventListener('keydown', key, true);
@@ -223,6 +225,7 @@ export function openPopover(grid, c, anchor) {
     if (isRange && bars.length) {
       const W = 292, H = 44, bw = W / bars.length, max = Math.max(1, ...bars.map((b) => b.n));
       const sv = svg('svg', { width: W, height: H, viewBox: `0 0 ${W} ${H}`, class: 'hist', role: 'img', 'aria-label': 'Histogram of ' + col.label });
+      sv.setAttribute('preserveAspectRatio', 'none'); sv.style.width = '100%'; sv.style.height = H + 'px';
       bars.forEach((b, i) => {
         const bh = b.n ? Math.max(2, (b.n / max) * (H - 2)) : 0;
         const g = svg('g', { class: 'hbar' }, svg('title', {}), svg('rect', { x: i * bw, y: 0, width: bw, height: H, class: 'hit' }),
@@ -252,6 +255,11 @@ export function openPopover(grid, c, anchor) {
     return box;
   }
 
+  // Statistics and the colour views are not what a filter is for: they wait under More
+  const moreDetails = moreOptions({ id: 'popover.column', label: 'More', children: [
+    col.kind === 'number' ? h('div', { class: 'pop-sec', text: 'View' }) : null, col.kind === 'number' ? viewButtons() : null,
+    h('div', { class: 'pop-sec', text: 'Statistics' }), statsBox] });
+  moreDetails.el.addEventListener('toggle', () => place());
   add(body, [
     h('div', { class: 'pop-actions' }, sortBtn(true), sortBtn(false)),
     fstep ? h('div', { class: 'pop-note', text: `Showing rows where ${filterText(flt, fstep, grid.info)}. Change the ticks and press Apply.` }) : null,
@@ -260,9 +268,7 @@ export function openPopover(grid, c, anchor) {
     isRange ? h('div', { class: 'pop-range' }, h('span', { text: 'From' }), fromIn, h('span', { text: 'to' }), toIn) : null,
     err,
     h('div', { class: 'pop-foot' }, h('button', { class: 'btn small', onClick: () => { closePopover(); grid.focus(); } }, 'Cancel'), h('button', { class: 'btn small primary', onClick: apply }, 'Apply')),
-    col.kind === 'number' ? h('div', { class: 'pop-sec', text: 'View' }) : null,
-    col.kind === 'number' ? viewButtons() : null,
-    h('div', { class: 'pop-sec', text: 'Statistics' }), statsBox]);
+    moreDetails.el]);
   paintList(); place();
   if (fstep) {
     // What is in now = what the current data still has; everything else of the earlier data is switched off.

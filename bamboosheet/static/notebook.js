@@ -248,10 +248,9 @@ export class Notebook {
   constructor(root) {
     this.root = root;
     this.list = h('div', { class: 'nb-list', role: 'list', 'aria-label': 'Steps' });
-    this.input = h('textarea', { class: 'nb-input', rows: 2, spellcheck: false, placeholder: 'Write pandas or pyplot code', 'aria-label': 'Write pandas or pyplot code' });
-    this.run = h('button', { class: 'btn primary small', title: 'Run (Ctrl+Enter or Shift+Enter)', onClick: () => this.runInput() }, 'Run');
-    this.runHint = h('span', { class: 'nb-hint', text: 'Tab completes. Shift+Enter runs. Up recalls.' });
-    root.append(this.list, h('div', { class: 'nb-foot' }, this.input, h('div', { class: 'nb-foot-row' }, this.runHint, this.run)));
+    this.input = h('textarea', { class: 'nb-input', rows: 2, spellcheck: false, placeholder: 'Write pandas or pyplot code. Tab completes, Shift+Enter runs, Up recalls.', 'aria-label': 'Write pandas or pyplot code' });
+    this.run = h('button', { class: 'btn primary small', title: 'Run (Shift+Enter or Ctrl+Enter). Tab completes names, Up brings back the last code.', onClick: () => this.runInput() }, 'Run');
+    root.append(this.list, h('div', { class: 'nb-foot' }, this.input, h('div', { class: 'nb-foot-row' }, this.run)));
     this.els = new Map(); this.inline = null;
     this.known = null; this.state = null; this.cursor = 0; this.atEnd = true;
     enhanceCode(this.input, { run: () => this.runInput(), history: true, above: true });
@@ -279,6 +278,24 @@ export class Notebook {
     if (st) { pushHistory(code); this.input.value = ''; this.input.resetHistory?.(); this.grow(this.input, 12); }
   }
 
+  // Steps whose label or code does not contain the words typed are hidden, and the gaps between them with them.
+  applyFilter(state = this.state) {
+    const words = (this.stepFilter || '').trim().toLowerCase().split(/\s+/).filter(Boolean);
+    for (const [k, e] of this.els) {
+      if (k.startsWith('g:')) e.el.hidden = words.length > 0;
+      else if (k.startsWith('s:')) {
+        const st = state?.steps.find((x) => 's:' + x.id === k);
+        const t = st ? (st.label + ' ' + st.code).toLowerCase() : '';
+        e.el.hidden = !words.every((w) => t.includes(w));
+      }
+    }
+    const hidden = words.length && state ? state.steps.filter((x) => this.els.get('s:' + x.id)?.el.hidden).length : 0;
+    let note = this.list.querySelector('.step-find-note');
+    if (hidden && hidden === state.steps.length) {
+      if (!note) { note = h('p', { class: 'nb-empty step-find-note', text: 'No step matches.' }); this.list.querySelector('.nb-sec')?.after(note); }
+    } else note?.remove();
+  }
+
   update(state) {
     const want = [];
     const seen = new Set();
@@ -293,7 +310,19 @@ export class Notebook {
       return e;
     };
     if (!state.steps.length && !state.charts.length && !state.saves?.length) add('h:none', 'none', () => h('p', { class: 'nb-empty', text: 'The code for what you do will appear here.' }));
-    if (state.steps.length) add('h:steps', 'steps', () => h('div', { class: 'nb-sec', 'data-help': 'timeline', text: 'Steps' }));
+    if (state.steps.length) {
+      const many = state.steps.length > 12;   // a long script: a filter in the panel
+      add('h:steps', 'steps' + many, () => {
+        const head = h('div', { class: 'nb-sec', 'data-help': 'timeline' }, h('span', { text: 'Steps' }));
+        if (many) {
+          const f = h('input', { type: 'text', class: 'step-find', spellcheck: false, placeholder: 'Filter the steps', 'aria-label': 'Filter the steps', value: this.stepFilter || '' });
+          f.addEventListener('input', () => { this.stepFilter = f.value; this.applyFilter(); });
+          f.addEventListener('keydown', (e) => { if (e.key === 'Escape' && f.value) { e.preventDefault(); e.stopPropagation(); f.value = ''; this.stepFilter = ''; this.applyFilter(); } });
+          head.append(f);
+        }
+        return head;
+      });
+    } else this.stepFilter = '';
     const fresh = [];
     this.state = state;
     const n = state.steps.length;
@@ -318,6 +347,7 @@ export class Notebook {
       seen.add('inline'); this.els.set('inline', { el: this.inline.el, sig: 'inline' });
     }
     this.updateMarkerText();
+    this.applyFilter(state);
     if (state.charts.length) add('h:charts', 'charts', () => h('div', { class: 'nb-sec', text: 'Charts' }));
     for (const c of state.charts) {
       const before = this.els.has('c:' + c.id);

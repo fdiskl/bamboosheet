@@ -2935,7 +2935,7 @@ def totals_frame() -> pd.DataFrame:
 
 def test_a_total_row_is_named_and_can_be_left_out():
     g, fig, ax = draw({"kind": "bar", "x": 0, "y": [1], "agg": "sum"}, totals_frame())
-    assert 'The row "Total" looks like a total' in g.drawn and "skip_totals" in g.drawn and tick_texts(ax) == ["Rome", "Oslo", "Total", "Lima"]
+    assert 'The row "Total" looks like a total' in g.drawn and "skip_totals" not in g.drawn and "Tick \"Leave out a row or column that is a total\"" in g.drawn and tick_texts(ax) == ["Rome", "Oslo", "Total", "Lima"]
     g, fig, ax = draw({"kind": "bar", "x": 0, "y": [1], "agg": "sum", "skip_totals": True}, totals_frame())
     assert tick_texts(ax) == ["Rome", "Oslo", "Lima"] and 'rows = sales[sales["city"] != "Total"]' in g.code
     assert 'The row "Total" is left out' in g.drawn

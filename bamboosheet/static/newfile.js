@@ -83,7 +83,9 @@ export async function openNewFile({ step, goStep }) {
       }
       for (const k of s.kind_changed || []) line('warn', `“${k.name}” was ${k.was} and is now ${k.now}.`);
       for (const v of s.values || []) {
-        if (v.vanished?.length) line('warn', `In “${v.name}” these values are gone, and a step mentions them: ${list(v.vanished)}.`);
+        const used = v.used || [], others = (v.vanished || []).filter((x) => !used.includes(x));
+        if (used.length) line('warn', `In “${v.name}” these values are gone, and a step mentions them: ${list(used)}.`);
+        if (others.length) line('', `In “${v.name}” these values are gone: ${list(others)}${(v.n_vanished ?? 0) > (v.vanished || []).length ? ' and more' : ''}.`);
         if (v.appeared?.length) line('', `In “${v.name}” these values are new: ${list(v.appeared)}.`);
       }
       body.push(box);
@@ -109,9 +111,9 @@ export async function openNewFile({ step, goStep }) {
       const rename = {};
       for (const [nn, t] of ticks) if (t.cb.checked) rename[nn] = t.old;
       run.disabled = true; err.textContent = ''; clear(err);
-      const st = await mutation('replace_source', { id: src.id, path, ...(Object.keys(rename).length ? { rename } : {}) }, { onError: (e) => showFailure(e) });
+      // the new name of the sheet goes with the run: one action, one Undo
+      const st = await mutation('replace_source', { id: src.id, path, ...(Object.keys(rename).length ? { rename } : {}), ...(nameBox?.checked ? { sheet_name: newName } : {}) }, { onError: (e) => showFailure(e) });
       run.disabled = false;
-      if (st && nameBox?.checked) await runOp('rename_sheet', { name: newName }, { sheet: oldName });
       if (st) { m.close(); ctx.grid?.focus(); }
     };
   }

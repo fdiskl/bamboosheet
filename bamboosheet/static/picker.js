@@ -11,7 +11,8 @@ export function find(items, q, limit = LIMIT) {
   const starts = [], inside = [];
   for (const it of items) {
     const l = String(it.label).toLowerCase();
-    if (!words.every((w) => l.includes(w))) continue;
+    const hay = it.kind ? l + ' ' + String(it.kind).toLowerCase() : l;   // the type word counts too: "number" finds the number columns
+    if (!words.every((w) => hay.includes(w))) continue;
     (l.startsWith(words[0]) ? starts : inside).push(it);
     if (starts.length >= limit) break;
   }
@@ -20,15 +21,18 @@ export function find(items, q, limit = LIMIT) {
 }
 
 // A popup with a search box and a list; `pick(item)` is called with the chosen entry. Returns {el, close}.
-function popup(anchor, items, { pick, checked, multi, placeholder = 'Type to search', onClose, extra }) {
-  const input = h('input', { type: 'text', class: 'big-search', spellcheck: false, placeholder, 'aria-label': 'Search the columns', role: 'combobox', 'aria-expanded': 'true', 'aria-autocomplete': 'list' });
+export function popup(anchor, items, { pick, checked, multi, placeholder = 'Type to search', onClose, extra, aria = 'Search the list', initial = '', current }) {
+  const input = h('input', { type: 'text', class: 'big-search', spellcheck: false, placeholder, 'aria-label': aria, role: 'combobox', 'aria-expanded': 'true', 'aria-autocomplete': 'list' });
   const list = h('div', { class: 'big-list', role: 'listbox' });
   const note = h('div', { class: 'big-note' });
   const el = h('div', { class: 'big-pop' }, input, list, note);
-  let active = 0, shown = [], placed = false;
+  let active = 0, shown = [], placed = false, first = true;
+  input.value = initial;
   const paint = () => {
     const r = find(items, input.value);
     shown = (extra ? extra(input.value) : []).concat(r.shown);
+    if (first && current != null) { const k = shown.findIndex((x) => String(x.value) === String(current)); if (k >= 0 && !input.value) active = k; }
+    first = false;
     clear(list);
     if (active >= shown.length) active = Math.max(0, shown.length - 1);
     shown.forEach((it, i) => {

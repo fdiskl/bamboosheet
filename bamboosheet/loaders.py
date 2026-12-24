@@ -14,6 +14,7 @@ import re
 from collections import Counter
 from pathlib import Path
 
+import numpy as np
 import pandas as pd
 
 from .codegen import Generated, OpError, lit, unique_name
@@ -80,7 +81,7 @@ def sheet_name(p: Path, taken, again: bool = False) -> str:
 
 def open_code(path, frames, cwd=None, report: dict | None = None, **opts) -> list[Generated]:
     """Code that loads one file. `frames` are the existing sheets (names to avoid).
-    Options: the table "Import window" in PLAN.md; again (this same file is open already); columns and nrows (csv, parquet, feather) to load only part of it.
+    Options: see `_text_settings`; again (this same file is open already); columns and nrows (csv, parquet, feather) to load only part of it.
     `report` (a dict) gets what the answer says about the import: ambiguous_dates (columns whose dates could be read two ways) and
     what import_notice needs to find values that could not be read."""
     p = absolute(path, cwd)
@@ -112,7 +113,7 @@ def open_code(path, frames, cwd=None, report: dict | None = None, **opts) -> lis
                     groups.append(i)
                     got += meta.row_group(i).num_rows
                 cols = f", columns={lit(list(opts['columns']))}" if opts.get("columns") else ""
-                code = f"import pyarrow.parquet as pq\n\n{name} = pq.ParquetFile({lit(shown(p, cwd))}).read_row_groups({lit(groups)}{cols}).to_pandas().head({int(opts['nrows'])})"
+                code = f"import pyarrow.parquet as pq\n\n{name} = pq.ParquetFile({lit(shown(p, cwd))}).read_row_groups({lit(groups)}{cols}).to_pandas().head({int(opts['nrows'])}){_copy_note(p, ext)}"
                 names = [name]
             elif opts.get("nrows") and ext == ".feather":
                 cols = f", columns={lit(list(opts['columns']))}" if opts.get("columns") else ""
@@ -121,7 +122,7 @@ def open_code(path, frames, cwd=None, report: dict | None = None, **opts) -> lis
                 names = [name]
             else:
                 tail = f".head({int(opts['nrows'])})" if opts.get("nrows") else ""
-                code, names = f"{name} = pd.read_{ext[1:]}({', '.join(args)}){tail}", [name]
+                code, names = f"{name} = pd.read_{ext[1:]}({', '.join(args)}){tail}{_copy_note(p, ext)}", [name]
     except OpError:
         raise
     except ImportError as e:
@@ -129,6 +130,21 @@ def open_code(path, frames, cwd=None, report: dict | None = None, **opts) -> lis
     except Exception as e:  # unreadable file, bad zip, parser errors
         raise OpError(f"Could not read {p.name}: {_first_line(e)}") from None
     return [Generated(f"Load {p.name}", code, select=names[0])]
+
+
+def _copy_note(p: Path, ext: str) -> str:
+    """The category columns of a parquet file are read-only until copied: a script that fills one in would stop with "assignment destination is read-only"."""
+    if ext != ".parquet":
+        return ""
+    try:
+        import pyarrow as pa
+        import pyarrow.parquet as pq
+
+        if any(pa.types.is_dictionary(f.type) for f in pq.read_schema(p)):
+            return ".copy()  # a copy, because the category columns of a parquet file are read-only"
+    except Exception:
+        pass
+    return ""
 
 
 BIG_TEXT = 200 << 20  # a text file over this is looked at from disk
@@ -263,23 +279,61 @@ def _whole_encoding(p: Path) -> str:
     return "utf-8"
 
 
+_THOUSANDS_NUMBER = re.compile(r"\s*[-+]?[1-9]\d{0,2}(,\d{3})+(\.\d+)?\s*")
+_DECIMAL_NUMBER = re.compile(r"\s*[-+]?\d+,\d+([eE][+-]?\d+)?\s*")
+
+
+def _lone_column(rows: list, text: str) -> dict | None:
+    """One column whose values hold commas that are not separators ("x" above "1,5" or "1,200" or "Smith, J"): None when the file is
+    not like that. Else {sep: a character that is not in the file, so that the line is one value, kind: "decimal", "thousands" or
+    "text", ambiguous: the commas could be read both ways}. Three digits after the only comma ("1,234") are read as thousands."""
+    rows = [r for r in rows if r]
+    if len(rows) < 2 or len(rows[0]) != 1:
+        return None
+    body = rows[1:]
+    with_comma = [",".join(r) for r in body if len(r) > 1]
+    if not with_comma:
+        return None
+    sep = next((c for c in (";", "\t", "|") if c not in text), None)
+    if sep is None:
+        return None
+    plain = [r[0] for r in body if len(r) == 1 and r[0].strip()]
+    ints = all(re.fullmatch(r"\s*[-+]?(\d+([eE][+-]?\d+)?|inf)\s*", v) for v in plain)  # also what pandas writes for 1e21 and infinity
+    points = all(re.fullmatch(r"\s*[-+]?(\d+(\.\d+)?([eE][+-]?\d+)?|inf)\s*", v) for v in plain)
+    thousands = all(_THOUSANDS_NUMBER.fullmatch(v) for v in with_comma) and points
+    decimal = all(_DECIMAL_NUMBER.fullmatch(v) for v in with_comma) and ints
+    kind = "thousands" if thousands else "decimal" if decimal else "text"
+    if kind == "text" and _under_notes(rows):  # a title above a table of words
+        return None
+    return {"sep": sep, "kind": kind, "ambiguous": thousands and decimal and not any(v.count(",") > 1 for v in with_comma)}
+
+
 def _sniff_sep(text: str, ext: str) -> str:
     lines = text.splitlines()[:40]
     if len(text) >= _HEAD:
         lines = lines[:-1]  # last line is cut off
-    best, best_n = None, 1
+    best, best_n, best_share = None, 1, 0.0
+    lone = _lone_column([r for r in csv.reader(text.splitlines()[:5000 if len(text) < _HEAD else 4999], delimiter=",")], text)
     for sep in (",", ";", "\t", "|"):
-        counts = Counter(len(r) for r in csv.reader(lines, delimiter=sep) if r)
+        rows = [r for r in csv.reader(lines, delimiter=sep) if r]
+        counts = Counter(len(r) for r in rows)
         if not counts:
             continue
+        if sep == "," and lone:
+            continue
         n, freq = counts.most_common(1)[0]
-        if n > best_n and freq >= 0.8 * sum(counts.values()):
-            best, best_n = sep, n
+        share = freq / sum(counts.values())
+        if n > 1 and share >= 0.8 and (share, n) > (best_share, best_n):  # the character that splits the most lines the same way
+            best, best_n, best_share = sep, n, share
     if best:
         return best
-    for sep in (";", "\t", "|", ","):  # a short table under many lines of notes
+    for sep in (";", "\t", "|"):  # a short table under many lines of notes
         if _under_notes([r for r in csv.reader(lines, delimiter=sep)]):
             return sep
+    if lone:
+        return lone["sep"]  # no such character in the file, so it is one column; the commas are part of the values
+    if _under_notes([r for r in csv.reader(lines)]):
+        return ","
     return "\t" if ext == ".tsv" else r"\s+" if ext == ".txt" and re.search(r"\S\s+\S", text) else ","
 
 
@@ -288,6 +342,7 @@ def _delimited(p: Path, ext: str, name: str, opts, shown_path: str, report: dict
     if report is not None:
         report["ambiguous_dates"] = list(facts["ambiguous"])
         report["utc"] = list(facts["utc"])
+        report["notes"] = list(facts["notes"])
         report["reads"] = [] if facts.get("chunk") else [("text", p, None, args, after)]
     if facts.get("chunk"):
         read = _call(f"pd.read_csv({lit(shown_path)}", args)
@@ -321,6 +376,8 @@ def _expr(ref: str, kind) -> str:
     ("number", decimal, thousands), ("date", (("format", "%d/%m/%Y"),)) or ("utc",)."""
     if kind == "number":
         return f'pd.to_numeric({ref}, errors="coerce")'
+    if kind == "boolean":  # true/false with blanks: the reader makes 1.0 and 0.0 of them
+        return f'{ref}.astype("boolean")'
     if kind in ("date", "day_first"):
         return f'pd.to_datetime({ref}, errors="coerce", format="mixed"{", dayfirst=True" if kind == "day_first" else ""})'
     if kind[0] == "number":
@@ -339,6 +396,8 @@ def _convert(col: pd.Series, kind) -> pd.Series:
     """What `_expr` does, run here."""
     if kind == "number":
         return pd.to_numeric(col, errors="coerce")
+    if kind == "boolean":
+        return col.astype("boolean")
     if kind in ("date", "day_first"):
         return pd.to_datetime(col, errors="coerce", format="mixed", dayfirst=kind == "day_first")
     if kind[0] == "number":
@@ -504,6 +563,18 @@ def _text_settings(p: Path, ext: str, opts, quick: bool = False) -> tuple[dict, 
     dates = [c for c in free if _is_iso_dates(sample[c])]
     dotted = [c for c in free if _is_dotted_dates(sample[c])]
     decimal, thousands = opts.get("decimal"), opts.get("thousands")
+    notes = []
+    lone = _lone_column(list(csv.reader(text.splitlines()[:5000], delimiter=",")), text) if not opts.get("sep") and sep != "," else None
+    if lone and lone["sep"] == sep and decimal is None and thousands is None:  # one column with commas in its values: said, whatever the reading
+        decimal, thousands = {"thousands": (".", ","), "decimal": (",", None)}.get(lone["kind"], (".", None))
+        name = names[0] if len(names) else "the column"
+        if lone["kind"] == "thousands":
+            how = (f'The commas in "{name}" are read as thousands separators (1,234 is 1234)' + (", but they could also be decimal commas (1,234 as 1.234)" if lone["ambiguous"] else ""))
+        elif lone["kind"] == "decimal":
+            how = f'The commas in "{name}" are read as decimal commas (1,5 is 1.5)'
+        else:
+            how = f'The values of "{name}" hold commas that are not read as separators: the file is one column of text'
+        notes.append(how + ". Open with settings changes how the file is read.")
     if sep != "," and decimal is None:
         comma = [c for c in sample.columns if _all(sample[c], _COMMA_NUMBER) and sample[c].str.contains(",", regex=False).any()]
         point = any(_all(sample[c], _POINT_NUMBER) and sample[c].str.contains(".", regex=False).any() for c in sample.columns if c not in dotted) or (
@@ -535,6 +606,9 @@ def _text_settings(p: Path, ext: str, opts, quick: bool = False) -> tuple[dict, 
                 after.append((c, _number_kind(sample[c], decimal, thousands)))
     if ids:
         args["dtype"] = {c: "str" for c in ids}
+    big = [c for c in sample.columns if c not in ids and c not in chosen and _big_whole_numbers_with_blanks(sample[c])]
+    if big:  # whole numbers (some negative: not codes) that a decimal number would round, because of the blanks: nullable whole numbers keep every digit
+        args["dtype"] = {**args.get("dtype", {}), **{c: "Int64" for c in big}}
     if dates or dotted:
         args["parse_dates"] = [c for c in sample.columns if c in dates + dotted]
     if dotted:
@@ -545,7 +619,7 @@ def _text_settings(p: Path, ext: str, opts, quick: bool = False) -> tuple[dict, 
     chunk = _select(opts, args, rows, skip, header, [str(c) for c in names], [str(c) for c in use] if use else None, raw, p)
     if wide and len(sep) == 1:  # pandas reads wide files in many small pieces otherwise, which takes about 8 times as long
         args["low_memory"] = False
-    facts.update(decimal=decimal, thousands=thousands, columns=names, wide=wide, chunk=chunk, ambiguous=ambiguous, utc=mixed)
+    facts.update(decimal=decimal, thousands=thousands, notes=notes, columns=names, wide=wide, chunk=chunk, ambiguous=ambiguous, utc=mixed)
     return args, after, facts
 
 
@@ -671,7 +745,7 @@ def _whole_lines(text: str) -> str:
     return text[:end + 1] if end > 0 else text
 
 
-_COMMA_NUMBER = re.compile(r"\s*[+-]?(\d{1,3}(\.\d{3})+|\d+)(,\d+)?\s*")
+_COMMA_NUMBER = re.compile(r"\s*([+-]?(\d{1,3}(\.\d{3})+|\d+)(,\d+)?([eE][+-]?\d+)?|[+-]?inf)\s*")
 _POINT_NUMBER = re.compile(r"\s*[+-]?\d+(\.\d+)?\s*")
 _DOTTED = re.compile(r"\d{1,2}\.\d{1,2}\.\d{4}")
 
@@ -712,15 +786,26 @@ def _is_dotted_dates(col: pd.Series) -> bool:
     return _all(col, _DOTTED) and bool(pd.to_datetime(col.dropna(), format="%d.%m.%Y", errors="coerce").notna().all())
 
 
+def _big_whole_numbers_with_blanks(col: pd.Series) -> bool:
+    vals = col.dropna()
+    if len(vals) == len(col) or not len(vals) or not all(isinstance(v, str) and re.fullmatch(r"\s*[+-]?(0|[1-9]\d{0,18})\s*", v) for v in vals):
+        return False
+    nums = [int(v) for v in vals]
+    return any(abs(n) > 2**53 for n in nums) and all(-(2**63) <= n < 2**63 for n in nums) and any(n < 0 for n in nums)
+
+
 def _is_code(col: pd.Series) -> bool:
     """Digits that are a name, not an amount: 01234, +358401234567, or so long that a number would lose digits."""
     vals = col.dropna()
-    if not len(vals) or not all(isinstance(v, str) and v.isascii() and v.removeprefix("+").isdigit() for v in vals):
+    if not len(vals) or not all(isinstance(v, str) and v.isascii() and re.fullmatch(r"\+?\d+(\.\d+)?", v) for v in vals):
         return False
+    if not all(v.removeprefix("+").isdigit() for v in vals):  # with decimals among them: only a leading zero (007 above 1.50) makes it a code
+        return any(re.match(r"0\d", v.removeprefix("+")) for v in vals)
     if any(len(v) > 7 and v[0] == "+" for v in vals):  # phone numbers
         return True
     longest = int(vals.str.len().max())
-    return any(len(v) > 1 and v[0] == "0" for v in vals) or longest >= 19 or (longest >= 16 and len(vals) < len(col))
+    too_big = longest >= 19 and any(not -(2**63) <= int(v) < 2**63 for v in vals)  # what int64 holds is read as a number
+    return any(len(v) > 1 and v[0] == "0" for v in vals) or too_big or (longest >= 16 and len(vals) < len(col))
 
 
 _MARKED = r'[%s\n]"?(?:0\d+|N/?A|n/a|None|\+\d{7,})"?(?=[%s\r\n])'
@@ -809,6 +894,8 @@ def _title_lines(text: str, sep: str) -> int:
             rows.append(r)
             ends.append(reader.line_num)
     except csv.Error:
+        return 0
+    if sep == "," and _lone_column([r for r in rows if r], text):
         return 0
     i = _header_row(rows) or _under_notes(rows)
     return ends[i - 1] if i else 0
@@ -909,13 +996,17 @@ def _sheet_settings(book, s: str, opts) -> tuple[dict, list, dict] | None:
         sample = sample.mask(sample.isin(extra))
         missing = {**missing, "na_values": [*missing.get("na_values", []), *extra]}
     chosen = {c: k for c, k in _by_column(opts.get("kinds"), names).items() if c in sample.columns}
-    codes = [c for c in sample.columns if chosen.get(c) == "text" or (_is_code(sample[c]) and isinstance(c, str) and c not in chosen)]
+    codes = [c for c in sample.columns if chosen.get(c) == "text" or (isinstance(c, str) and c not in chosen and (
+        _is_code(sample[c]) or all(isinstance(v, str) for v in sample[c].dropna()) and _written_unlike_a_number(sample[c].dropna().tolist())))]
     if codes:
         args["dtype"] = {c: "str" for c in codes}
     args.update(missing)
     if opts.get("nrows"):
         args["nrows"] = int(opts["nrows"])
     after, ambiguous = [], []
+    for c in sample.columns:  # cells that are true/false with some blank: read_excel would make 1.0, 0.0 and blank of them
+        if c not in chosen and c not in codes and sample[c].isna().any() and pd.api.types.infer_dtype(sample[c], skipna=True) == "boolean":
+            after.append((c, "boolean"))
     for c, kind in chosen.items():
         inferred = sample[c].infer_objects()
         if kind == "number" and not pd.api.types.is_numeric_dtype(inferred):
@@ -1027,6 +1118,17 @@ def _kind(col: pd.Series) -> str:
     return "boolean" if t.is_bool_dtype(col) else "number" if t.is_numeric_dtype(col) else "date" if t.is_datetime64_any_dtype(col) else "text"
 
 
+def _written_unlike_a_number(values: list) -> bool:
+    """Texts that are all numbers but not as a number is written ("+1", "0.10", "1e5"): read as numbers they would change."""
+    vals = [v for v in values if isinstance(v, str) and v.strip()]
+    try:
+        for v in vals:
+            float(v)
+    except ValueError:
+        return False
+    return bool(vals) and any(not re.fullmatch(r"-?(0|[1-9]\d*)(\.\d*[1-9])?", v) for v in vals)
+
+
 def _json(p: Path, name: str, shown_path: str) -> str:
     args, after = [], []
     if p.stat().st_size <= 64 << 20:
@@ -1060,11 +1162,15 @@ def _json(p: Path, name: str, shown_path: str) -> str:
                 for k, v in r.items():
                     if isinstance(v, str) and k not in texts and v[:1] in "0123456789+-.":
                         texts[k] = None
-            ids = [k for k in texts if all(isinstance(r.get(k), (str, type(None))) for r in data) and _is_code(pd.Series([r.get(k) for r in data], dtype=object))]
+            ids = [k for k in texts if all(isinstance(r.get(k), (str, type(None))) for r in data) and (
+                _is_code(pd.Series([r.get(k) for r in data], dtype=object)) or _written_unlike_a_number([r.get(k) for r in data]))]
             if ids:
                 args.append("dtype={" + ", ".join(f'{lit(c)}: "str"' for c in ids) + "}")
             dates = [k for k in texts if k not in ids and _all(pd.Series([r.get(k) for r in data[:2000]], dtype=object).astype("str"), _ISO)]
             after = [f'{name}[{lit(c)}] = pd.to_datetime({name}[{lit(c)}], format="ISO8601")' for c in dates]
+            flags = {k for r in data for k, v in r.items() if isinstance(v, bool)}  # true/false with a null: read_json makes 1.0, 0.0 and blank of them
+            after += [f'{name}[{lit(c)}] = {name}[{lit(c)}].astype("boolean")' for c in flags
+                      if all(isinstance(r.get(c), (bool, type(None))) for r in data) and any(r.get(c) is None for r in data)]
     return "\n".join([f"{name} = pd.read_json({', '.join([lit(shown_path), *args])})", *after])
 
 
@@ -1153,7 +1259,51 @@ def save_code(sheet: str, df: pd.DataFrame, path: Path, cwd=None, options: dict 
             for j in loose:
                 col = f"{frame}[{lit(df.columns[j])}]" if unique else f"{frame}.iloc[:, {j}]"
                 lines.append(f'{col} = {col}.map(lambda v: str(v).replace(".", ",") if isinstance(v, float) and pd.notna(v) else v)')
+    if ext == ".xlsx" and _has_formula_text(df):  # openpyxl writes text that starts with = as a formula: Excel would calculate it
+        return "\n".join([*lines, f"with pd.ExcelWriter({target}) as writer:", f"    {frame}.to_excel(writer{', index=False' if plain else ''})",
+                          '    for row in writer.sheets["Sheet1"].iter_rows():', "        for cell in row:", '            if cell.data_type == "f":',
+                          '                cell.data_type = "s"  # text that starts with = stays text'])
     return "\n".join([*lines, f"{frame}.{method}({target}{', index=False' if plain else ''}{extra})"])
+
+
+def _has_formula_text(df: pd.DataFrame) -> bool:
+    """Does a cell, a column name or the index hold text that starts with =?"""
+    def starts(values) -> bool:
+        return any(isinstance(v, str) and v.startswith("=") for v in values)
+
+    if starts(df.columns) or starts(df.index.names) or (not row_numbers_only(df) and starts(df.index)):
+        return True
+    for j, t in enumerate(df.dtypes):
+        if t == object or pd.api.types.is_string_dtype(t) or isinstance(t, pd.CategoricalDtype):
+            col = df.iloc[:, j]
+            if starts(col.astype(object).dropna().unique()):
+                return True
+    return False
+
+
+def save_notice(df: pd.DataFrame, ext: str) -> str | None:
+    """What a file type cannot keep of this sheet, said in plain words (None when it keeps everything)."""
+    said = []
+    for j, t in enumerate(df.dtypes):
+        name = df.columns[j]
+        col = df.iloc[:, j]
+        if ext == ".json" and pd.api.types.is_float_dtype(t):
+            n = int(np.isinf(col.to_numpy(dtype="float64", na_value=np.nan)).sum())
+            if n:
+                said.append(f'{n} infinite {"value" if n == 1 else "values"} in "{name}" {"is" if n == 1 else "are"} written as null, because JSON has no infinity, '
+                            "so they come back blank. Save as .csv or .parquet to keep them.")
+        if ext in (".xlsx", ".json") and pd.api.types.is_timedelta64_dtype(t):
+            said.append(f'The durations in "{name}" are written as numbers ({"days" if ext == ".xlsx" else "milliseconds"}), so they come back as numbers, not durations. '
+                        "Save as .parquet or .csv to keep them.")
+        if ext == ".json" and pd.api.types.is_integer_dtype(t) and col.isna().any() and (col.dropna().abs() > 2**53).any():
+            said.append(f'"{name}" has blanks and numbers above 9,007,199,254,740,992: a JSON file opens it as decimal numbers, which lose the last digits. '
+                        "Save as .csv or .parquet to keep them.")
+        if ext == ".xlsx" and pd.api.types.is_integer_dtype(t) and len(col.dropna()):
+            n = int((col.dropna().abs() > 2**53).sum())
+            if n:
+                said.append(f'{n} {"number" if n == 1 else "numbers"} in "{name}" above 9,007,199,254,740,992 {"loses its" if n == 1 else "lose their"} last digits in an Excel file '
+                            "(it keeps 15 digits). Save as .csv or .parquet to keep them, or make the column text first.")
+    return " ".join(said) or None
 
 
 def _has_floats(col: pd.Series) -> bool:

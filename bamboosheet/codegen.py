@@ -29,6 +29,7 @@ class Generated:
     notice: str | None = None  # a plain-words remark for the user, e.g. an edit changed the type of a column
     log_hint: list[str] | None = None  # charts: the axes ("x", "y") that are linear but would read better logarithmic
     sample: dict | None = None  # charts: {"shown": 50000, "of": 1200000, "offer": "density"} when a scatter chart draws a sample of the rows
+    offer: dict | None = None  # machine-readable help for the notice: {"kind", "label", "op", "params", "cells"}; see ops.decimal_comma_offer
     drawn: str | None = None  # charts: one plain sentence on what is really drawn ("Every row: 86 points. 2 rows without a time are left out: Tare, x-axis.")
 
 

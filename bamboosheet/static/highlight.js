@@ -9,7 +9,7 @@ const RULES = {
   date: [['gt', 'is after'], ['lt', 'is before'], ['between', 'is between'], ['eq', 'is on'], ...COMMON],
   text: [['contains', 'contains'], ['eq', 'is'], ...COMMON],
 };
-const COLORS = [[1, 'Yellow'], [2, 'Green'], [3, 'Pink']];
+const COLORS = [[1, 'Orange'], [2, 'Green'], [3, 'Pink']];
 const NOTES = {
   dups: 'Looks at every value of the column, and marks the ones that appear more than once.',
   top: 'Marks the 10 largest cells. Cells equal to the 10th are marked too.',

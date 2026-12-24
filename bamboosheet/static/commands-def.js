@@ -8,6 +8,7 @@ import { KINDS as CHART_KINDS } from './chart-dialog.js';
 import { RULES } from './columns-table.js';
 import { dialogSettings } from './dialogs.js';
 import { codeNames, setCodeNames } from './prefs.js';
+import { NOT_HERE } from './synonyms.js';
 
 const second = (a) => ((d0.ctx.state?.sheets.length || 0) < 2 ? 'Needs a second sheet. Open another file or make a new sheet first.' : '');
 let d0 = null;
@@ -146,13 +147,13 @@ export function defineAppCommands(d) {
       words: 'save script, script to folder, write py file, save code to folder' },
   ]);
   define([
-    { id: 'theme.system', menu: 'theme', name: 'Same as the system', sheet: false, checked: () => d.theme() === 'system', run: () => d.setTheme('system'), about: 'Follows the light or dark setting of your computer.', words: 'theme, system theme, automatic theme, follow the system, appearance' },
-    { id: 'theme.light', menu: 'theme', name: 'Light', sheet: false, checked: () => d.theme() === 'light', run: () => d.setTheme('light'), about: 'Dark text on a light background.', words: 'light theme, light mode, bright, white background, day mode' },
-    { id: 'theme.dark', menu: 'theme', name: 'Dark', sheet: false, checked: () => d.theme() === 'dark', run: () => d.setTheme('dark'), about: 'Light text on a dark background.', words: 'dark theme, dark mode, night mode, black background, easier on the eyes' },
-    { id: 'help.keys', menu: 'help', name: 'Keyboard shortcuts', sc: 'help', sheet: false, run: () => d.shortcutsDialog(), about: 'Lists every shortcut, with a search.', words: 'keyboard shortcuts, keys, hotkeys, shortcuts, help, key bindings, cheat sheet' },
-    { id: 'help.tips', menu: 'help', name: 'Show tips', sheet: false, checkbox: true, checked: () => d.tipsOn(), sub: 'a note when you rest on an entry', plain: true, run: () => d.toggleTips(),
+    { id: 'theme.system', menu: ['theme', 'more'], at: { more: 1 }, section: { more: 'Theme' }, name: 'Same as the system', sheet: false, checked: () => d.theme() === 'system', run: () => d.setTheme('system'), about: 'Follows the light or dark setting of your computer.', words: 'theme, system theme, automatic theme, follow the system, appearance' },
+    { id: 'theme.light', menu: ['theme', 'more'], at: { more: 2 }, name: 'Light', sheet: false, checked: () => d.theme() === 'light', run: () => d.setTheme('light'), about: 'Dark text on a light background.', words: 'light theme, light mode, bright, white background, day mode' },
+    { id: 'theme.dark', menu: ['theme', 'more'], at: { more: 3 }, name: 'Dark', sheet: false, checked: () => d.theme() === 'dark', run: () => d.setTheme('dark'), about: 'Light text on a dark background.', words: 'dark theme, dark mode, night mode, black background, easier on the eyes' },
+    { id: 'help.keys', menu: ['help', 'more'], at: { more: 4 }, section: { more: 'Help and view' }, name: 'Keyboard shortcuts', sc: 'help', sheet: false, run: () => d.shortcutsDialog(), about: 'Lists every shortcut, with a search.', words: 'keyboard shortcuts, keys, hotkeys, shortcuts, help, key bindings, cheat sheet' },
+    { id: 'help.tips', menu: ['help', 'more'], at: { more: 5 }, name: 'Show tips', sheet: false, checkbox: true, checked: () => d.tipsOn(), sub: 'a note when you rest on an entry', plain: true, run: () => d.toggleTips(),
       about: 'Small notes that appear when you rest the pointer on a menu entry or a setting.', words: 'tips, tooltips, hints, help notes, show help, explain, turn off tips' },
-    { id: 'help.codenames', menu: 'help', name: 'Show code names', sheet: false, checkbox: true, checked: () => codeNames(), sub: 'the pandas name beside an entry', plain: true,
+    { id: 'help.codenames', menu: ['help', 'more'], at: { more: 6 }, name: 'Show code names', sheet: false, checkbox: true, checked: () => codeNames(), sub: 'the pandas name beside an entry', plain: true,
       run: () => { setCodeNames(!codeNames()); d.toast.info(codeNames() ? 'Code names are shown beside the entries.' : 'Code names are hidden. The tip of an entry still has them.'); },
       about: 'Shows the pandas name (groupby, melt, dropna...) beside the menu entries and in the title of a window. Off, the words say what it does; the tip of every entry always has the name.',
       words: 'code names, pandas names, function names, show pandas, python names, technical names, learn pandas, show the code word, groupby name' },
@@ -292,8 +293,8 @@ export function defineAppCommands(d) {
     { id: 'find.find', menu: 'sheet', name: 'Find…', sc: 'find', run: () => d.openFind(), about: 'Looks for a word or number in the cells.', words: 'find, search in sheet, look for text, ctrl f, find a value, find text, locate' },
     { id: 'find.goto', menu: 'sheet', name: 'Go to a column or a row…', sc: 'goto-col', run: () => d.goToColumnDialog(), about: 'Jumps to a column by its name or to a row by its number.', words: 'go to, jump to column, find a column, name box, go to row, row number, ctrl g, navigate' },
     { id: 'find.select_all', menu: 'sheet', name: 'Select all', sc: 'select-all', run: () => { d.grid.focus(); d.grid.selectAll?.(); }, about: 'Selects every cell of the sheet.', words: 'select all, select everything, ctrl a, whole sheet' },
-    { id: 'view.types', menu: 'view', name: 'Show types', help: 'show_types', checkbox: true, checked: () => d.typesOn(), run: () => d.toggleTypes(), words: 'show types, data types, column types under headings, what kind of column, dtype, show data type' },
-    { id: 'view.rownums', menu: 'view', name: 'Row numbers', help: 'row_numbers', needs: () => (d.grid.hasWholeIndex() ? '' : 'The rows have no whole-number labels.'), run: () => d.toggleRowNumbers(), words: 'row numbers, row labels, pandas index, 1 2 3, index labels, show row numbers, line numbers' },
+    { id: 'view.types', menu: ['view', 'more'], at: { more: 7 }, name: 'Show data types', help: 'show_types', checkbox: true, checked: () => d.typesOn(), run: () => d.toggleTypes(), words: 'show types, data types, column types under headings, what kind of column, dtype, show data type' },
+    { id: 'view.rownums', menu: ['view', 'more'], at: { more: 8 }, checkbox: true, checked: () => d.grid.showsPositions(), name: 'Row numbers 1, 2, 3', show: () => d.grid.hasWholeIndex(), about: 'On: the rows are numbered 1, 2, 3 like in a spreadsheet. Off: the row labels the data came with (the pandas index).', help: 'row_numbers', needs: () => (d.grid.hasWholeIndex() ? '' : 'The rows have no whole-number labels.'), run: () => d.toggleRowNumbers(), words: 'row numbers, row labels, pandas index, 1 2 3, index labels, show row numbers, line numbers' },
     { id: 'view.wrap', menu: 'view', name: 'Wrap code lines', checkbox: true, sheet: false, checked: () => d.wrapOn(), run: () => d.toggleWrap(), about: 'Breaks long lines of the code panel at spaces instead of scrolling sideways.', words: 'wrap lines, wrap code, line breaks, long lines, scroll sideways, word wrap' },
     { id: 'steps.back', menu: 'steps', name: 'Move the marker one step back', sc: 'marker-back', sheet: false, run: () => d.notebook.moveMarker(-1), about: 'Shows the sheet as it was one step earlier; later steps wait.', words: 'one step back, earlier step, marker back, look at an earlier version, time travel, history, previous step' },
     { id: 'steps.forward', menu: 'steps', name: 'Move the marker one step forward', sc: 'marker-forward', sheet: false, run: () => d.notebook.moveMarker(1), about: 'Goes one step forward again.', words: 'one step forward, later step, marker forward, next step, redo step' },
@@ -310,6 +311,38 @@ export function defineAppCommands(d) {
   };
   const QUICK_OF = { number: 'Digit1', currency: 'Digit4', percent: 'Digit5', scientific: 'Digit6' };
   // The settings that wait in the "More options" of a window: found by their names, they open the window with the setting shown and marked.
+  // ---- found by search only: what people ask for in their own words (more words are in synonyms.js) ----------------
+  define([
+    { id: 'view.totals', name: 'Total of a column', sub: 'sum, average and count in the bar at the bottom', plain: true, where: 'Bar at the bottom',
+      about: 'Selects the column; the bar at the bottom then shows its sum, average and count.',
+      needs: (a) => (a.s && a.s.columns.some((c) => c.kind === 'number') ? '' : 'Needs a number column.'),
+      run: (a) => {
+        const s = a.s, at = a.cols?.length ? a.cols[0] : d.grid.sel.ac;
+        const c = s.columns[at]?.kind === 'number' ? at : s.columns.findIndex((x) => x.kind === 'number');
+        d.grid.select(0, c, Math.max(0, s.rows - 1), c); d.grid.focus();
+        toast.info(`${s.columns[c].label} is selected. Its sum, average and count are in the bar at the bottom.`, 7000);
+      },
+      words: 'sum of column, column total, autosum, total of a column, add up, sum a column' },
+    { id: 'text.join', name: 'Join text columns…', sub: 'a formula with CONCAT', plain: true, where: 'Add a column: the formula CONCAT',
+      about: 'Adds a column that puts the text of two or more columns together, for example first name and last name.',
+      run: (a) => {
+        const s = a.s, pickc = a.cols?.length > 1 ? a.cols : s.columns.map((c, i) => (c.kind === 'text' || c.kind === 'category' ? i : -1)).filter((i) => i >= 0).slice(0, 2);
+        const formula = pickc.length > 1 ? `=CONCAT(${pickc.map((i) => `[${s.columns[i].label}]`).join(', " ", ')})` : '=CONCAT()';
+        return openOpDialog('add_column', { formula, said: 'The formula joins the columns with a space between. Change the columns or the space, then press the button.' });
+      },
+      words: 'concatenate, concat, join text, join columns, merge columns, combine columns, put together' },
+    { id: 'session.reopen', name: 'Reopen last session', sheet: false, where: 'Start screen, or the search',
+      about: 'Opens the file and the steps you had when you last left.',
+      needs: () => (ctx.state?.recoverable ? '' : 'There is no earlier session to reopen, or something is open already.'),
+      run: () => mutation('recover', {}),
+      words: 'reopen last session, continue where i left off, resume, last session, recover' },
+    { id: 'chart.picture', name: 'Export chart picture…', where: 'Chart window: the Picture button',
+      about: 'Opens the chart, then the window for the picture: size, resolution (such as 300 dpi), background, PNG, SVG or PDF.',
+      run: (a) => d.atEndFirst('Chart', () => d.openChartDialog({ preset: { kind: 'bar', ...kindDefault('bar', a.s), ...(a.opts?.preset || {}) }, picture: true })),
+      words: 'export picture, figure for a thesis, 300 dpi, picture of the chart, save chart as picture, png, svg, pdf' },
+    ...NOT_HERE.map((n) => ({ id: n.id, info: true, near: n.near, name: n.name, sheet: false, where: 'Not in the app', about: n.text, best: n.best, words: n.words, run: () => toast.info(n.text, 9000) })),
+  ]);
+
   const SETTING_WORDS = {
     into: 'result sheet, output sheet, new sheet, put the result in a new sheet, name of the result sheet, keep the original, do not replace this sheet',
     match_case: 'case sensitive, upper and lower case, capital letters, lowercase, uppercase',

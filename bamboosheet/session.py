@@ -359,6 +359,7 @@ def _import_notice(report: dict) -> str | None:
     if utc:
         shown = ", ".join(f'"{n}"' for n in utc[:3]) + (f" and {len(utc) - 3} more" if len(utc) > 3 else "")
         said.append(f"The times in {shown} are written with different offsets from UTC, so they were all converted to UTC.")
+    said += report.get("notes") or []
     return " ".join(x for x in said if x) or None
 
 
@@ -816,6 +817,115 @@ def split_views(text: str) -> tuple[str, dict]:
             if _view_ok(view) and view and m[1] not in views:  # the last line of a sheet wins
                 views[m[1]] = view
     return "\n".join(lines) + "\n", dict(reversed(list(views.items())))
+
+
+def _rename_in_code(code: str, old: str, new: str) -> str:
+    """The code with the variable `old` called `new`. Only the name itself changes: a text "old", a column called old (`df.old`), a
+    longer name that starts with it and a keyword argument stay. Code that is not valid Python, or that already uses `new`, is returned as it is."""
+    try:
+        tree = ast.parse(code)
+    except (SyntaxError, ValueError):
+        return code
+    names = [n for n in ast.walk(tree) if isinstance(n, ast.Name)]
+    if any(n.id == new for n in names):
+        return code
+    hits = sorted(((n.lineno, n.col_offset, n.end_col_offset) for n in names if n.id == old), reverse=True)
+    if not hits:
+        return code
+    lines = code.split("\n")
+    for line, a, b in hits:
+        raw = lines[line - 1].encode("utf-8")
+        lines[line - 1] = (raw[:a] + new.encode("utf-8") + raw[b:]).decode("utf-8")
+    return "\n".join(lines)
+
+
+_KEEPS_COLUMNS = {"copy", "dropna", "sort_values", "drop_duplicates", "head", "tail", "fillna"}  # a frame with these called on it has the same columns
+_NAMING = {"groupby": (0, ("by",)), "sort_values": (0, ("by",)), "drop_duplicates": (0, ("subset",)), "dropna": (None, ("subset",)),
+           "value_counts": (0, ("subset",)), "nlargest": (1, ("columns",)), "nsmallest": (1, ("columns",)), "drop": (None, ("columns",)),
+           "pivot_table": (None, ("index", "columns", "values"))}  # method -> (position of the argument that names columns, keyword arguments that do)
+
+
+def _rename_columns_in_code(code: str, sheet: str, mapping: dict) -> str:
+    """The code with columns of the sheet `sheet` called something else (mapping old -> new, all at once). Only places that are sure to name a column
+    of that sheet change: `sheet["a"]`, `sheet[["a", "b"]]`, `sheet.loc[rows, "a"]`, `sheet.groupby("a")`, `sort_values`, `subset=`, `columns=`... A text
+    that is a title, a label or a value of the data stays, even when it reads the same. Code that is not valid Python is returned as it is."""
+    try:
+        tree = ast.parse(code)
+    except (SyntaxError, ValueError):
+        return code
+
+    def strs(node):
+        if isinstance(node, ast.Constant) and isinstance(node.value, str):
+            return [node]
+        if isinstance(node, (ast.List, ast.Tuple)):
+            return [e for e in node.elts if isinstance(e, ast.Constant) and isinstance(e.value, str)]
+        return []
+
+    def is_frame(n) -> bool:
+        if isinstance(n, ast.Name):
+            return n.id == sheet
+        if isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute):
+            return n.func.attr in _KEEPS_COLUMNS and is_frame(n.func.value)
+        if isinstance(n, ast.Subscript):  # rows picked by a condition, or several columns
+            return is_frame(n.value) and not isinstance(n.slice, (ast.Constant, ast.Slice, ast.Tuple))
+        return False
+
+    def is_groups(n) -> bool:
+        return isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute) and n.func.attr == "groupby" and is_frame(n.func.value)
+
+    hit: list = []
+    for n in ast.walk(tree):
+        if isinstance(n, ast.Subscript):
+            if is_frame(n.value) or is_groups(n.value):
+                hit += strs(n.slice)
+            elif isinstance(n.value, ast.Attribute) and n.value.attr == "loc" and is_frame(n.value.value) and isinstance(n.slice, ast.Tuple):
+                for e in n.slice.elts[1:]:
+                    hit += strs(e)
+        elif isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute) and n.func.attr in _NAMING and is_frame(n.func.value):
+            where, words = _NAMING[n.func.attr]
+            if where is not None and len(n.args) > where:
+                hit += strs(n.args[where])
+            for k in n.keywords:
+                if k.arg in words:
+                    hit += strs(k.value)
+    spots = sorted({(n.lineno, n.col_offset, n.end_col_offset, n.value) for n in hit if n.value in mapping and n.end_lineno == n.lineno}, reverse=True)
+    if not spots:
+        return code
+    lines = code.split("\n")
+    for line, a, b, old in spots:
+        raw = lines[line - 1].encode("utf-8")
+        lines[line - 1] = (raw[:a] + lit(mapping[old]).encode("utf-8") + raw[b:]).decode("utf-8")
+    return "\n".join(lines)
+
+
+def _rename_events(steps) -> list:
+    """The renames the steps made, in order: ("sheet", old, new) and ("cols", sheet, ((old, new)...)). Steps that are off made none."""
+    out = []
+    for s in steps:
+        i = s.info
+        if s.off or not i or i.params is None or not i.sheet:
+            continue
+        if i.op == "rename_sheet" and i.made:
+            out.append(("sheet", i.sheet, i.made))
+        elif i.op == "rename_column" and i.fcol and i.params.get("name") is not None and str(i.params["name"]) != i.fcol:
+            out.append(("cols", i.sheet, ((i.fcol, str(i.params["name"])),)))
+        elif i.op == "tidy_names" and i.moved:
+            out.append(("cols", i.sheet, tuple(i.moved)))
+    return out
+
+
+def _undone(event: tuple) -> tuple:
+    if event[0] == "sheet":
+        return ("sheet", event[2], event[1])
+    return ("cols", event[1], tuple((b, a) for a, b in event[2]))
+
+
+def _follow_code(code: str, events: list) -> str:
+    if code.startswith(_FIGURE):
+        return code
+    for e in events:
+        code = _rename_in_code(code, e[1], e[2]) if e[0] == "sheet" else _rename_columns_in_code(code, e[1], dict(e[2]))
+    return code
 
 
 def _relabel(view, mapping: dict, gone: set):
@@ -1467,7 +1577,45 @@ class Session:
         if save:
             self._autosave(doc)
 
+    def _follow_renames(self, old: Doc, new: Doc, ns: dict) -> Doc:
+        """The charts and saves of `new` after the renames of sheets and columns its steps make (instead of the ones the steps of `old` made): a
+        rename that is added, edited, switched off or deleted moves them. A chart that still has its settings is made again from them; code
+        written by hand (or a chart of the whole file) changes only where a name is sure to be meant (see _rename_columns_in_code)."""
+        a, b = _rename_events(old.steps), _rename_events(new.steps)
+        p = 0
+        while p < min(len(a), len(b)) and a[p] == b[p]:
+            p += 1
+        if p == len(a) == len(b) or not (new.charts or new.saves):
+            return new
+        seq = [_undone(e) for e in reversed(a[p:])] + b[p:]
+        whole = new.at == len(new.steps)
+
+        def chart(c: Chart) -> Chart:
+            if c.code.startswith(_FIGURE):
+                return c
+            params, code, sheet, touched = c.params, _follow_code(c.code, seq), (c.params or {}).get("sheet"), False
+            first = sheet
+            for e in seq:
+                if e[0] == "sheet" and sheet == e[1]:
+                    sheet = e[2]
+                elif e[0] == "cols" and sheet == e[1]:
+                    touched = True
+            if isinstance(params, dict) and sheet != params.get("sheet"):
+                params = {**params, "sheet": sheet}
+            if touched and whole and isinstance(params, dict) and not params.get("from_file"):
+                try:
+                    built = {**params, **({"notes": notes} if (notes := self._notes_of(first)) and not isinstance(params.get("notes"), dict) else {})}
+                    g = _module("charts").build(built, _frames(ns))
+                    return replace(c, label=g.label, code=g.code, params=params, log_hint=tuple(g.log_hint or ()) or None, drawn=g.drawn, sample=copy.deepcopy(g.sample))
+                except OpError:
+                    pass  # the settings no longer give a chart: the code is only renamed
+            return replace(c, code=code, params=params)
+
+        saves = tuple(replace(v, code=_follow_code(v.code, seq)) for v in new.saves)
+        return replace(new, charts=tuple(chart(c) for c in new.charts), saves=saves)
+
     def _commit(self, doc: Doc, ns: dict, select: str | None = None, notice: str | None = None) -> dict:
+        doc = self._follow_renames(self._doc, doc, ns)
         gone = self._hist[self._pos + 1: self._pos + 1 + KEEP_SNAPSHOTS]
         if gone:  # the undone changes cannot be redone any more: free what was kept for them
             keep = {self._pin}.union(*(self._keys(d.steps) for d in (*self._hist[max(0, self._pos - 5): self._pos + 1], doc)))
@@ -1840,7 +1988,16 @@ class Session:
             raise OpError('"dismissed" must be a list of ids.')
         with self._lock:
             df, rev = self._frame(sheet), self.rev
-        return {"rev": rev, "sheet": sheet, "suggestions": messy.suggest(df, dismissed or ())}
+            skip = [*(dismissed or ()), *(["total_row"] if self._has_totals(sheet) else [])]  # the Total row of a pivot table that asked for totals is wanted
+        return {"rev": rev, "sheet": sheet, "suggestions": messy.suggest(df, skip)}
+
+    def _has_totals(self, sheet: str) -> bool:
+        """Was the sheet made by a pivot table that was asked for its totals? Then the last row (and column) called Total is wanted."""
+        for s in reversed(self._doc.head):
+            i = s.info
+            if i and not s.off and i.made == sheet and i.op in DERIVING and i.made != i.sheet:
+                return i.op == "pivot" and bool(isinstance(i.params, dict) and i.params.get("totals"))
+        return False
 
     def similar_values(self, sheet: str, col: int) -> dict:
         """Values of a text column that mean the same, written differently: `{rev, sheet, col, groups: [{values: [[text, count]...], best,
@@ -2183,7 +2340,11 @@ class Session:
         told, self._recalc = self._recalc, []
         said = self._recalc_words(told, ns)
         out = self._commit(doc.with_head(steps), ns, gens[0].select, " ".join(x for x in (getattr(gens[0], "notice", None), self._carry_notice, said) if x) or None)
-        return self._answer(out, op, sheet, before, ns, gens[0].select, told, params)
+        out = self._answer(out, op, sheet, before, ns, gens[0].select, told, params)
+        offer = getattr(gens[0], "offer", None)
+        if offer:  # what the notice can offer instead (see ops.decimal_comma_offer): never done by itself
+            out["offer"] = {**copy.deepcopy(offer), "sheet": sheet, "undo_first": True}
+        return out
 
     def _answer(self, out: dict, op: str | None, sheet: str | None, before: dict, after: dict, select: str | None, told: list, params: dict | None) -> dict:
         """The answer of an op: `recalculated` (formula columns that were worked out again, and what to ask to keep their old values) and
@@ -2508,10 +2669,11 @@ class Session:
             return {"path": params["path"], "old_path": step.info.params.get("path"), "sheets": sheets, "rename": rename, "problems": problems,
                     "text": " ".join(lines)}
 
-    def replace_source(self, sid: int, path: str, rename: dict | None = None, force: bool = False) -> dict:
+    def replace_source(self, sid: int, path: str, rename: dict | None = None, force: bool = False, sheet_name: str | None = None) -> dict:
         """Run every step on a new file: the load step is made again for it (same import settings) and the steps after it run on the result, as
         one action. `rename` {name in the new file: name the steps use} is written as `.rename(columns=...)` after the file is read. If a step
-        does not work on the new file nothing is changed, and the answer says which."""
+        does not work on the new file nothing is changed, and the answer says which.
+        `sheet_name` also renames the sheet that was named after the old file: the run and the rename are one Undo."""
         with self._lock:
             i, doc, step = self._source_step(sid)
             if rename is not None and not (isinstance(rename, dict) and all(isinstance(k, str) and isinstance(v, str) and v.strip() for k, v in rename.items())):
@@ -2533,6 +2695,16 @@ class Session:
             if rename:
                 params["rename"] = rename
             out = self.update_step(sid, params, force, _source={"sheets": sheets})
+            if sheet_name is not None:
+                if not isinstance(sheet_name, str) or not sheet_name.strip():
+                    raise OpError('"sheet_name" must be the new name of the sheet.')
+                old_name = Path(step.info.params.get("path", "")).stem
+                try:
+                    out = self.add_op("rename_sheet", old_name, {"name": sheet_name})
+                    del self._hist[self._pos - 1]   # the run and the rename are one action: one Undo goes back to before both
+                    self._pos -= 1
+                except OpError as e:
+                    out["notice"] = f"The sheet keeps the name {old_name}: {e}"
             stat = re.compile(r"\.(median|mean|mode|quantile|std|var|mad)\(|\bpct_change\(|\.rank\(")
             figures = [s for s in self._doc.head[i + 1:] if not s.off and stat.search(s.code)]
             rows = {n: (len(old[n]), len(new[n])) for n in new if n in old}
@@ -3028,11 +3200,12 @@ class Session:
                               f"{len(df):,} rows and {df.shape[1]:,} columns. Save it as .csv or .parquet instead.")
             self._write_safely(df, p, code)
             doc = self._doc
-            return self._commit(replace(doc, saves=doc.saves + (Save(f"Save {sheet} to {p.name}", code, self._paths(p)),)), self._ns)
+            return self._commit(replace(doc, saves=doc.saves + (Save(f"Save {sheet} to {p.name}", code, self._paths(p)),)), self._ns,
+                                notice=loaders.save_notice(df, p.suffix.lower()))
 
     def export_xlsx(self, path: str, overwrite: bool = False, sheets: list | None = None, charts: str = "excel", steps: bool = True,
                     summary: bool = False, split: bool = False) -> dict:
-        """The document as one Excel file (see report.py and PLAN.md, "Excel export"). Recorded among the saves."""
+        """The document as one Excel file (see report.py). Recorded among the saves."""
         return _module("report").export(self, path, overwrite, sheets, charts, steps, summary, split, write=True)
 
     def export_xlsx_check(self, path: str, overwrite: bool = False, sheets: list | None = None, charts: str = "excel", steps: bool = True,
@@ -3450,8 +3623,9 @@ class Session:
                 raise OpError('"match" must be exact, next_smaller or next_larger.')
             lk, rk = (pd.MultiIndex.from_arrays([f.iloc[:, c] for c in cols]) if len(cols) > 1 else pd.Index(f.iloc[:, cols[0]])
                       for f, cols in ((left, lon), (right, ron)))
-            if match == "exact":
-                hit, used = np.asarray(lk.isin(rk)), np.asarray(rk.isin(lk))
+            if match == "exact":  # a blank key matches nothing (a join of two sheets with blank keys leaves them apart, a lookup always did)
+                lgap, rgap = (np.asarray(f.iloc[:, cols].isna().any(axis=1)) for f, cols in ((left, lon), (right, ron)))
+                hit, used = np.asarray(lk.isin(rk)) & ~lgap, np.asarray(rk.isin(lk)) & ~rgap
             else:  # a look-up with a closest match: the nearest key below (or above) is the partner
                 if len(lon) > 1:
                     raise OpError("A closest match works with one key column.")
@@ -3862,7 +4036,7 @@ class Session:
         return (hits[0] if step == 1 else hits[-1]) if hits else None
 
     def _first_rows(self, p: Path, opts: dict) -> int | None:
-        """How many rows to load first when the file is big (see "Big files are looked at from disk" in PLAN.md), else None."""
+        """How many rows to load first when the file is big, else None."""
         ext = p.suffix.lower()
         try:
             if loaders.is_big_text(p):

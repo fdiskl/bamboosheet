@@ -19,6 +19,8 @@ from . import grid
 VALUES = 10  # values named per column
 FUZZY = 2000  # missing and new columns up to which similar names are looked for
 DISTINCT = 5000  # distinct values per column up to which values are compared
+FEW = 50  # a text column with at most this many different values (and repeats) is a list of kinds: every one that is gone or new is told
+_DATE_TEXT = re.compile(r"\s*(?:\d{1,4}[-./]\d{1,2}(?:[-./]\d{1,4})?(?:[ T].*)?|(?:[A-Za-z]{3,9}\.? ?\d{1,2},? ?\d{2,4}|\d{1,2}\.? [A-Za-z]{3,9}\.? ?\d{2,4}|[A-Za-z]{3,9}\.? ?\d{2,4}|Q[1-4] ?\d{2,4}|\d{4} ?Q[1-4]))\s*")
 
 
 def _squash(name: str) -> str:
@@ -69,6 +71,17 @@ def _texts(s: pd.Series):
     return None if len(counts) > DISTINCT else counts.to_dict()
 
 
+def _dates(texts: dict) -> bool:
+    """Do the values of a text column read like dates (2024-04-30, 30.04.2024, April 2024)?"""
+    sample = list(texts)[:200]
+    return bool(sample) and sum(bool(_DATE_TEXT.fullmatch(v)) for v in sample) >= 0.9 * len(sample)
+
+
+def _few(texts: dict, rows: int) -> bool:
+    """A short list of kinds (regions, status words): few values, most of them used more than once."""
+    return len(texts) <= FEW and (rows < 10 or len(texts) <= 0.5 * rows)
+
+
 def _mentions(later: str, text: str) -> bool:
     return json.dumps(text, ensure_ascii=False) in later or repr(text) in later
 
@@ -99,9 +112,15 @@ def compare(old: pd.DataFrame, new: pd.DataFrame, later: str = "") -> dict:
             continue
         vanished = [v for v in a if v not in b]
         appeared = [v for v in b if v not in a]
+        used = [v for v in vanished if _mentions(later, v)]
+        if not (_few(a, len(old)) and _few(b, len(new)) and not _dates(a) and not _dates(b)):
+            # Dates, names, ids: every month brings other ones, so "gone" and "new" would be told for each. Only a value that a step names counts.
+            vanished, appeared = used, []
+        else:
+            vanished = used + [v for v in vanished if v not in used]  # the ones a step names come first
         if vanished or appeared:
             values.append({"name": n, "vanished": vanished[:VALUES], "appeared": appeared[:VALUES], "n_vanished": len(vanished), "n_appeared": len(appeared),
-                           "used": [v for v in vanished if _mentions(later, v)][:VALUES]})
+                           "used": used[:VALUES]})
     problems = len(left_gone) + len(pairs) + len(changed) + sum(len(v["used"]) for v in values)
     lines = []
     if len(old) != len(new):
@@ -118,8 +137,13 @@ def compare(old: pd.DataFrame, new: pd.DataFrame, later: str = "") -> dict:
         lines.append(f'"{c["name"]}" was {c["was"]}, now {c["now"]}.')
     for v in values[:5]:
         bits = []
-        if v["n_vanished"]:
-            bits.append(f"{_quoted(v['vanished'][:3])}{' and more' if v['n_vanished'] > 3 else ''} {'is' if v['n_vanished'] == 1 else 'are'} gone")
+        used = v["used"]
+        others = [x for x in v["vanished"] if x not in used]
+        n_other = v["n_vanished"] - len(used)
+        if used:
+            bits.append(f"{_quoted(used[:3])}{' and more' if len(used) > 3 else ''} {'is' if len(used) == 1 else 'are'} gone, and a step names {'it' if len(used) == 1 else 'them'}")
+        if n_other:
+            bits.append(f"{_quoted(others[:3])}{' and more' if n_other > 3 else ''} {'is' if n_other == 1 else 'are'} gone")
         if v["n_appeared"]:
             bits.append(f"{_quoted(v['appeared'][:3])}{' and more' if v['n_appeared'] > 3 else ''} {'is' if v['n_appeared'] == 1 else 'are'} new")
         lines.append(f'In "{v["name"]}": ' + " and ".join(bits) + ".")

@@ -4,6 +4,7 @@ import { h, clear, debounce, icon, downloadUrl } from './util.js';
 import { call } from './ctx.js';
 import * as toast from './toast.js';
 import { modal } from './dialogs.js';
+import { moreOptions } from './more.js';
 
 const KEY = 'bamboosheet.export';
 // Changing the unit keeps the number of pixels at the chosen resolution: 1920 px at 300 dpi = 6.4 in = 16.26 cm.
@@ -74,12 +75,14 @@ export function openExportDialog(opts = {}) {
   const hIn = h('input', { class: 'xp-num', type: 'text', inputmode: 'decimal', 'aria-label': 'Height', spellcheck: false });
   const lockBtn = h('button', { class: 'tbtn xp-lock', type: 'button', onClick: () => { ownShown = false; s.lock = !s.lock; if (s.lock) s.r = s.w / s.h; sync(); changed(); } });
   const unitSel = h('select', { 'aria-label': 'Unit' }, ...[['px', 'px'], ['cm', 'cm'], ['in', 'inches']].map(([v, t]) => h('option', { value: v, text: t })));
-  const ratioSel = h('select', { 'aria-label': 'Ratio' },
-    h('option', { value: 'now', text: 'As the chart' }),
-    ...RATIOS.map(([t]) => h('option', { value: t, text: t })),
-    h('option', { value: 'free', text: 'Free' }), h('option', { value: 'own', text: 'Your own...' }));
+  // One list for what people want to say first: a ratio, or a ready-made size. The ready sizes set the unit and the size, so the list then shows their ratio.
+  const ratioSel = h('select', { 'aria-label': 'Size' },
+    h('optgroup', { label: 'Ratio' },
+      h('option', { value: 'now', text: 'As the chart' }),
+      ...RATIOS.map(([t]) => h('option', { value: t, text: t })),
+      h('option', { value: 'free', text: 'Free' }), h('option', { value: 'own', text: 'Your own...' })),
+    h('optgroup', { label: 'Ready sizes' }, ...READY.map(([t], i) => h('option', { value: 'ready:' + i, text: t }))));
   const ownIn = h('input', { class: 'xp-own', type: 'text', placeholder: 'e.g. 21:9', 'aria-label': 'Your own ratio', spellcheck: false });
-  const readySel = h('select', { 'aria-label': 'Ready sizes' }, h('option', { value: '', text: 'Ready sizes...' }), ...READY.map(([t], i) => h('option', { value: String(i), text: t })));
   const err = h('div', { class: 'xp-err', role: 'alert' });
   let ownShown = false;
 
@@ -98,6 +101,7 @@ export function openExportDialog(opts = {}) {
   });
   ratioSel.addEventListener('change', () => {
     const v = ratioSel.value;
+    if (v.startsWith('ready:')) { ready(Number(v.slice(6))); return; }
     if (v === 'free') { s.lock = false; ownShown = false; }
     else if (v === 'own') { ownShown = true; sync(); ownIn.focus(); return; }
     else {
@@ -118,9 +122,8 @@ export function openExportDialog(opts = {}) {
   };
   ownIn.addEventListener('change', () => { if (!ownIn.hidden) takeOwn(); });
   ownIn.addEventListener('keydown', (e) => { if (e.key === 'Enter') { e.preventDefault(); e.stopPropagation(); takeOwn(); } });
-  readySel.addEventListener('change', () => {
-    const p = READY[Number(readySel.value)]?.[1];
-    readySel.value = '';
+  const ready = (i) => {
+    const p = READY[i]?.[1];
     if (!p) return;
     const keep = s.w / s.h;
     ownShown = false;
@@ -128,7 +131,7 @@ export function openExportDialog(opts = {}) {
     if (p.h) { s.h = p.h; s.r = s.w / s.h; s.lock = true; }
     else { s.r = s.lock && s.r ? s.r : keep; s.h = rnd(s.w / s.r, s.unit); s.lock = true; }
     sync(); changed();
-  });
+  };
 
   // ---- the row below
   const textSel = h('select', { 'aria-label': 'Text size' }, ...TEXTS.map(([v, t]) => h('option', { value: v, text: t })));
@@ -141,8 +144,12 @@ export function openExportDialog(opts = {}) {
   fmtSel.addEventListener('change', () => { s.format = fmtSel.value; sync(); changed(); });
   bgSel.addEventListener('change', () => { s.bg = bgSel.value; sync(); changed(); });
   const lab = (t, el, cls = '') => h('label', { class: 'xp-f ' + cls }, h('span', { text: t }), el);
+  fmtSel.setAttribute('aria-label', 'Format');
   const dpiField = lab('Resolution', dpiSel, 'xp-dpi');
-  const row = h('div', { class: 'xp-row' }, lab('Text', textSel), dpiField, lab('Format', fmtSel), lab('Background', bgSel));
+  // Unit, text size and background are right for most pictures: they wait under More options
+  const more = moreOptions({ id: 'dialog.export', children: [h('div', { class: 'xp-row' }, lab('Unit', unitSel), lab('Text size', textSel), lab('Background', bgSel), dpiField)] });
+  const countSet = () => more.setCount([s.unit !== 'px', s.text !== 'normal', s.bg !== 'light', s.dpi !== 300 && physical() && s.format === 'png'].filter(Boolean).length);
+  const row = more.el;
 
   const line = h('div', { class: 'xp-line', 'aria-live': 'polite' });
   const codeBox = h('pre', { class: 'code xp-code' });
@@ -151,9 +158,9 @@ export function openExportDialog(opts = {}) {
     h('button', { class: 'btn small', type: 'button', onClick: async () => { try { await navigator.clipboard.writeText(result?.code || ''); toast.info('Code copied'); } catch { toast.error('The browser did not allow copying.'); } } }, icon('copy', 12), ' Copy code'));
 
   const side = h('div', { class: 'xp-side' },
-    h('div', { class: 'xp-sec' }, h('div', { class: 'xp-lab', text: 'Ratio' }), ratioSel, ownIn),
-    h('div', { class: 'xp-sec' }, h('div', { class: 'xp-lab', text: 'Size' }),
-      h('div', { class: 'xp-size' }, wIn, lockBtn, hIn), unitSel, readySel, err));
+    h('div', { class: 'xp-sec' }, h('div', { class: 'xp-lab', text: 'Size' }), ratioSel, ownIn,
+      h('div', { class: 'xp-size' }, wIn, lockBtn, hIn), err),
+    h('div', { class: 'xp-sec' }, h('div', { class: 'xp-lab', text: 'Format' }), fmtSel));
   m.body.append(h('div', { class: 'xp-top' }, h('div', { class: 'xp-left' }, stage, hint), side), row, line, codeWrap);
 
   // ---- state to screen
@@ -177,6 +184,7 @@ export function openExportDialog(opts = {}) {
     dpiField.hidden = !(physical() && isPng);
     frame.classList.toggle('checker', s.bg === 'transparent');
     copyBtn.disabled = !isPng;
+    countSet();
     layout();
     summary();
   }

@@ -5,18 +5,20 @@ import { ctx, mutation, call } from './ctx.js';
 import { modal, errorBox, largeDialog } from './dialogs.js';
 import { showMenu } from './menus.js';
 import { codeBlock } from './notebook.js';
+import { moreOptions } from './more.js';
 
 const SEPS = [[',', 'Comma'], [';', 'Semicolon'], ['\t', 'Tab'], ['\\s+', 'Spaces'], ['|', 'Bar |'], [null, 'Other']];
 const ENCODINGS = ['utf-8', 'utf-8-sig', 'latin-1', 'cp1252', 'utf-16', 'cp1257', 'cp1251', 'iso-8859-2'];
 const KINDS = [['text', 'Text'], ['number', 'Number'], ['date', 'Date'], ['boolean', 'Yes / no']];
 const SHOWN = 200;
+const FOLD = 8;   // more columns than this: the ticks and types are folded away until asked for
 
 // opts: { path, replace, reason, step } -- with `step` the window changes how an existing load step reads its file.
 export function openImportDialog(opts) {
   const step = opts.step || null;
   const path = opts.path || step?.params?.path;
   const base = (path || '').split(/[\\/]/).pop();
-  const m = modal({ title: step ? 'Change how the file is read' : 'Open ' + base, sub: step ? base : 'Choose how the file is read', width: 1120, className: 'wide import' });
+  const m = modal({ title: step ? 'Change how the file is read' : 'Open ' + base, sub: step ? base : undefined, width: 1120, className: 'wide import' });
   let ov = { ...(step?.params?.options || {}) };   // what the person chose; the rest is detected
   let res = null, seq = 0, ready = false, otherSep = false;
   const err = errorBox();
@@ -32,10 +34,10 @@ export function openImportDialog(opts) {
   m.body.classList.add('imp-body');
   m.body.append(reason,
     h('div', { class: 'imp-top' },
-      h('div', { class: 'imp-left' }, h('div', { class: 'pv-title', text: 'The file, as it is written' }), rawBox, rawNote),
+      h('div', { class: 'imp-left' }, h('div', { class: 'pv-title', text: 'File' }), rawBox, rawNote),
       settings),
-    h('div', { class: 'pv-title', text: 'The line that will be written' }), codeBox,
-    h('div', { class: 'pv-title', text: 'The table you get' }), prevBox, prevNote, err);
+    h('div', { class: 'pv-title', text: 'Code' }), codeBox,
+    h('div', { class: 'pv-title', text: 'Result' }), prevBox, prevNote, err);
 
   // Excel: the settings below belong to the sheet that is shown (`sheet`); the others keep theirs. Other files have one set.
   const PER_SHEET = ['skip', 'header', 'drop', 'kinds', 'columns', 'missing', 'nrows', 'day_first'];
@@ -86,8 +88,11 @@ export function openImportDialog(opts) {
     const headerLine = o.header === false ? -1 : above + 1;
     for (const ln of res.raw) {
       const cls = 'imp-line' + (ln.n <= above ? ' above' : '') + (ln.n === headerLine ? ' head' : '') + (drop.has(ln.n) ? ' dropped' : '');
-      const row = h('div', { class: cls, role: 'listitem', 'data-n': ln.n, onClick: (e) => lineMenu(ln.n, e), onContextmenu: (e) => { e.preventDefault(); lineMenu(ln.n, e); } },
-        h('button', { type: 'button', class: 'imp-no', title: 'Header is here, leave this line out', 'aria-label': 'Line ' + ln.n + ' menu', text: String(ln.n), onClick: (e) => { e.stopPropagation(); lineMenu(ln.n, e); } }),
+      const atRow = (e) => { const r = e.currentTarget.getBoundingClientRect(); return e.clientX || e.clientY ? e : { clientX: r.left + 40, clientY: r.bottom }; };
+      const row = h('div', { class: cls, role: 'listitem', tabindex: '0', 'data-n': ln.n, title: 'Click for: header is here, leave this line out', 'aria-label': 'Line ' + ln.n + ', menu',
+        onClick: (e) => lineMenu(ln.n, e), onContextmenu: (e) => { e.preventDefault(); lineMenu(ln.n, e); },
+        onKeydown: (e) => { if (e.key === 'Enter' || e.key === ' ' || e.key === 'ContextMenu') { e.preventDefault(); e.stopPropagation(); lineMenu(ln.n, atRow(e)); } } },
+        h('span', { class: 'imp-no', 'aria-hidden': 'true', text: String(ln.n) }),
         h('span', { class: 'imp-text', text: String(ln.text).replace(/\r$/, '') }));
       if (ln.n === headerLine) row.append(h('span', { class: 'imp-tag', text: 'names' }));
       rawBox.append(row);
@@ -129,14 +134,14 @@ export function openImportDialog(opts) {
     const names = excel ? (res.sheets || res.sheet_names || []) : [];
     if (excel && names.length > 1) {
       const pick = select('Sheet shown', names.map((n) => [n, n]), shown(), (n) => { left.clear(); ov = { ...ov, sheet: n }; lastHead = null; ask(false); });
-      settings.append(field('Sheet shown', pick, 'The lines, the settings and the table below are of this sheet.'));
+      settings.append(field('Sheet shown', pick));
     }
     if (textual || excel) {
       const skipLabel = excel ? 'Rows to skip' : 'Lines to skip';
       const skip = h('input', { type: 'number', min: 0, value: o.skip ?? 0, 'aria-label': skipLabel, class: 'imp-skip' });
       skip.addEventListener('input', () => { const n = parseInt(skip.value, 10); if (Number.isFinite(n) && n >= 0) set({ skip: n }); });
       settings.append(field(skipLabel, skip));
-      const headLabel = excel ? 'First row holds the column names' : 'First line holds the column names';
+      const headLabel = excel ? 'First row holds the names' : 'First line holds the names';
       const head = h('input', { type: 'checkbox', checked: o.header !== false, 'aria-label': headLabel });
       head.addEventListener('change', () => set({ header: head.checked }));
       settings.append(h('label', { class: 'check' }, head, h('span', { text: headLabel })));
@@ -163,10 +168,7 @@ export function openImportDialog(opts) {
       }
     }
     if (textual || excel) {
-      const differs = !!o.day_first || (o.missing || []).length > 0 || (o.decimal && o.decimal !== '.') || !!o.thousands || (o.encoding && !['utf-8', 'utf8'].includes(String(o.encoding).toLowerCase()));
-      const more = h('details', { class: 'imp-more', open: !!openMore || differs });
-      more.addEventListener('toggle', () => { openMore = more.open; });
-      more.append(h('summary', { text: 'More' }));
+      const differs = [!!o.day_first, (o.missing || []).length > 0, o.decimal && o.decimal !== '.', !!o.thousands, o.encoding && !['utf-8', 'utf8'].includes(String(o.encoding).toLowerCase())].filter(Boolean).length;
       const encs = [...new Set([...(o.encoding ? [String(o.encoding).toLowerCase()] : []), ...ENCODINGS])].map((e) => [e, e]);
       const body = [];
       if (textual) {
@@ -178,15 +180,17 @@ export function openImportDialog(opts) {
       const day = h('input', { type: 'checkbox', checked: !!o.day_first, 'aria-label': 'Day first' });
       day.addEventListener('change', () => set({ day_first: day.checked }));
       body.push(h('label', { class: 'check' }, day, h('span', { text: 'Day first (03/04/2024 is 3 April)' })));
-      body.push(field('Texts that mean empty', text('Texts that mean empty', (o.missing || []).join(', '), (v) => setMissing(v), { placeholder: 'for example  -, n.a.' }), 'Separate with commas. Empty cells always count.'));
-      more.append(...body);
-      settings.append(more);
+      body.push(field('Texts that mean empty', text('Texts that mean empty', (o.missing || []).join(', '), (v) => setMissing(v), { placeholder: 'for example  -, n.a.' }), 'Separate with commas.'));
+      const more = moreOptions({ id: 'dialog.import', children: body });
+      more.setCount(differs);
+      if (step || differs) more.reveal();
+      settings.append(more.el);
     }
     if (res?.kind === 'other') settings.append(h('p', { class: 'plain small', text: 'This kind of file has only columns and rows to choose. Tick the columns below.' }));
-    settings.append(h('div', { class: 'imp-detect' }, h('button', { type: 'button', class: 'link', onClick: () => { const sh = isExcel() ? shown() : null; ov = sh ? { sheet: sh } : {}; otherSep = false; refresh(true); } }, 'Detect again')));
+    if (Object.keys(ov).filter((k) => k !== 'sheet').length || left.size) settings.append(h('div', { class: 'imp-detect' }, h('button', { type: 'button', class: 'link', onClick: () => { const sh = isExcel() ? shown() : null; ov = sh ? { sheet: sh } : {}; otherSep = false; refresh(true); } }, 'Detect again')));
     if (focusKey) settings.querySelector(`[aria-label="${focusKey}"]`)?.focus({ preventScroll: true });
   };
-  let openMore = !!step, lastHead = null;
+  let lastHead = null, colsOpen = false;
   const setMissing = debounce((v) => set({ missing: v.split(',').map((x) => x.trim()).filter(Boolean) }), 200);
 
   // ---- the table
@@ -203,15 +207,25 @@ export function openImportDialog(opts) {
     const cols = res.columns || [], rows = res.rows || [];
     const total = res.n_columns ?? cols.length;
     const canLeave = total <= SHOWN;
+    // many columns: one folded row says what is kept; open, every column has its tick and its type
+    const fold = canLeave && total > FOLD;
+    const changedKinds = Object.keys(mine().kinds || {}).length;
+    const folded = fold && !colsOpen && !left.size && !changedKinds;
+    if (fold) {
+      const state = left.size ? `${left.size} left out` : 'all kept';
+      const toggle = h('button', { type: 'button', class: 'imp-cols-toggle', 'aria-expanded': String(!folded), onClick: () => { colsOpen = folded; paintTable(); } },
+        icon('chevron', 10), `Columns (${total}, ${state}${changedKinds ? `, ${changedKinds} type${changedKinds === 1 ? '' : 's'} changed` : ''})`);
+      prevBox.append(toggle);
+    }
     const t = h('table', { class: 'rtable imp-table' });
     t.append(h('thead', {}, h('tr', {}, ...cols.map((c, i) => {
       const kind = mine().kinds?.[colKey(c, i)] ?? c.kind;
       const changed = c.found && kind !== c.found;
       const out = left.has(i);
-      const tick = canLeave ? h('input', { type: 'checkbox', checked: !out, title: 'Tick to open this column', 'aria-label': 'Open column ' + (c.name || i + 1), onChange: (e) => { e.target.checked ? left.delete(i) : left.add(i); setColumns(); } }) : null;
+      const tick = canLeave && !folded ? h('input', { type: 'checkbox', checked: !out, title: 'Tick to open this column', 'aria-label': 'Open column ' + (c.name || i + 1), onChange: (e) => { e.target.checked ? left.delete(i) : left.add(i); setColumns(); } }) : null;
       return h('th', { class: (kind === 'number' ? 'num' : '') + (out ? ' out' : '') },
         h('div', { class: 'imp-th' }, tick, h('span', { class: 'imp-name', text: c.name === '' || c.name == null ? '(no name)' : String(c.name), title: String(c.name ?? '') })),
-        h('button', { type: 'button', class: 'imp-kind' + (changed ? ' changed' : ''), title: 'Change how this column is read', 'aria-label': `Type of ${c.name || 'column ' + (i + 1)}: ${kind}`, onClick: (e) => kindMenu(i, e) }, KINDS.find((k) => k[0] === kind)?.[1] || kind, icon('chevron', 8)));
+        folded ? null : h('button', { type: 'button', class: 'imp-kind' + (changed ? ' changed' : ''), title: 'Change how this column is read', 'aria-label': `Type of ${c.name || 'column ' + (i + 1)}: ${kind}`, onClick: (e) => kindMenu(i, e) }, KINDS.find((k) => k[0] === kind)?.[1] || kind, icon('chevron', 8)));
     }))));
     t.append(h('tbody', {}, ...rows.map((r) => h('tr', {}, ...cols.map((c, i) => h('td', { class: ((mine().kinds?.[colKey(c, i)] ?? c.kind) === 'number' ? 'num' : '') + (r[i] == null ? ' nul' : '') + (left.has(i) ? ' out' : ''), text: r[i] == null ? '' : String(r[i]) }))))));
     prevBox.append(h('div', { class: 'rtable-scroll tall' }, t));

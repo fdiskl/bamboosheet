@@ -13,10 +13,11 @@
 import { ctx } from './ctx.js';
 import { HELP } from './help.js';
 import { codeNames } from './prefs.js';
+import { SYNONYMS, NOT_HERE } from './synonyms.js';
 
 // Where a menu is, in words.
 export const WHERE = {
-  toolbar: 'Toolbar', open: 'Open button: the small arrow', save: 'Save button: the small arrow', clean: 'Clean menu', reshape: 'Analyze menu', export: 'Export code menu', theme: 'Theme menu', help: 'Help menu (?)',
+  toolbar: 'Toolbar', open: 'Open button: the small arrow', save: 'Save button: the small arrow', clean: 'Clean menu', reshape: 'Analyze menu', export: 'Export code menu', theme: 'Theme menu', help: 'Help menu (?)', more: 'The ... menu at the right',
   col: 'Column menu: right-click a heading', row: 'Row menu: right-click a row number', cell: 'Cell menu: right-click a cell', view: 'Bar at the bottom', steps: 'Steps panel',
   tab: 'Sheet tab: right-click', addsheet: 'Sheet tabs: the + button', step: 'A step: the ... button', sheet: 'Sheet', function: 'Formula in Add column', format: 'Column menu: Number format',
   chart: 'Chart button: the kind', rule: 'Columns table: Select by rule',
@@ -48,9 +49,15 @@ export function whyNot(c, args) {
 // The items of a menu, in the shape showMenu wants. With `more` false the commands that are not common wait behind one entry "More...".
 export function menuItems(menu, args = {}, { more = false, reopen } = {}) {
   const mine = [...reg.values()].filter((c) => inMenu(c, menu) && (!c.show || c.show(args)));
+  // `at: {menu: place}` puts a command where the menu wants it; `section` starts a part with a heading
+  const place = (c) => c.at?.[menu] ?? 1e6 + c.order;
+  mine.sort((a, b) => place(a) - place(b));
   const out = [];
+  let section = null;
   const add = (c) => {
-    if (c.sep && out.length && !out.at(-1).sep) out.push({ sep: true });
+    const sec = c.section?.[menu];
+    if (sec !== undefined && sec !== section) { section = sec; if (out.length) out.push({ sep: true }); if (sec) out.push({ heading: sec }); }
+    else if (c.sep && out.length && !out.at(-1).sep) out.push({ sep: true });
     const why = whyNot(c, args);
     const sub = resolve(c.sub, args);
     // a pandas name is shown only when the person asked for code names; the tip of the entry has it either way
@@ -66,7 +73,8 @@ export function menuItems(menu, args = {}, { more = false, reopen } = {}) {
 // ---- finding the columns a person mentions --------------------------------------------------------------------------------
 
 const STOP = new Set('a an the of to my i me want how do can please in on for by with and from per each all is it this that are one as at some any need make get use'.split(' '));
-const norm = (s) => String(s).toLowerCase().replace(/[_\-.]+/g, ' ').replace(/\s+/g, ' ').trim();
+// lower case, no accents (hinzufügen = hinzufugen), no stray dashes and dots
+const norm = (s) => String(s).toLowerCase().replace(/ß/g, 'ss').normalize('NFD').replace(/\p{M}/gu, '').replace(/[_\-.…]+/g, ' ').replace(/\s+/g, ' ').trim();
 const tokens = (q) => (String(q).match(/[<>]=?|!=|=|[\p{L}\p{N}%$]+(?:[._\-'][\p{L}\p{N}%$]+)*/gu) || []).map((raw) => ({ raw, low: norm(raw) }));
 const stem = (w) => (w.length > 3 && w.endsWith('s') ? w.slice(0, -1) : w);
 
@@ -140,6 +148,13 @@ export const FILL = {
     return { opts: { cols }, note: names(s, cols) };
   },
   sort(p, s) {
+    // "cheapest products": the price column, smallest first; "most expensive": largest first
+    const low = new Set(p.toks.map((x) => x.low));
+    const cheap = ['cheapest', 'cheap', 'cheaper', 'lowest'].some((w) => low.has(w)), dear = ['expensive', 'priciest', 'dearest', 'highest'].some((w) => low.has(w));
+    if ((cheap || dear) && !p.cols.some((x) => isNum(s, x.c))) {
+      const price = s.columns.findIndex((c) => c.kind === 'number' && /price|cost|fee|rate|preis|precio|prix|цена/i.test(c.label));
+      if (price >= 0) return { opts: { by: [{ col: price, asc: cheap }], col: price, asc: cheap }, note: `${s.columns[price].label}, ${cheap ? 'low to high' : 'high to low'}` };
+    }
     if (!p.cols.length) return null;
     const by = p.cols.map((x) => ({ col: x.c, asc: !p.desc }));
     return { opts: { by, col: by[0].col, asc: !p.desc }, note: `${names(s, by.map((b) => b.col))}, ${p.desc ? 'high to low' : 'low to high'}` };
@@ -226,14 +241,24 @@ const words = (s) => norm(s).split(/[^\p{L}\p{N}%$]+/u).filter(Boolean);
 function prepare(c, args) {
   if (c._idx) return c._idx;
   const label = norm(resolve(c.name, args) || '');
-  const phrases = String(c.words || '').split(',').map(norm).filter(Boolean);
+  const syn = SYNONYMS[c.id];
+  const phrases = [c.words, syn?.words].filter(Boolean).join(',').split(',').map(norm).filter(Boolean);
+  const best = String(syn?.best || c.best || '').split(',').map(norm).filter(Boolean);
   const h = HELP[c.help];
   const help = norm([h?.text, h?.excel, c.about, resolve(c.sub, args)].filter(Boolean).join(' '));
   const lw = new Set(words(label)), ww = new Set(phrases.flatMap(words));
   const stat = typeof c.name === 'string' && typeof c.sub !== 'function';
-  const idx = { label, phrases, lw, ww, helpWords: new Set(words(help)), all: [...lw, ...ww], line: label + ' ' + phrases.join(' ') };
+  const idx = { label, phrases, best, lw, ww, helpWords: new Set(words(help)), all: [...lw, ...ww], line: label + ' ' + phrases.join(' ') };
   if (stat) c._idx = idx;
   return idx;
+}
+
+// A short word with one other letter in it ("print" and "point") is another word, not a slip. Longer words, and missing, extra or swapped letters, are slips.
+function oneLetterOff(a, b) {
+  if (a.length >= 6 || a.length !== b.length) return false;
+  let n = 0;
+  for (let i = 0; i < a.length; i++) if (a[i] !== b[i]) n++;
+  return n === 1;
 }
 
 function tokenScore(t, idx) {
@@ -242,9 +267,10 @@ function tokenScore(t, idx) {
   const tl = t.length;
   let best = 0;
   for (const w of idx.all) {
-    if (tl >= 3 && w.startsWith(t)) best = Math.max(best, 0.78);
-    else if (w.length >= 4 && tl > w.length && t.startsWith(w) && tl - w.length <= 2) best = Math.max(best, 0.78);
-    else if (tl >= 4 && w.length >= 4 && dl(t, w) <= (tl >= 8 ? 2 : 1)) best = Math.max(best, 0.62);
+    const lift = idx.lw.has(w) ? 0.04 : 0; // a slip towards a word of the name counts a little more than one towards a side word
+    if (tl >= 3 && w.startsWith(t)) best = Math.max(best, 0.78 + lift);
+    else if (w.length >= 4 && tl > w.length && t.startsWith(w) && tl - w.length <= 2) best = Math.max(best, 0.78 + lift);
+    else if (tl >= 4 && w.length >= 4 && dl(t, w) <= (tl >= 8 ? 2 : 1) && !oneLetterOff(t, w)) best = Math.max(best, 0.62 + lift);
   }
   if (best) return best;
   if (idx.helpWords.has(t) && tl >= 4) return 0.25;
@@ -255,34 +281,50 @@ function tokenScore(t, idx) {
 export function search(q, args, { min = 0.45 } = {}) {
   const sheet = args?.s || null;
   const parsed = parseWords(q, sheet);
-  let toks = parsed.rest.map((t) => t.low).filter((t) => t && !STOP.has(t) && !/^[<>=!]/.test(t));
-  if (!toks.length) toks = tokens(q).map((t) => t.low).filter((t) => t && !STOP.has(t));
+  const split = (list) => list.flatMap((t) => t.split(' '));
+  let toks = split(parsed.rest.map((t) => t.low)).filter((t) => t && !STOP.has(t) && !/^[<>=!]/.test(t));
+  if (!toks.length) toks = split(tokens(q).map((t) => t.low)).filter((t) => t && !STOP.has(t));
   toks = toks.map((t) => t.replace(/^\$/, '')).filter((t) => !/^[\d.,]+$/.test(t));
   const tokSet = new Set(toks);
   if (!toks.length) return { parsed, list: [], none: true };
-  const out = [];
+  const out = [], said = ' ' + norm(q) + ' ';
   for (const c of allCommands()) {
     if (c.searchable === false) continue;
     const idx = prepare(c, args);
     let sum = 0, hit = 0;
     for (const t of toks) { const s = tokenScore(t, idx); if (s > 0) hit++; sum += s; }
-    if (hit === 0 || sum === 0) continue;
-    let score = 0.5 * (sum / toks.length) + 0.5 * (sum / hit); // words that mean nothing here (a column that is not there) cost little
+    let said_ = 0; // a phrase that says clearly what is wanted: "sum of column", "delete blank rows", "wenn"
+    for (const b of idx.best) if (said.includes(' ' + b + ' ')) said_ = Math.max(said_, 0.6 + 0.15 * Math.min(3, b.split(' ').length));
+    if ((hit === 0 || sum === 0) && !said_) continue;
+    let score = 0.5 * (sum / toks.length) + 0.5 * (sum / Math.max(1, hit)) + said_; // words that mean nothing here (a column that is not there) cost little
     for (const ph of idx.phrases) { // a whole phrase of the words: "remove duplicates", "text to columns"
       const content = words(ph).filter((w) => !STOP.has(w));
       if (content.length >= 2 && content.every((w) => tokSet.has(w) || [...tokSet].some((t) => t.length >= 4 && dl(t, w) <= 1))) { score += 0.5; break; }
     }
-    if (idx.label && norm(q).includes(idx.label)) score += 0.4;
+    if (idx.label && norm(q) === idx.label) score += 0.9; // exactly the name
+    else if (idx.label && idx.label.includes(' ') && norm(q).includes(idx.label)) score += 0.4; // the whole name (of two words or more) in what was typed
     if (c.fills && c.fills !== 'cols' && fillFor(c, q, args)) score += 0.5; // the words say which columns it is about
+    const raw = score; // whether it counts as found is decided before the small ranking nudges below
     if (whyNot(c, args)) score -= 0.15; // cannot be done right now: still found, but below what can
     if (c.fn_family) score -= 0.3; // a formula function: the menu command of the same name comes first
     if (c.setting && !norm(q).includes(norm(c.settingName || ''))) score -= 0.3; // a setting inside a window: found by its own name, not by the words of the window around it
     if (c.common !== false) score += 0.03;
     if (c.fn_family) score *= 0.9;
-    out.push({ c, score });
+    out.push({ c, score, raw });
   }
   out.sort((a, b) => b.score - a.score || (a.c.order ?? 1e6) - (b.c.order ?? 1e6));
-  const good = out.filter((x) => x.score >= min);
+  const good = out.filter((x) => x.raw >= min && x.score >= min - 0.2);
+  // An answer "not in the app" is followed by the commands it names as near
+  for (let i = 0; i < Math.min(1, good.length); i++) {
+    const c = good[i].c;
+    if (!c.info || !c.near) continue;
+    const after = c.near.map((id) => byId(id)).filter(Boolean);
+    const rest = good.filter((x, k) => k > i && !after.includes(x.c));
+    const front = good.slice(0, i + 1);
+    const nears = after.map((n) => out.find((x) => x.c === n) || { c: n, score: 0.3, raw: 0.3 });
+    good.splice(0, good.length, ...front.filter((x) => !after.includes(x.c)), ...nears, ...rest);
+    break;
+  }
   return { parsed, list: good, near: good.length ? [] : nearest(q, args) };
 }
 
@@ -314,7 +356,7 @@ export function oneLine(c) {
 export function fillFor(c, q, args) {
   if (!c.fills || !args?.s) return null;
   const parsed = parseWords(q, args.s);
-  if (!parsed.cols.length && !parsed.period) return null;
+  if (!parsed.cols.length && !parsed.period && c.fills !== FILL.sort && c.fills !== 'sort') return null;
   const f = typeof c.fills === 'function' ? c.fills : FILL[c.fills];
   try { return f ? f(parsed, args.s, c.kind) : null; } catch { return null; }
 }

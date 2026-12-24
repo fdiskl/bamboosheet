@@ -3,7 +3,7 @@ pictures), and a "Steps" worksheet that tells a colleague what was done.
 
 `export(session, path, ...)` is the one entry point (the session's `export_xlsx` and `export_xlsx_check` call it). It works in three
 parts: `_plan` (under the session's lock: what goes in, what is converted, what is refused, the charts drawn), `_write` (no lock: a
-big sheet takes seconds) and the recording of the save (under the lock again). See PLAN.md, "Excel export".
+big sheet takes seconds) and the recording of the save (under the lock again).
 """
 
 from __future__ import annotations

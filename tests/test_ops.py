@@ -1109,7 +1109,9 @@ def test_replace_text_is_literal_not_regex():
     same(result("replace", "sales", {"cols": [], "find": "a", "replace": "A"}, sales=df)["t"], ["A.b", "A+b", "(x)", "A.b.c", nan, "AB"])
     assert result("replace", "sales", {"cols": [], "find": "a", "replace": "A"}, sales=df)["n"].tolist() == [1, 2, 3, 4, 5, 6]
     assert "Enter the text" in error_of("replace", "sales", {"cols": [0], "find": "", "replace": "x"}, sales=df)
-    assert "does not hold text" in error_of("replace", "sales", {"cols": [1], "find": "1", "replace": "x"}, sales=df)
+    code = code_of("replace", "sales", {"cols": [1], "find": "1", "replace": "x"}, sales=df)  # a number column: whole cells only, and said
+    assert code == 'sales["n"] = sales["n"].astype(object).replace(1, "x")'
+    assert "exactly 1" in run("replace", "sales", {"cols": [1], "find": "1", "replace": "x"}, sales=df)[0].notice
     assert "no text column" in error_of("replace", "sales", {"find": "1", "replace": "x"}, sales=df[["n"]])
 
 
@@ -2654,9 +2656,9 @@ def test_insert_rows_by_label_on_a_non_default_index():
     filtered = full.iloc[[1, 3]]  # labels 11 and 13
     g, out = _replay("insert_rows", {"at": 1, "count": 2}, filtered, full)
     assert "get_loc(11)" in g.code
-    assert out.index.isna().tolist() == [False, False, True, True, False, False]  # below row 11, wherever it is
-    assert out.index.dropna().tolist() == [10, 11, 12, 13]
-    assert out["qty"].isna().tolist() == [False, False, True, True, False, False]
+    assert out["qty"].isna().tolist() == [False, False, True, True, False, False]  # below row 11, wherever it is
+    assert pd.api.types.is_integer_dtype(out.index) and out.index.is_unique  # whole numbers stay whole numbers, each row has its own
+    assert out.index[[2, 3]].tolist() == [14, 15] and out.index[[0, 1, 4, 5]].tolist() == [10, 11, 12, 13]
     for at, blanks in ((0, [True, False, False, False, False]), (4, [False, False, False, False, True])):
         out = result("insert_rows", "sales", {"at": at, "count": 1}, sales=full)
         assert out["qty"].isna().tolist() == blanks
@@ -3591,7 +3593,7 @@ def test_running_min_rows_and_std():
     s = pd.DataFrame({"g": list("aaaabbb"), "v": [1.0, 2.0, 4.0, 8.0, 3.0, nan, 9.0]})
     g, ns = run("running", "s", {"col": 1, "how": "mean", "window": 3}, s=s)  # default stays: the window must be full
     close(ns["s"].iloc[:, -1], s["v"].rolling(3).mean())
-    assert g.notice and "first 2 rows" in g.notice and "min_rows" in g.notice
+    assert g.notice and "first 2 rows" in g.notice and "min_rows" not in g.notice
     g, ns = run("running", "s", {"col": 1, "how": "mean", "window": 3, "min_rows": 1}, s=s)
     close(ns["s"].iloc[:, -1], s["v"].rolling(3, min_periods=1).mean())
     assert g.notice is None or "first" not in g.notice

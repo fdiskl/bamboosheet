@@ -12,6 +12,8 @@ import { HELP } from './help.js';
 import { codeBlock, copyPicture, pictureAs, pageTheme } from './notebook.js';
 import { moreOptions, flash } from './more.js';
 
+// What the choice of a group is called, where "colour" would say too little: a box plot has one box for each value, a histogram one shape for each.
+const GROUP_LABEL = { box: 'One box per', hist: 'One histogram per' };
 export const KINDS = [['line', 'Line'], ['bar', 'Bar'], ['barh', 'Horizontal bar'], ['area', 'Area'], ['scatter', 'Scatter'], ['hist', 'Histogram'], ['box', 'Box plot'], ['pie', 'Pie'], ['heatmap', 'Heatmap']];
 
 // What each kind offers. Everything not listed here is hidden for that kind.
@@ -215,6 +217,19 @@ function repeats(c) {
   return false;
 }
 
+// How many rows there are for each value of a column (about): 1 when every value occurs once.
+function rowsPerValue(c) {
+  const p = ctx.grid?.profile(c);
+  if (p && p.unique > 0 && p.count != null) return p.count / p.unique;
+  const g = ctx.grid; if (!g) return 1;
+  const seen = new Set(); let n = 0;
+  for (let r = 0; r < Math.min(400, g.info.rows); r++) {
+    const x = g.getCell(r, c); if (x === undefined || x === null) continue;
+    n++; seen.add(typeof x === 'object' ? x.text : x);
+  }
+  return seen.size ? n / seen.size : 1;
+}
+
 function selectedCols(sheet) {
   const cols = sheet.columns;
   const sel = ctx.selection || { c0: 0, c1: 0 };
@@ -320,6 +335,8 @@ export function openChartDialog(opts = {}) {
   const deliberate = picked.length > 1 || (!!sel0 && sel0.r0 === 0 && sel0.r1 >= (sheet.rows ?? 1) - 1 && sheet.rows > 1);
   locked = new Set(editing || opts.preset || rowsOpt || !deliberate ? [] : picked);
   if (!editing && !opts.preset && !rowsOpt) Object.assign(v, fit(v.kind, v, sheet));
+  const facts = { gaps: false, totals: false };   // what the engine's sentence says about the data
+  const use0 = () => useOf();
   const useOf = (k = v.kind) => (k === 'heatmap' && v.matrix ? HEAT_MATRIX : k === 'line' && v.rowMode ? LINE_ROW : USE[k]);
 
   // A logarithmic X axis only where x holds numbers: a number column, or the positions of a row.
@@ -335,6 +352,7 @@ export function openChartDialog(opts = {}) {
   const says = h('div', { class: 'chart-says', 'aria-live': 'polite' });
   const logHint = h('div', { class: 'chart-says log-hint', 'aria-live': 'polite' });
   const sampleLine = h('div', { class: 'chart-says log-hint', 'aria-live': 'polite' });
+  const dateHint = h('div', { class: 'chart-says log-hint date-hint', 'aria-live': 'polite' });
   const partialBox = h('div', { class: 'chart-says log-hint partial', 'aria-live': 'polite' });
   const codeBox = h('div', { class: 'chart-code' });
   const err = errorBox();
@@ -363,7 +381,7 @@ export function openChartDialog(opts = {}) {
     })());
   m.body.classList.add('chart-body');
   const quick = h('div', { class: 'quick', role: 'group', 'aria-label': 'Quick settings' });
-  m.body.append(opts_, h('div', { class: 'chart-right' }, stage, says, logHint, sampleLine, partialBox, progress, darkNote, quick, tools, h('div', { class: 'pv-title', text: 'Code' }), codeBox, err));
+  m.body.append(opts_, h('div', { class: 'chart-right' }, stage, says, logHint, dateHint, sampleLine, partialBox, progress, darkNote, quick, tools, h('div', { class: 'pv-title', text: 'Code' }), codeBox, err));
 
   // ---- small controls. Every control carries data-key so the focus survives a rebuild.
   const tipOf = (label) => (HELP['chart:' + label] ? 'chart:' + label : null);
@@ -389,7 +407,7 @@ export function openChartDialog(opts = {}) {
     }
     const el = h('select', { 'aria-label': key });
     if (optional) el.append(h('option', { value: '', text: none }));
-    for (const i of list) el.append(h('option', { value: String(i), text: cols[i].label }));
+    for (const i of list) el.append(h('option', { value: String(i), text: cols[i].label, 'data-kind': cols[i].kind }));
     if (v[key] != null && !list.includes(v[key])) el.append(h('option', { value: String(v[key]), text: cols[v[key]]?.label ?? '?' }));
     if (!optional && v[key] == null && list.length) v[key] = list[0];
     el.value = v[key] == null ? '' : String(v[key]);
@@ -548,7 +566,7 @@ export function openChartDialog(opts = {}) {
       if (v.y2.length && !free.includes(v.y2[0])) sec.value = '';
     } else {
       sec = h('select', { 'aria-label': 'Second axis (right)' }, h('option', { value: '', text: '(none)' }),
-        ...free.map((i) => h('option', { value: String(i), text: cols[i].label })));
+        ...free.map((i) => h('option', { value: String(i), text: cols[i].label, 'data-kind': cols[i].kind })));
       sec.value = v.y2.length ? String(v.y2[0]) : '';
     }
     sec.addEventListener('change', () => { v.y2 = sec.value === '' ? [] : [+sec.value]; if (!v.y2.length) v.scale_y2 = 'linear'; paintY2(); changed(); });
@@ -599,7 +617,7 @@ export function openChartDialog(opts = {}) {
       } else if (use.ysingle) {
         const el = h('select', { 'aria-label': 'Values' });
         if (v.agg === 'count' || v.agg == null) el.append(h('option', { value: '', text: '(count rows)' }));
-        for (const i of valueCols()) el.append(h('option', { value: String(i), text: cols[i].label }));
+        for (const i of valueCols()) el.append(h('option', { value: String(i), text: cols[i].label, 'data-kind': cols[i].kind }));
         el.value = v.y[0] == null ? '' : String(v.y[0]);
         el.addEventListener('change', () => { v.y = el.value === '' ? [] : [+el.value]; paintY2(); changed(); });
         data.push(field(use.y, el));
@@ -620,7 +638,7 @@ export function openChartDialog(opts = {}) {
       }
     }
     if (use.group && (v.panelMode === 'none' || GROUP_PANELS.includes(v.kind))) {
-      data.push(field('Colour by', colChoice('group', splitCols(), { optional: true }), v.panelMode !== 'none' ? 'Every panel uses the same colours.' : null));
+      data.push(field(GROUP_LABEL[v.kind] || 'Colour by', colChoice('group', splitCols(), { optional: true }), v.panelMode !== 'none' ? 'Every panel uses the same colours.' : null));
     }
     if (use.panels) {
       const modes = PANELS.filter(([k]) => k === 'none' || (k === 'columns' ? valueCols().length >= 2 : catCols().length > 0));
@@ -647,8 +665,8 @@ export function openChartDialog(opts = {}) {
       moreItems.push(field('Combine rows by', tag(el, 'agg')));
     }
     if (use.y2 && !v.rowMode) { y2Slot = h('div', { class: 'slot' }); paintY2(); moreItems.push(y2Slot); } else y2Slot = null;
-    if (use.gaps && isDate(cols, v.x) && !v.rowMode) data.push(field('Dates with no rows', choice('gaps', [['connect', 'Connect the points'], ['break', 'Leave a gap']], { label: 'Dates with no rows' })));
-    if (use.totals && v.x != null) data.push(check('skip_totals', 'Leave out a row or column that is a total'));
+    if (use.gaps && isDate(cols, v.x) && !v.rowMode && (facts.gaps || v.gaps === 'break')) data.push(field('Dates with no rows', choice('gaps', [['connect', 'Connect the points'], ['break', 'Leave a gap']], { label: 'Dates with no rows' })));
+    if (use.totals && v.x != null && (facts.totals || v.skip_totals)) data.push(check('skip_totals', 'Leave out a row or column that is a total'));
     const small = [];
     if (use.top) small.push(field('Show top', input('top', 'All', { numeric: 'int' })));
     if (use.bins) small.push(field('Number of bins', input('bins', 'Automatic', { numeric: 'int' })));
@@ -712,7 +730,7 @@ export function openChartDialog(opts = {}) {
         // Switched on and off with the "Numbers on chart" button above; the format only matters once it is on.
         if (v.labels) labelsG.push(h('div', { class: 'sub' }, field('Numbers on chart: format', choice('label_format', LABEL_FORMATS))));
       }
-      if (use.errors) {
+      if (use.errors && v.errors) {   // switched on in More under the picture; the kind and its size are chosen here
         const allowed = v.kind === 'scatter' ? ERRORS.filter((e) => e[0] == null || ['percent', 'column'].includes(e[0])) : ERRORS;
         const body = [field('Error bars', choice('errors', allowed, { rebuild: true, after: () => ensureErrorSetup() }))];
         if (v.errors === 'percent') body.push(field('Percent', input('error_value', '5', { numeric: true })));
@@ -727,36 +745,45 @@ export function openChartDialog(opts = {}) {
       }
       if (use.labelcol) labelsG.push(field('Write beside each point', colChoice('label_col', allCols(), { optional: true, none: '(nothing)' }), v.label_col != null ? 'Up to 50 points get a label.' : null));
       labelsG.push(textOrHide('title', 'Title', 'Automatic'));
-      labelsG.push(textOrHide('subtitle', 'Subtitle', 'None'));
+      const rareG = [];   // what most pictures do without: under More options of this group
+      rareG.push(textOrHide('subtitle', 'Subtitle', 'None'));
       if (use.x || use.y) { labelsG.push(textOrHide('xlabel', 'X label', 'Automatic')); labelsG.push(textOrHide('ylabel', 'Y label', 'Automatic')); }
       if (use.trend) {
         const body = [field('Trend line', choice('trend', [[null, 'None'], [use.trend, use.trend === 'linear' ? 'Straight line (shows the formula and R²)' : 'Moving average']], { rebuild: true }))];
         if (v.trend === 'moving') body.push(field('Window (points)', input('trend_window', 'Automatic', { numeric: 'int' })));
         labelsG.push(h('div', { class: 'sub' }, ...body));
       }
-      if (use.names && v.y.length && v.y.length <= 8 && !v.rowMode) labelsG.push(namesField());
-      if (use.ref) labelsG.push(row(field('Reference line at', input('ref_line', 'A number, mean or median')), field('Its label', input('ref_label', 'Optional'))));
+      if (use.names && v.y.length && v.y.length <= 8 && !v.rowMode) rareG.push(namesField());
+      if (use.ref) rareG.push(row(field('Reference line at', input('ref_line', 'A number, mean or median')), field('Its label', input('ref_label', 'Optional'))));
 
       const style = [];
       style.push(row(field('Colours', choice('palette', PALETTES)), field('Legend', choice('legend', LEGENDS))));
-      style.push(field('Own colours', input('colors', '#257de0, #f47230, ...'), 'Optional. Separate with commas.'));
+      rareG.push(field('Own colours', input('colors', '#257de0, #f47230, ...'), 'Optional. Separate with commas.'));
       if (use.axes) {
-        style.push(row(field('Grid', choice('grid', GRIDS)), field('Value axis numbers', choice('number_format', NUMBER_FORMATS))));
-        style.push(row(field('X from', input('xmin', 'Auto')), field('X to', input('xmax', 'Auto'))));
-        style.push(row(field('Y from', input('ymin', 'Auto')), field('Y to', input('ymax', 'Auto'))));
-        style.push(canLogX() ? row(field('Y axis scale', choice('scale_y', SCALES, { rebuild: true, label: 'Y axis scale' })), field('X axis scale', choice('scale_x', SCALES, { rebuild: true, label: 'X axis scale' })))
+        rareG.push(field('Grid', choice('grid', GRIDS)));
+        rareG.push(field('Value axis numbers', choice('number_format', NUMBER_FORMATS)));
+        rareG.push(row(field('X from', input('xmin', 'Auto')), field('X to', input('xmax', 'Auto'))));
+        rareG.push(row(field('Y from', input('ymin', 'Auto')), field('Y to', input('ymax', 'Auto'))));
+        rareG.push(canLogX() ? row(field('Y axis scale', choice('scale_y', SCALES, { rebuild: true, label: 'Y axis scale' })), field('X axis scale', choice('scale_x', SCALES, { rebuild: true, label: 'X axis scale' })))
           : field('Y axis scale', choice('scale_y', SCALES, { rebuild: true, label: 'Y axis scale' })));
-        if (use.rot) style.push(field('Turn the X labels', choice('x_rotation', ROTS)));
+        if (use.rot) rareG.push(field('Turn the X labels', choice('x_rotation', ROTS)));
       }
       const more = [];
       if (use.marker) more.push(check('marker', 'Mark each point'));
-      if (use.linestyle) style.push(row(field('Line', choice('line_style', STYLES)), field('Line width', input('line_width', 'Auto', { numeric: true }))));
+      if (use.linestyle) rareG.push(row(field('Line', choice('line_style', STYLES)), field('Line width', input('line_width', 'Auto', { numeric: true }))));
       if (use.barw) more.push(field('Bar width (0 to 1)', input('bar_width', 'Auto', { numeric: true })));
       if (use.alpha) more.push(field('Opacity (0 to 1)', input('alpha', 'Auto', { numeric: true })));
-      if (more.length) style.push(row(...more));
-      style.push(row(field('Title position', choice('title_align', ALIGNS)), field('Font size', input('font_size', 'Auto', { numeric: 'int' }))));
-      style.push(row(field('Width (inches)', input('width', 'Auto', { numeric: true })), field('Height (inches)', input('height', 'Auto', { numeric: true }))));
-      opts_.append(group('labels', 'Labels and style', [...labelsG, ...style]));
+      if (more.length) rareG.push(row(...more));
+      rareG.push(row(field('Title position', choice('title_align', ALIGNS)), field('Font size', input('font_size', 'Auto', { numeric: 'int' }))));
+      rareG.push(row(field('Width (inches)', input('width', 'Auto', { numeric: true })), field('Height (inches)', input('height', 'Auto', { numeric: true }))));
+      const rare = moreOptions({ id: 'dialog.chart.style', children: rareG });
+      const differs = ['subtitle', 'colors', 'xmin', 'xmax', 'ymin', 'ymax', 'ref_line', 'line_width', 'bar_width', 'alpha', 'font_size', 'width', 'height'].filter((k) => String(v[k] ?? '').trim() !== '').length
+        + (v.number_format && v.number_format !== 'auto' ? 1 : 0) + (v.scale_y !== 'linear' ? 1 : 0) + (v.scale_x && v.scale_x !== 'linear' ? 1 : 0) + (v.grid ? 1 : 0) + (v.marker ? 1 : 0)
+        + (v.x_rotation != null ? 1 : 0) + (v.line_style && v.line_style !== 'solid' ? 1 : 0) + (v.title_align && v.title_align !== 'center' ? 1 : 0);
+      const nNames = Object.keys(v.series_names || {}).length;
+      rare.setCount(differs + nNames);
+      if (differs + nNames) rare.reveal();
+      opts_.append(group('labels', 'Labels and style', [...labelsG, ...style, rare.el]));
     }
   }
 
@@ -975,7 +1002,7 @@ export function openChartDialog(opts = {}) {
     }
     const el = h('select', { 'aria-label': 'Error size column' });
     el.append(h('option', { value: '', text: '(choose a column)' }));
-    for (const c of list) el.append(h('option', { value: String(c), text: cols[c].label }));
+    for (const c of list) el.append(h('option', { value: String(c), text: cols[c].label, 'data-kind': cols[c].kind }));
     el.value = v.error_cols[i] == null ? '' : String(v.error_cols[i]);
     el.addEventListener('change', () => { v.error_cols[i] = el.value === '' ? null : +el.value; changed(); });
     return el;
@@ -1104,7 +1131,7 @@ export function openChartDialog(opts = {}) {
   const showBad = (text) => {
     broken = true;
     msg.textContent = text; stage.classList.add('bad'); err.textContent = text;
-    clear(says); clear(logHint); paintSample();
+    clear(says); clear(logHint); clear(dateHint); paintSample();
     const fix = negativeFix(text);
     if (fix) { msg.append(h('div', { class: 'msg-fix' }, fix)); }
     addBtn.disabled = true; addBtn.title = text;
@@ -1126,8 +1153,13 @@ export function openChartDialog(opts = {}) {
       img.src = r.image; img.style.display = ''; img.decode?.().then(shapeStage, () => {}); msg.textContent = ''; stage.classList.remove('bad');
       clear(codeBox); codeBox.append(codeBlock(r.code)); err.textContent = '';
       says.textContent = typeof r.drawn === 'string' ? r.drawn : '';
+      // "Dates with no rows" and "Leave out a total" are asked about only when the sentence under the picture says the data has them
+      const was = `${facts.gaps}${facts.totals}`;
+      facts.gaps = /dates come every/i.test(says.textContent);
+      facts.totals = /look(s)? like (a total|totals)/i.test(says.textContent);
+      if (was !== `${facts.gaps}${facts.totals}` && (use0().gaps || use0().totals)) rebuildOptions();
       v.sample = r.sample ?? null;
-      paintLogHint(r.log_hint); paintSample();
+      paintLogHint(r.log_hint); paintSample(); paintDateHint();
     } catch (e) {
       if (my !== seq) return;
       if (e.message === 'Stopped.' && v.fromFile && !(v.rowMode && v.rows.some((r) => r >= loadedN))) { v.fromFile = false; paintPartial(); toast.info('Stopped. The picture shows the loaded rows.'); preview(); return; }
@@ -1174,6 +1206,17 @@ export function openChartDialog(opts = {}) {
       sampleLine.append(h('span', { text: `Only ${n(v.sample.shown)} of ${n(v.sample.of)} points are drawn. ` }),
         h('button', { type: 'button', class: 'btn small', 'data-help': 'chart:Count all of them in hexagons', onClick: () => { v.density = true; v.sample = null; rebuildOptions(); changed.flush(); } }, 'Count all of them in hexagons'));
     }
+  }
+
+  // A line of dates that come many times each, drawn as it is, goes up and down between the rows of one day. The honest drawing stays; one click adds them up.
+  function paintDateHint() {
+    clear(dateHint);
+    if (!['line', 'area'].includes(v.kind) || v.rowMode || v.x == null || !isDate(cols, v.x) || v.x_by || v.agg) return;
+    if (rowsPerValue(v.x) < 1.5) return;
+    const by = smartBy(v.x), word = { day: 'day', week: 'week', month: 'month', quarter: 'quarter', year: 'year' }[by] || 'month';
+    const what = v.y.length ? 'total' : 'count';
+    dateHint.append(h('span', { text: 'Several rows share a date, so the line goes up and down. ' }),
+      h('button', { type: 'button', class: 'btn small', onClick: () => { v.x_by = by; v.agg = v.y.length ? 'sum' : 'count'; rebuildOptions(); changed.flush(); } }, `Show the ${what} per ${word}`));
   }
 
   // The values span several powers of ten on a linear axis: a quiet line with the way to a logarithmic one.
@@ -1223,6 +1266,7 @@ export function openChartDialog(opts = {}) {
   m.foot.append(h('button', { class: 'btn', onClick: () => m.close() }, 'Cancel'), addBtn);
   buildOptions();
   if (opts.reveal) revealSetting(opts.reveal);
+  if (opts.picture) setTimeout(() => exportIt(), 600);
   if (v.rowMode && v.kind === 'line') loadAxis(startsAsRows);
   if (!axisPending) preview();
 

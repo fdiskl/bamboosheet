@@ -39,7 +39,7 @@ export function modal({ title, sub, width = 440, className = '', help }) {
   const keydown = (e) => {
     if (stack[stack.length - 1] !== api) return;
     if (e.key === 'Escape') {
-      if (e.defaultPrevented || document.querySelector('body > .menu')) return; // an open menu takes the key first
+      if (e.defaultPrevented || document.querySelector('body > .menu, body > .big-pop') || (e.target.matches?.('.list-find') && e.target.value)) return; // an open menu or list takes the key first
       e.preventDefault(); e.stopPropagation(); api.close();
     } else if (e.key === 'Tab') {
       const f = [...box.querySelectorAll('button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex="0"]')].filter((x) => x.offsetParent !== null);
@@ -99,7 +99,7 @@ function bigSelectControl(options, value, onChange) {
 function selectControl(options, value, onChange) {
   if (options.length > MANY) return bigSelectControl(options, value, onChange);
   const el = h('select', {});
-  const fill = () => { clear(el); options.forEach(([, label], i) => el.append(h('option', { value: String(i), text: label }))); };
+  const fill = () => { clear(el); options.forEach(([, label, kind], i) => el.append(h('option', { value: String(i), text: label, 'data-kind': kind || null }))); };
   fill();
   const set = (v) => { const i = options.findIndex((o) => o[0] === v); el.selectedIndex = i < 0 ? 0 : i; };
   set(value);
@@ -158,12 +158,12 @@ function control(f, scope) {
     }
     case 'col': {
       const cols = columns(sheetFor());
-      const opts = cols.map((c, i) => [i, c.label]);
+      const opts = cols.map((c, i) => [i, c.label, c.kind]);
       if (f.optional) opts.unshift([null, '(none)']);
       const c = selectControl(opts, f.value ?? (f.optional ? null : 0), change);
       c.el.setAttribute('aria-label', f.label || f.key);
       c.rebuild = () => {
-        const cs = columns(sheetFor()), o = cs.map((x, i) => [i, x.label]); if (f.optional) o.unshift([null, '(none)']); c.setOptions(o);
+        const cs = columns(sheetFor()), o = cs.map((x, i) => [i, x.label, x.kind]); if (f.optional) o.unshift([null, '(none)']); c.setOptions(o);
         const mine = f.matchWith ? columns(scope.sheet)[scope.valueOf(f.matchWith)] : null;
         const at = mine ? cs.findIndex((x) => x.label === mine.label) : -1;
         const kind = mine && at < 0 ? cs.findIndex((x) => x.kind === mine.kind) : -1;
@@ -223,8 +223,8 @@ function control(f, scope) {
       // "region = region": a column of this sheet and the column of the other sheet it is matched with.
       const rows = h('div', { class: 'pairs' });
       const items = [];
-      const lopts = () => columns(scope.sheet).map((c, i) => [i, c.label]);
-      const ropts = () => columns(sheetFor()).map((c, i) => [i, c.label]);
+      const lopts = () => columns(scope.sheet).map((c, i) => [i, c.label, c.kind]);
+      const ropts = () => columns(sheetFor()).map((c, i) => [i, c.label, c.kind]);
       const addItem = (v) => {
         const l = selectControl(lopts(), v?.l ?? 0, change), r = selectControl(ropts(), v?.r ?? 0, change);
         l.el.setAttribute('aria-label', 'Column of this sheet'); r.el.setAttribute('aria-label', 'Column of the other sheet');
@@ -347,7 +347,7 @@ const OPHELP = { flag_outliers: 'outliers' };
 // The tip of a field: "pivot.rows", or one that every window shares ("*.into").
 const fieldTip = (op, key) => [`${op}.${key}`, `*.${key}`].find((k) => HELP[k]) || null;
 
-export function formDialog({ title, sub, fields, op, sheet = undefined, build, primary = 'Apply', width = 460, extra = {}, hint, noPreview, table, step, shape, check, ready, outcome, said, reveal }) {
+export function formDialog({ title, sub, fields, op, sheet = undefined, build, primary = 'Apply', width = 460, extra = {}, hint, noPreview, table, step, shape, check, ready, outcome, said, reveal, grey }) {
   const sh = shape || (step ? ctx.state.sheets.find((s) => s.name === step.sheet) || sheetInfo() : sheetInfo());
   const m = modal({ title, sub: codeNames() ? sub : undefined, width, help: HELP[op] ? op : OPHELP[op] });
   m.code = sub;
@@ -413,6 +413,7 @@ export function formDialog({ title, sub, fields, op, sheet = undefined, build, p
       pvLabel.textContent = touched ? 'Fill in the settings above to see the result.' : '';
       pv.hidden = pvTitle.hidden = !touched;   // nothing to say yet: not an empty box
       okBtn.disabled = true; if (outcome) matchLine.textContent = '';
+      say('Fill in the settings above first.', null);
       return;
     }
     let p;
@@ -431,6 +432,7 @@ export function formDialog({ title, sub, fields, op, sheet = undefined, build, p
     pv.classList.toggle('bad', !!e);
     pv.classList.toggle('idle', !tried);
     okBtn.disabled = !!e; // an error the preview shows would only come back when the button is pressed
+    say(e || '', e || null);
     pvNote.textContent = e ? '' : r.notice || '';
     if (e) { pvLabel.textContent = ''; pvCode.append(h('div', { class: 'pv-err', text: e })); if (outcome) matchLine.textContent = ''; return; }
     pvLabel.textContent = r.label;
@@ -465,7 +467,16 @@ function showCode(code) {
   const previewSoon = debounce(() => { doPreview(); doCheck(); }, 160);
 
   const okBtn = h('button', { class: 'btn primary', type: 'button', onClick: () => apply() }, primary);
-  m.foot.append(h('button', { class: 'btn', type: 'button', onClick: () => m.close() }, 'Cancel'), okBtn);
+  // Why the button is grey, beside it. `grey(values, error)` of a window may name a setting in More options that solves it: that is opened.
+  const why = h('span', { class: 'ok-why', role: 'status', 'aria-live': 'polite' });
+  let opened = false;
+  const say = (text, error) => {
+    let r = { text };
+    try { r = { ...r, ...(grey ? grey(values(), error) : {}) }; } catch { /* the plain reason stays */ }
+    why.textContent = r.text || ''; why.title = r.text || '';
+    if (r.open && !opened) { const x = ctrls.find((c) => c.f.key === r.open); if (x?.f.more) { opened = true; more.reveal(); flash(x.wrap, `${x.f.short || x.f.label || x.f.text}, in More options`); } }
+  };
+  m.foot.append(why, h('button', { class: 'btn', type: 'button', onClick: () => m.close() }, 'Cancel'), okBtn);
   async function apply() {
     err.textContent = ''; tried = true;
     let p; try { p = params(); } catch (e) { err.textContent = e.message; return; }
@@ -701,7 +712,8 @@ const SPECS = {
       options: [['trim', 'Trimmed (no spaces at the ends)'], ['tidy', 'Tidy (trimmed, and repeated spaces made single)'], ['lower', 'lower case'], ['upper', 'UPPER CASE'], ['title', 'Title Case']] }],
     inv: (p) => ({ cols: p.cols, how: [].concat(p.how ?? []) }),
     build: (v) => ({ cols: v.cols, how: v.how.length === 1 ? v.how[0] : v.how }) }),
-  replace: (i) => ({ title: 'Find and replace', sub: 'replace', primary: 'Replace', ready: (v) => v.find !== '', fields: [
+  replace: (i) => ({ title: 'Find and replace', sub: 'replace', primary: 'Replace', ready: (v) => v.find !== '',
+    grey: (v, e) => (v.find === '' ? { text: 'Type what to find first.' } : e && !v.whole_cell && /no text column|cannot occur/.test(e) ? { open: 'whole_cell' } : {}), fields: [
     { key: 'find', type: 'text', label: 'Find' }, { key: 'replace', type: 'text', label: 'Replace with' },
     { key: 'whole_cell', type: 'check', text: 'Match the whole cell only', value: false, more: true },
     { key: 'cols', type: 'cols', label: 'Look in', value: i.span.length > 1 || i.s?.columns.length === 1 ? i.span : [], help: 'Tick nothing to look in all columns.' }] }),

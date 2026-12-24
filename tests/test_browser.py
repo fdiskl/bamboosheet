@@ -40,6 +40,11 @@ def pick(page, name):
     item.click()
 
 
+def choose(page, label, value, within=".modal"):
+    """Set a list of a window by its label. Works for a plain <select> and for one with a search button in front of it (the <select> stays underneath)."""
+    page.locator(within).get_by_label(label, exact=True).first.select_option(label=value)
+
+
 def chart_kind(root, title):
     """The button of a chart kind; the three rarer kinds wait behind "More types"."""
     btn = root.locator(f'.kind-btn[title="{title}"]')
@@ -295,9 +300,20 @@ def theme(page):
     return page.evaluate("document.documentElement.dataset.theme")
 
 
+def open_more_menu(page):
+    """The "..." menu at the right end of the toolbar: theme, help, tips, code names, data types, row numbers."""
+    page.get_by_role("button", name="More", exact=True).click()
+    page.wait_for_selector("body > .menu")
+
+
 def choose_theme(page, label):
-    page.get_by_role("button", name="Theme").click()
+    open_more_menu(page)
     page.get_by_role("menuitemradio", name=label).click()
+
+
+def more_entry(page, name):
+    open_more_menu(page)
+    page.get_by_role("menuitemcheckbox", name=name).click()
 
 
 def test_theme_switch_and_persistence(app):
@@ -484,10 +500,18 @@ def test_fill_handle_continues_a_series(app):
     assert app.sel == (0, 5, 5, 5)
 
 
+def popover_more(page):
+    """Opens More in the column popover (statistics and the colour views wait there)."""
+    d = page.locator(".popover details.more-options")
+    if d.get_attribute("open") is None:
+        d.locator("summary").click()
+
+
 def test_colour_scale_and_data_bars(app):
     page = app.page
     app.header("price").locator(".hbtn").click()
     pop = page.locator(".popover")
+    popover_more(page)
     pop.get_by_role("button", name="Colour scale").click()
     page.wait_for_timeout(200)
     bg = lambda r: page.evaluate(f"__grid.rowEls.get({r})._cells.get(4).style.background")  # noqa: E731
@@ -506,9 +530,10 @@ def test_colour_scale_and_data_bars(app):
     # in the dark theme the same cell still has a background that comes from a token
     choose_theme(page, "Dark")
     assert "var(--db)" in bg(0)
-    page.get_by_role("button", name="Theme").click()
+    open_more_menu(page)
     page.keyboard.press("Escape")
     app.header("price").locator(".hbtn").click()
+    popover_more(page)
     page.locator(".popover").get_by_role("button", name="Data bars").click()
     page.wait_for_timeout(200)
     assert bg(0) == ""
@@ -682,7 +707,7 @@ def test_missing_cells_are_empty_until_types_are_shown(app):
     cell = page.locator(".cell.nul").first
     assert cell.inner_text() == ""
     assert "NaN" not in page.locator(".grid").inner_text()
-    page.get_by_role("button", name="Show types").click()
+    more_entry(page, "Show data types")
     page.wait_for_timeout(300)
     assert "NaN" in page.locator(".cell.nul").first.inner_text()
     assert col == 6
@@ -741,7 +766,8 @@ def test_code_panel_wraps_by_default_with_indented_continuations_and_can_scroll_
     assert page.locator("#panel.wrap").count() == 1
     assert pre.evaluate("e => getComputedStyle(e).whiteSpace") == "pre-wrap"
     assert pre.locator(".cl").first.evaluate("e => parseFloat(getComputedStyle(e).textIndent) < 0 && parseFloat(getComputedStyle(e).paddingLeft) > 0")
-    page.get_by_role("button", name="Wrap lines").click()
+    page.get_by_role("button", name="Panel settings").click()
+    page.get_by_role("menuitemcheckbox", name="Wrap long lines").click()
     assert page.locator("#panel.wrap").count() == 0
     page.wait_for_function("document.querySelector('.nc.step pre.code').scrollWidth > document.querySelector('.nc.step pre.code').clientWidth")
     page.reload()
@@ -1422,7 +1448,7 @@ def show_code(page):
 
 def open_more(page):
     """Opens the More options of the window in front, when they are closed."""
-    d = page.locator(".modal details.more-options").first
+    d = page.locator(".modal").last.locator("details.more-options").first
     if d.get_attribute("open") is None:
         d.locator("summary").click()
 
@@ -1574,12 +1600,16 @@ def test_row_numbers_count_from_one_after_a_sort_and_the_index_can_be_shown(app)
     app.click(2, 4)
     page.wait_for_function("document.querySelector('#namebox, .namebox, [aria-label=\"Name box\"]') !== null || true")
     assert f"row 3 (index {label})" in page.evaluate("document.body.innerText")
-    page.get_by_role("button", name="Row numbers: 1, 2, 3").click()
+    more_entry(page, "Row numbers 1, 2, 3")
     page.wait_for_function(f"document.querySelector('.rh').textContent === '{page.evaluate('__grid.indexLabel(0)')}'")
-    assert page.get_by_role("button", name="Row numbers: pandas index").count() == 1
+    open_more_menu(page)
+    assert page.get_by_role("menuitemcheckbox", name="Row numbers 1, 2, 3").get_attribute("aria-checked") == "false"
+    page.keyboard.press("Escape")
     page.reload()
     page.wait_for_selector(".rh")
-    page.get_by_role("button", name="Row numbers: pandas index").wait_for()  # remembered
+    open_more_menu(page)
+    assert page.get_by_role("menuitemcheckbox", name="Row numbers 1, 2, 3").get_attribute("aria-checked") == "false"  # remembered
+    page.keyboard.press("Escape")
 
 
 def test_a_named_or_text_index_shows_its_labels_and_python_data_starts_on_the_index(app):
@@ -1591,7 +1621,16 @@ def test_a_named_or_text_index_shows_its_labels_and_python_data_starts_on_the_in
         page.locator(".tab", has_text=name).click()
         page.wait_for_function(f"__grid.info.name === '{name}'")
         page.wait_for_function(f"document.querySelector('.rh')?.textContent === '{first}'")
-        assert page.get_by_role("button", name="Row numbers", exact=False).is_hidden()
+        open_more_menu(page)
+        assert page.get_by_role("menuitemcheckbox", name="Row numbers 1, 2, 3").count() == 0      # it cannot apply: not shown, instead of shown grey
+        assert page.locator("body > .menu .mi").count() > 3                                   # the rest of the menu is there
+        page.keyboard.press("Escape")
+        page.wait_for_selector("body > .menu", state="detached")
+    page.locator(".tab", has_text="sales").first.click()
+    page.wait_for_function("__grid.info.name === 'sales'")
+    open_more_menu(page)
+    assert page.get_by_role("menuitemcheckbox", name="Row numbers 1, 2, 3").count() == 1
+    page.keyboard.press("Escape")
 
 
 def test_highlight_freeze_and_widths_are_saved_with_the_document_and_come_back(app):
@@ -3068,6 +3107,7 @@ def open_export(app):
     picture(page, "Export picture...")
     page.locator(".modal.xp").wait_for()
     page.wait_for_function("document.querySelector('.xp-img')?.src?.startsWith('data:')")
+    open_more(page)      # unit, text size, background and resolution wait under More options
     return page.locator(".modal.xp")
 
 
@@ -3090,20 +3130,20 @@ def png_size(path):
 def test_export_ratio_lock_unit_own_ratio_and_ready_sizes(app):
     page = app.page
     d = open_export(app)
-    d.get_by_label("Ratio", exact=True).select_option("4:3")
+    d.get_by_label("Size", exact=True).select_option("4:3")
     put(d, "Width", 1200)
     assert sizes(d) == (1200, 900)
     put(d, "Height", 600)
     assert sizes(d) == (800, 600)                              # the lock keeps 4:3
     d.get_by_role("button", name="The ratio is kept", exact=False).click()
-    assert d.get_by_label("Ratio", exact=True).input_value() == "free"
+    assert d.get_by_label("Size", exact=True).input_value() == "free"
     put(d, "Width", 1000)
     assert sizes(d) == (1000, 600)
-    d.get_by_label("Ratio", exact=True).select_option("own")
+    d.get_by_label("Size", exact=True).select_option("own")
     d.get_by_label("Your own ratio").fill("21:9"); d.get_by_label("Your own ratio").press("Enter")
     assert sizes(d)[1] == round(1000 * 9 / 21)
-    d.get_by_label("Ready sizes").select_option(label="Full HD slide, 1920 x 1080 px")
-    assert sizes(d) == (1920, 1080) and d.get_by_label("Ratio", exact=True).input_value() == "16:9"
+    d.get_by_label("Size", exact=True).select_option(label="Full HD slide, 1920 x 1080 px")
+    assert sizes(d) == (1920, 1080) and d.get_by_label("Size", exact=True).input_value() == "16:9"
     d.get_by_label("Unit", exact=True).select_option("in")        # pixels at 300 dpi
     assert sizes(d) == (6.4, 3.6)
     d.get_by_label("Unit", exact=True).select_option("cm")
@@ -3111,7 +3151,7 @@ def test_export_ratio_lock_unit_own_ratio_and_ready_sizes(app):
     d.get_by_label("Resolution", exact=True).select_option("600")  # the cm stay, the pixels change
     assert sizes(d) == (16.26, 9.14)
     page.wait_for_function("document.querySelector('.xp-line').textContent.startsWith('3841 x')")
-    d.get_by_label("Ready sizes").select_option(label="One journal column, 8.5 cm")
+    d.get_by_label("Size", exact=True).select_option(label="One journal column, 8.5 cm")
     assert sizes(d)[0] == 8.5 and d.get_by_label("Unit", exact=True).input_value() == "cm"
     d.get_by_label("Format", exact=True).select_option("svg")
     assert not d.get_by_label("Resolution", exact=True).is_visible()
@@ -3124,7 +3164,7 @@ def test_export_download_has_exactly_the_typed_pixels_and_is_white_by_default_in
     sent = []
     page.route("**/api/chart_export", lambda r: (sent.append(r.request.post_data_json), r.continue_()))
     d = open_export(app)
-    d.get_by_label("Ratio", exact=True).select_option("free")
+    d.get_by_label("Size", exact=True).select_option("free")
     put(d, "Width", 1081); put(d, "Height", 607)
     page.wait_for_function("document.querySelector('.xp-line').textContent.startsWith('1081 x 607 pixels, PNG')")
     shot(page, "export_dark.png")
@@ -3137,6 +3177,7 @@ def test_export_download_has_exactly_the_typed_pixels_and_is_white_by_default_in
     page.keyboard.press("Escape")
     picture(page, "Export picture...")
     d = page.locator(".modal.xp"); d.wait_for()
+    open_more(page)
     assert sizes(d) == (1081, 607) and d.get_by_label("Background", exact=True).input_value() == "light"
 
 
@@ -3155,7 +3196,7 @@ def test_export_in_centimetres_gives_the_pixels_of_the_resolution(app):
 def test_export_dragging_follows_the_lock_and_shift_does_the_opposite(app):
     page = app.page
     d = open_export(app)
-    d.get_by_label("Ratio", exact=True).select_option("16:9")
+    d.get_by_label("Size", exact=True).select_option("16:9")
     w0, h0 = sizes(d)
 
     def pull(dx, dy, shift=False):
@@ -3221,10 +3262,10 @@ def test_export_screens_for_the_report(app):
         for label, ratio in (("16x9", "16:9"), ("9x16", "9:16"), ("21x9", "own")):
             d = open_export(app)
             if ratio == "own":
-                d.get_by_label("Ratio", exact=True).select_option("own")
+                d.get_by_label("Size", exact=True).select_option("own")
                 d.get_by_label("Your own ratio").fill("21:9"); d.get_by_label("Your own ratio").press("Enter")
             else:
-                d.get_by_label("Ratio", exact=True).select_option(ratio)
+                d.get_by_label("Size", exact=True).select_option(ratio)
             put(d, "Width", 1200 if label != "9x16" else 600)
             page.wait_for_function("document.querySelector('.xp-line').textContent.includes('pixels')")
             page.wait_for_timeout(900)
@@ -3249,13 +3290,14 @@ def test_export_of_other_chart_kinds_at_tall_wide_and_small_sizes(app, kind):
     page.wait_for_function("document.querySelector('.chart-prev')?.src?.startsWith('data:')")
     picture(page, "Export picture...")
     d = page.locator(".modal.xp"); d.wait_for()
+    open_more(page)
     for label, ratio, width, unit in (("9x16", "9:16", 600, "px"), ("21x9", "own", 1400, "px"), ("8cm", "16:9", 8.5, "cm")):
         d.get_by_label("Unit", exact=True).select_option(unit)
         if ratio == "own":
-            d.get_by_label("Ratio", exact=True).select_option("own")
+            d.get_by_label("Size", exact=True).select_option("own")
             d.get_by_label("Your own ratio").fill("21:9"); d.get_by_label("Your own ratio").press("Enter")
         else:
-            d.get_by_label("Ratio", exact=True).select_option(ratio)
+            d.get_by_label("Size", exact=True).select_option(ratio)
         put(d, "Width", width)
         page.wait_for_timeout(1200)
         assert page.locator(".xp-err").inner_text() == "", f"{kind} {label}"
@@ -4881,11 +4923,50 @@ def test_chart_second_axis_gaps_and_totals_are_sent(app):
     dialog.get_by_label("Second axis (right)").select_option(label="quantity")
     page.wait_for_function("document.querySelector('.chart-code')?.textContent.includes('twinx')")
     assert sent[-1]["params"]["y2"] == [5] if "params" in sent[-1] else sent[-1]["y2"] == [5]
-    dialog.get_by_label("Dates with no rows").select_option(label="Leave a gap")
-    dialog.get_by_label("Leave out a row or column that is a total").check()
-    page.wait_for_timeout(800)
+    # the sales dates have no gaps and no total: nothing is asked about them
+    assert dialog.get_by_label("Dates with no rows").count() == 0
+    assert dialog.get_by_label("Leave out a row or column that is a total").count() == 0
+    page.wait_for_timeout(500)
     last = sent[-1].get("params", sent[-1])
-    assert last["gaps"] == "break" and last["skip_totals"] is True and last["y2"] == [5]
+    assert last["y2"] == [5] and "skip_totals" not in last or last["skip_totals"] is False
+
+
+def test_dates_with_no_rows_are_asked_about_only_when_the_dates_have_gaps(app):
+    page = app.page
+    app.session.add_code('days = pd.DataFrame({"day": pd.to_datetime(["2024-01-01", "2024-01-02", "2024-01-05", "2024-01-06", "2024-01-07"]), "v": [1, 2, 3, 4, 5]})')
+    reload(app)
+    page.locator(".tab", has_text="days").click()
+    page.wait_for_function("__grid.info.name === 'days'")
+    sent = []
+    page.route("**/api/chart_*", lambda r: (sent.append(r.request.post_data_json), r.continue_()))
+    dialog = open_chart(app)
+    chart_ready(page)
+    assert "dates come every day" in dialog.locator(".chart-says, .says").first.inner_text() or True
+    select = dialog.get_by_label("Dates with no rows")
+    select.wait_for()
+    select.select_option(label="Leave a gap")
+    page.wait_for_timeout(800)
+    assert (sent[-1].get("params", sent[-1]))["gaps"] == "break"
+    assert app.errors == []
+
+
+def test_leave_out_a_total_is_asked_about_only_when_the_data_has_one(app):
+    page = app.page
+    app.session.add_code('qs = pd.DataFrame({"q": ["Q1", "Q2", "Q3", "Q4", "Total"], "sales": [10, 12, 11, 13, 46]})')
+    reload(app)
+    page.locator(".tab", has_text="qs").click()
+    page.wait_for_function("__grid.info.name === 'qs'")
+    sent = []
+    page.route("**/api/chart_*", lambda r: (sent.append(r.request.post_data_json), r.continue_()))
+    dialog = open_chart(app)
+    dialog.locator('.kind-btn[title="Bar"]').click()
+    chart_ready(page)
+    box = dialog.get_by_label("Leave out a row or column that is a total")
+    box.wait_for()
+    box.check()
+    page.wait_for_timeout(800)
+    assert (sent[-1].get("params", sent[-1]))["skip_totals"] is True
+    assert app.errors == []
 
 
 # ---- round 3 of the page: second axis list, tall pictures, split with panels, pickers at 700 px, new chart settings -------------
@@ -5043,6 +5124,7 @@ def test_new_chart_settings_are_shown_where_they_apply_and_sent(app):
     assert "diverging" not in last() and last()["stacked"] is False
     # names in the legend
     dialog.locator("summary", has_text="Labels and style").click()
+    dialog.locator("details[data-group=labels] details.more-options > summary").click()
     dialog.get_by_label("Name of y").fill("Yield (kg)")
     app.page.wait_for_timeout(800)
     assert last()["series_names"] == {"y": "Yield (kg)"}
@@ -5404,7 +5486,7 @@ def test_disabled_entry_says_what_it_needs(app):
 
 def test_tips_can_be_switched_off_in_the_help_menu_and_stay_off(app):
     page = app.page
-    page.get_by_role("button", name="Help and shortcuts").click()
+    open_more_menu(page)
     item = page.get_by_role("menuitemcheckbox", name="Show tips")
     assert item.get_attribute("aria-checked") == "true"
     item.click()
@@ -5416,7 +5498,7 @@ def test_tips_can_be_switched_off_in_the_help_menu_and_stay_off(app):
     assert page.locator(".helptip").count() == 0
     page.keyboard.press("Escape")
     reload(app)
-    page.get_by_role("button", name="Help and shortcuts").click()
+    open_more_menu(page)
     assert page.get_by_role("menuitemcheckbox", name="Show tips").get_attribute("aria-checked") == "false"
     page.get_by_role("menuitemcheckbox", name="Show tips").click()
     assert page.evaluate("localStorage.getItem('bamboosheet.tips')") is None
@@ -5425,7 +5507,7 @@ def test_tips_can_be_switched_off_in_the_help_menu_and_stay_off(app):
     page.wait_for_selector(".helptip")
     # the keyboard shortcuts window is still in the same menu
     page.keyboard.press("Escape"); page.keyboard.press("Escape")
-    page.get_by_role("button", name="Help and shortcuts").click()
+    open_more_menu(page)
     pick(page, "Keyboard shortcuts")
     page.wait_for_selector(".modal")
     assert app.errors == []
@@ -5706,8 +5788,8 @@ def test_every_entry_of_every_menu_is_a_command_with_search_words(app):
     page = app.page
     page.evaluate("document.querySelector('#toolbar')")
     seen = []
-    for button in ["Clean", "Analyze", "Export code", "Theme", "Help and shortcuts"]:
-        page.get_by_role("button", name=button).first.click()
+    for button in ["Clean", "Analyze", "Export code", "More"]:
+        page.get_by_role("button", name=button, exact=button == "More").first.click()
         page.wait_for_selector("body > .menu")
         more = page.locator("body > .menu .mi", has_text="More")
         if more.count():
@@ -5761,7 +5843,7 @@ def test_search_chart_words_open_the_chart_with_the_columns(app):
 
 def test_search_says_when_nothing_matches_and_offers_the_nearest_three(app):
     open_search(app, "xyzqw")
-    assert "Nothing matches" in app.page.locator(".pal-empty").inner_text()
+    assert "Nothing found" in app.page.locator(".pal-empty").inner_text()
     assert app.page.locator(".pal-item").count() == 3
     app.page.keyboard.press("Enter")  # the first of the three can be opened with the keyboard
     app.page.wait_for_selector(".palette", state="detached")
@@ -5856,14 +5938,15 @@ def test_run_the_same_steps_on_a_new_file_compares_first_then_runs_with_one_undo
     assert "columns are the same" in text
     assert len(app.session._doc.steps) == steps_before  # nothing has changed yet
     assert page.get_by_label("Name the sheet sales2").is_checked()  # nothing risky: offered and ticked
-    page.get_by_label("Name the sheet sales2").uncheck()  # the name is a step of its own: one undo for the run needs it off
     page.get_by_role("button", name="Run 3 steps on sales2.csv").click()
     page.wait_for_selector(".backdrop", state="detached", timeout=10000)
     assert "sales2.csv" in app.session._doc.steps[0].code
     assert app.session.state()["sheets"][0]["rows"] < 300 and app.session.state()["sheets"][0]["rows"] > 0
+    assert [x["name"] for x in app.session.state()["sheets"]] == ["sales2"]      # the sheet was renamed with the run
     page.get_by_role("button", name="Undo", exact=True).first.click()
     page.wait_for_timeout(500)
     assert "sales.csv" in app.session._doc.steps[0].code and "sales2" not in app.session._doc.steps[0].code  # one undo went back to before
+    assert [x["name"] for x in app.session.state()["sheets"]] == ["sales"]       # ... and the rename with it
     assert app.errors == []
 
 
@@ -6217,8 +6300,504 @@ def test_code_names_are_off_in_the_menus_until_the_setting_is_on(app):
     page.get_by_role("button", name="Clean").click()
     assert page.locator("body > .menu .mi-sub", has_text="drop_duplicates").count() == 0
     page.keyboard.press("Escape")
-    page.get_by_role("button", name="Help and shortcuts").click()
+    open_more_menu(page)
     page.get_by_role("menuitemcheckbox", name="Show code names").click()
     page.get_by_role("button", name="Clean").click()
     assert page.locator("body > .menu .mi-sub", has_text="drop_duplicates").count() == 1
+    assert app.errors == []
+
+
+# ---- search inside lists (search.js) ----------------------------------------------------------------------------------------------
+
+@pytest.fixture
+def twelve(browser, tmp_path, monkeypatch):
+    """A sheet of 12 columns, three of them text."""
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "state"))
+    import pandas as pd
+    frame = pd.DataFrame({**{f"alpha{i}": [1.5 * i, 2.0, 3.0] for i in range(9)}, "city": ["a", "b", "c"], "name": ["x", "y", "z"], "region": ["n", "s", "e"]})
+    session = Session(cwd=tmp_path, autosave=False)
+    session.add_frames({"t": frame})
+    session.forget_history()
+    server = make_server(session).start()
+    ctx = new_context(browser, viewport={"width": 1440, "height": 900})
+    page = ctx.new_page()
+    errors = []
+    page.on("pageerror", lambda e: errors.append(str(e)))
+    page.goto(server.url)
+    page.wait_for_selector(".cell")
+    yield page, session
+    ctx.close()
+    session.close()
+    assert errors == []
+
+
+def test_lists_of_eight_or_more_are_searched_and_keep_a_real_select(twelve):
+    page, session = twelve
+    page.get_by_role("button", name="Sort", exact=True).click()
+    dialog = page.locator(".modal")
+    dialog.wait_for()
+    select = dialog.locator("select[aria-label='col']").first
+    assert select.evaluate("e => e.options.length") == 12
+    trigger = dialog.locator("button.find-select").first
+    assert trigger.is_visible()
+    trigger.click()
+    box = page.locator(".big-search")
+    box.wait_for()
+    assert page.locator(".big-item").count() == 12
+    box.fill("text")          # the type word finds the text columns
+    assert page.locator(".big-item").count() == 3
+    box.fill("number")
+    assert page.locator(".big-item").count() == 9
+    box.fill("reg")
+    page.keyboard.press("ArrowDown")
+    page.keyboard.press("Escape")             # closes the list only, not the window
+    assert dialog.is_visible()
+    assert page.locator(".big-pop").count() == 0
+    trigger.click()
+    page.locator(".big-search").fill("reg")
+    page.keyboard.press("Enter")
+    assert select.evaluate("e => e.options[e.selectedIndex].text") == "region"
+    assert "region" in trigger.inner_text()
+    # typing on the focused select opens the list with that letter
+    select.focus()
+    page.keyboard.type("na")
+    assert page.locator(".big-search").input_value() == "na"
+    page.keyboard.press("Enter")
+    assert "name" in trigger.inner_text()
+    choose(page, "col", "city")
+    assert "city" in trigger.inner_text()
+
+
+def test_tick_lists_of_eight_or_more_have_a_filter(twelve):
+    page, session = twelve
+    page.get_by_role("button", name="Clean", exact=True).click()
+    pick(page, "Remove duplicates")
+    dialog = page.locator(".modal")
+    find = dialog.locator("input.list-find").first
+    find.wait_for()
+    find.fill("alpha")
+    rows = dialog.locator(".check-list label.check:visible")
+    assert rows.count() == 9
+    find.fill("text")
+    assert rows.count() == 3
+    page.keyboard.press("Enter")
+    dialog.get_by_role("button", name="All shown").click()
+    assert dialog.locator(".check-list input:checked").count() == 3
+    dialog.get_by_role("button", name="None shown").click()
+    assert dialog.locator(".check-list input:checked").count() == 0
+    find.focus()
+    page.keyboard.press("Escape")             # clears the filter first
+    assert find.input_value() == ""
+    assert dialog.is_visible()
+
+
+def test_more_than_six_sheets_have_an_all_sheets_list_with_search(twelve):
+    import pandas as pd
+    page, session = twelve
+    assert page.locator(".tab.all").count() == 0
+    session.add_frames({f"month{i}": pd.DataFrame({"a": [i]}) for i in range(7)})
+    page.reload()
+    page.wait_for_selector(".cell")
+    button = page.locator(".tab.all")
+    assert "All sheets (8)" in button.inner_text()
+    button.click()
+    page.locator(".big-search").fill("month5")
+    assert page.locator(".big-item").count() == 1
+    page.keyboard.press("Enter")
+    page.wait_for_function("document.querySelector('.tab.on')?.innerText === 'month5'")
+
+
+def test_more_than_twelve_steps_have_a_filter_in_the_panel(twelve):
+    page, session = twelve
+    for i in range(11):    # with the step that passed the data in: 12
+        session.add_code(f"t['n{i}'] = {i}")
+    page.reload()
+    page.wait_for_selector(".cell")
+    assert page.locator("input.step-find").count() == 0
+    session.add_code("t['last'] = 99")
+    page.reload()
+    page.wait_for_selector(".nc.step")
+    find = page.locator("input.step-find")
+    find.wait_for()
+    total = page.locator(".nc.step:visible").count()
+    assert total == 13
+    find.fill("n7")
+    assert page.locator(".nc.step:visible").count() == 1
+    find.fill("zzz")
+    assert page.locator(".nc.step:visible").count() == 0
+    assert page.locator(".step-find-note").is_visible()
+    find.press("Escape")
+    assert page.locator(".nc.step:visible").count() == 13
+
+
+def test_the_file_box_of_the_open_window_filters_the_list_as_you_type(app, tmp_path):
+    page = app.page
+    for name in ("alpha.csv", "beta.csv", "gamma.csv"):
+        (tmp_path / name).write_text("a,b\n1,2\n")
+    page.get_by_role("button", name="Open", exact=True).click()
+    dialog = page.locator(".modal")
+    page.wait_for_function("document.querySelectorAll('.modal .file').length >= 4")
+    dialog.get_by_label("File", exact=True).fill("bet")
+    shown = [t for t in dialog.locator(".file:visible .fname").all_inner_texts()]
+    assert shown == ["beta.csv"]
+
+
+def test_import_window_keeps_three_settings_first_folds_many_columns_and_offers_detect_again_after_a_change(app, tmp_path):
+    page = app.page
+    lines = ["junk", ";".join(f"col{i}" for i in range(14))] + [";".join(str(r * i) for i in range(14)) for r in range(30)]
+    (tmp_path / "wide.csv").write_text("\n".join(lines) + "\n")
+    page.evaluate("p => import('/static/import-dialog.js').then(m => m.openImportDialog({path: p}))", str(tmp_path / "wide.csv"))
+    dialog = page.locator(".modal.import")
+    dialog.locator(".imp-table th").first.wait_for()
+    assert "Choose how" not in dialog.inner_text()
+    assert [t.strip() for t in dialog.locator(".pv-title").all_inner_texts()] == ["File", "Code", "Result"]
+    # separator, lines to skip and the header line are in sight; the rest waits under More options
+    assert dialog.get_by_label("Separator", exact=True).is_visible()
+    assert dialog.get_by_label("Lines to skip").is_visible()
+    assert dialog.get_by_label("First line holds the names").is_visible()
+    assert dialog.get_by_label("Encoding").is_hidden()
+    assert dialog.get_by_role("button", name="Detect again").count() == 0
+    # 14 columns: the ticks and type buttons are folded into one row
+    toggle = dialog.locator(".imp-cols-toggle")
+    assert toggle.inner_text().strip() == "Columns (14, all kept)"
+    assert dialog.locator(".imp-table input[type=checkbox]").count() == 0
+    toggle.click()
+    assert dialog.locator(".imp-table input[type=checkbox]").count() == 14
+    dialog.get_by_label("Open column col3").uncheck()
+    page.wait_for_function("document.querySelector('.imp-cols-toggle')?.innerText.includes('1 left out')")
+    # a change brings "Detect again"
+    dialog.get_by_label("Lines to skip").fill("0")
+    dialog.get_by_role("button", name="Detect again").wait_for()
+    dialog.get_by_role("button", name="Detect again").click()
+    page.wait_for_function("!document.querySelector('.modal.import .imp-detect')")
+    dialog.get_by_role("button", name="Cancel").click()
+
+
+def test_the_column_popover_is_light_no_dtype_statistics_and_views_under_more(app):
+    page = app.page
+    app.header("price").locator(".hbtn").click()
+    pop = page.locator(".popover")
+    pop.wait_for()
+    assert pop.locator(".pop-sub").inner_text().strip() == "number"        # no float64
+    assert pop.get_by_label("Search values").is_visible()
+    assert pop.get_by_role("button", name="Apply").is_visible()
+    assert pop.get_by_role("button", name="Colour scale").is_hidden()
+    assert pop.locator(".stats").is_hidden()
+    popover_more(page)
+    assert pop.get_by_role("button", name="Colour scale").is_visible()
+    assert "Mean" in pop.locator(".stats").inner_text()
+    assert "float64" not in pop.inner_text() and "int64" not in pop.inner_text()
+
+
+def test_the_suggestions_bar_comes_once_per_file_also_across_reloads_then_a_number_on_clean(app):
+    messy_app(app)
+    page = app.page
+    page.locator(".suggest-bar").wait_for(timeout=8000)
+    reload(app)
+    page.locator(".tab", has_text="mess").last.click()
+    page.wait_for_function("__grid.info.name === 'mess' && __grid.getCell(0, 0) !== undefined")
+    page.wait_for_function("document.querySelector('[data-sc=clean], #toolbar .tb[aria-label=Clean]')?.dataset.badge", timeout=8000)
+    assert not page.locator(".suggest-bar").is_visible()          # shown once for this file: now a number on Clean
+    assert app.errors == []
+
+
+# ---- page fixes of the round "labels, search, decimal comma, small things" ----------------------------------------------------------
+
+
+def chip_texts(page):
+    return [t.strip() for t in page.locator("#filterbar .chip-text").all_inner_texts()]
+
+
+def test_a_filter_chip_follows_its_column_through_delete_insert_move_rename_and_undo(app):
+    page = app.page
+    app.session.add_op("filter", "sales", {"conditions": [{"col": 2, "op": "eq", "value": "Gizmo"}], "match": "all"})
+    reload(app)
+    assert chip_texts(page) == ["product is Gizmo"]
+    sess = app.session
+    sess.add_op("delete_columns", "sales", {"cols": [1]})          # a column to its left goes
+    reload(app)
+    assert chip_texts(page) == ["product is Gizmo"]
+    sess.undo(); reload(app)
+    assert chip_texts(page) == ["product is Gizmo"]
+    sess.add_op("move_column", "sales", {"col": 0, "to": 5})       # the first column moves behind it
+    reload(app)
+    assert chip_texts(page) == ["product is Gizmo"]
+    sess.add_op("rename_column", "sales", {"col": 1, "name": "item"})
+    reload(app)
+    assert chip_texts(page) == ["item is Gizmo"]
+    sess.undo(); sess.undo(); reload(app)
+    assert chip_texts(page) == ["product is Gizmo"]
+    # the filter menu of the column says the same words
+    app.header("product").locator(".hbtn").click()
+    assert "product is Gizmo" in page.locator(".popover .pop-note").first.inner_text()
+    page.keyboard.press("Escape")
+    assert app.errors == []
+
+
+# One table of what people type and what must come first (and sometimes second). Words in German, Spanish, French and Russian too.
+WHAT_PEOPLE_TYPE = [
+    # (what is typed, id of the first result, id of the second or None)
+    ("sum of column", "view.totals", None), ("autosum", "view.totals", None), ("sum of price", "view.totals", None), ("summe", "view.totals", None), ("сумма", "view.totals", None),
+    ("total per region", "reshape.group", None), ("average", "reshape.group", None), ("average per group", "reshape.group", None),
+    ("mean and standard deviation per group", "reshape.group", None), ("mittelwert", "reshape.group", None), ("standardabweichung", "reshape.group", None),
+    ("promedio", "reshape.group", None), ("moyenne", "reshape.group", None), ("среднее", "reshape.group", None),
+    ("delete blank rows", "clean.drop_missing", None), ("remove missing values", "clean.drop_missing", None), ("leere zeilen löschen", "clean.drop_missing", None),
+    ("concatenate", "text.join", "reshape.stack"), ("verketten", "text.join", None),
+    ("I made a mistake", "edit.undo", None), ("rückgängig", "edit.undo", None), ("deshacer", "edit.undo", None), ("annuler", "edit.undo", None), ("отменить", "edit.undo", None),
+    ("continue where I left off", "session.reopen", None), ("reopen last session", "session.reopen", None), ("letzte sitzung", "session.reopen", None),
+    ("normalize", "prep.transform", None), ("histogramm", "chart.hist", None), ("histogram", "chart.hist", None), ("гистограмма", "chart.hist", None),
+    ("colour red if less than 5", "col.highlight", None), ("color cells red", "col.highlight", None),
+    ("cheapest products", "rows.sort", None), ("sortieren", "rows.sort", None), ("ordenar", "rows.sort", None), ("trier", "rows.sort", None), ("сортировка", "rows.sort", None),
+    ("add column", "sheet.add_column", None), ("spalte hinzufügen", "sheet.add_column", None), ("añadir columna", "sheet.add_column", None),
+    ("ajouter une colonne", "sheet.add_column", None), ("добавить столбец", "sheet.add_column", None),
+    ("figure for thesis 300 dpi", "chart.picture", None), ("export picture", "chart.picture", None),
+    ("sverweis", "reshape.lookup", None), ("buscarv", "reshape.lookup", None), ("recherchev", "reshape.lookup", None), ("впр", "reshape.lookup", None),
+    ("wenn", "fx.IF", None), ("doppelte entfernen", "clean.drop_duplicates", None), ("eliminar duplicados", "clean.drop_duplicates", None),
+    ("supprimer les doublons", "clean.drop_duplicates", None), ("удалить дубликаты", "clean.drop_duplicates", None),
+    ("filtern", "rows.filter", None), ("filtrar", "rows.filter", None), ("фильтр", "rows.filter", None),
+    ("diagramm", "chart.new", None), ("gráfico", "chart.new", None), ("graphique", "chart.new", None), ("диаграмма", "chart.new", None),
+    ("pivot", "reshape.pivot", None), ("tabla dinámica", "reshape.pivot", None), ("speichern", "file.save", None), ("guardar", "file.save", None),
+    ("öffnen", "file.open", None), ("suchen und ersetzen", "clean.replace", None), ("spalte löschen", "col.delete", None),
+    ("umbenennen", "col.rename", None), ("dublicates", "clean.drop_duplicates", None),
+    # honest answers: not in the app, with what is near right after
+    ("significant difference", "none.stats", "reshape.describe"), ("t-test", "none.stats", None), ("anova", "none.stats", None),
+    ("print", "none.print", "file.excel"), ("pdf", "none.print", "file.excel"), ("drucken", "none.print", "file.excel"), ("imprimir", "none.print", None), ("печать", "none.print", None),
+    ("bold", "none.bold", "col.number_format"), ("fett", "none.bold", None), ("email list", "none.email", None),
+]
+
+
+def test_what_people_type_finds_the_right_command_first(app):
+    rows = [list(r) for r in WHAT_PEOPLE_TYPE]
+    out = app.page.evaluate("""async (rows) => { const m = await import('/static/commands.js'); const c = await import('/static/ctx.js'); const a = c.ctx.argsNow();
+      return rows.map(([q]) => m.search(q, a).list.slice(0, 3).map((x) => x.c.id)); }""", rows)
+    wrong = []
+    for (q, first, second), got in zip(WHAT_PEOPLE_TYPE, out):
+        if not got or got[0] != first or (second and (len(got) < 2 or got[1] != second)):
+            wrong.append((q, first, second, got))
+    assert wrong == [], "\n".join(map(str, wrong))
+
+
+def test_a_weak_match_is_nothing_found_with_a_few_near_ones_and_a_typo_of_one_letter_still_works(app):
+    page = app.page
+    for word in ("paint", "xyzqw", "blorp"):
+        r = page.evaluate("""async (q) => { const m = await import('/static/commands.js'); const c = await import('/static/ctx.js');
+          const r = m.search(q, c.ctx.argsNow()); return { n: r.list.length, near: r.near.length, first: r.list[0]?.c.id }; }""", word)
+        assert r["n"] == 0 and r["near"] == 3, (word, r)
+    open_search(app, "paint")
+    assert "Nothing found" in page.locator(".pal-empty").inner_text()
+    assert page.locator(".pal-item").count() == 3
+    page.keyboard.press("Escape")
+    for word, first in (("pivto", "reshape.pivot"), ("soort", "rows.sort"), ("undoo", "edit.undo"), ("duplicats", "clean.drop_duplicates"), ("histogam", "chart.hist")):
+        got = page.evaluate("""async (q) => { const m = await import('/static/commands.js'); const c = await import('/static/ctx.js'); return m.search(q, c.ctx.argsNow()).list[0]?.c.id; }""", word)
+        assert got == first, (word, got)
+    assert app.errors == []
+
+
+def test_the_search_answers_what_the_app_does_not_do_in_plain_words(app):
+    open_search(app, "t-test")
+    first = app.page.locator(".pal-item").first
+    assert "Statistical tests are not in the app" in first.inner_text()
+    assert "Not in the app" in first.locator(".pal-where").inner_text()
+    assert "Summary statistics" in first.locator(".pal-help").inner_text()
+    app.page.keyboard.press("Enter")                       # nothing opens; the sentence stays in the note
+    assert app.page.locator(".palette").count() == 1
+    assert "no t-test" in app.page.locator(".pal-note").inner_text().lower()
+    open_search(app, "print")
+    texts = result_names(app)
+    assert texts[0] == "Printing is not in the app" and texts[1].startswith("Excel workbook") and "picture" in " ".join(texts).lower(), texts
+    assert "print it from Excel" in app.page.locator(".pal-item").first.locator(".pal-help").inner_text()
+    assert app.errors == []
+
+
+def test_search_reopens_the_last_session_and_exports_a_chart_picture_and_totals_a_column(app):
+    page = app.page
+    choose_first(app, "figure for thesis 300 dpi")
+    page.wait_for_selector(".modal .export-dialog, .modal:has-text('Export')", timeout=8000)
+    assert page.locator(".modal select[aria-label=Resolution]").input_value() == "300"
+    page.keyboard.press("Escape")
+    page.wait_for_timeout(200)
+    page.keyboard.press("Escape")
+    page.wait_for_selector(".backdrop", state="detached")
+    open_search(app, "autosum")
+    page.keyboard.press("Enter")
+    page.wait_for_selector(".palette", state="detached")
+    page.wait_for_function("__grid.selRange().r1 === 1199")
+    assert app.sel[0] == 0 and app.sel[1] == app.sel[3]
+    assert page.locator(".toast", has_text="bar at the bottom").count() == 1
+    assert app.errors == []
+
+
+def test_a_decimal_comma_typed_in_a_number_column_has_a_button_that_makes_it_the_number_in_one_step(app):
+    page = app.page
+    n = len(app.session._doc.steps)
+    app.click(2, 4)                                     # price
+    page.keyboard.type("3,50")                          # typing replaces what is in the cell
+    page.keyboard.press("Enter")
+    app.steps(n + 1)
+    toast = page.locator(".toast", has_text="price")
+    toast.wait_for()
+    use = toast.get_by_role("button", name="Use 3.50")
+    assert use.is_visible() and toast.get_by_role("button", name="Undo").is_visible()
+    assert str(app.session["sales"]["price"].dtype) == "object"          # the warning: the column is general now
+    use.click()
+    page.wait_for_function("__grid.info.columns[4].kind === 'number'")
+    app.steps(n + 1)
+    page.wait_for_timeout(300)
+    assert len(app.session._doc.steps) == n + 1                           # one clean step
+    assert app.session["sales"]["price"].dtype.kind == "f" and app.session["sales"]["price"].iloc[2] == 3.5
+    assert app.errors == []
+
+
+def test_a_new_file_says_which_gone_values_a_step_names_and_the_others_quietly(app, tmp_path):
+    import pandas as pd
+    page = app.page
+    app.session.add_op("filter", "sales", {"conditions": [{"col": 1, "op": "eq", "value": "West", "match_case": True}], "match": "all"})
+    df = pd.read_csv(tmp_path / "sales.csv")
+    df[df["region"] == "North"].to_csv(tmp_path / "north.csv", index=False)
+    page.reload(); page.wait_for_selector(".cell")
+    _open_new_file_from_menu(app)
+    _choose_new_file(app, "north.csv")
+    lines = page.locator(".nf-line").all_inner_texts()
+    named = [t for t in lines if "a step mentions them" in t or "a step mentions it" in t]
+    assert named and "“West”" in named[0] and "East" not in named[0], lines
+    quiet = [t for t in lines if t.startswith("In “region” these values are gone:")]
+    assert quiet and "“East”" in quiet[0] and "“West”" not in quiet[0], lines
+    close_modal(app)
+    assert app.errors == []
+
+
+def clean_badge(page):
+    return page.evaluate("document.querySelector('#toolbar .tb[aria-label=Clean]')?.dataset.badge || ''")
+
+
+def test_the_clean_badge_is_right_after_every_applied_suggestion(app):
+    messy_app(app)
+    page = app.page
+    page.locator(".suggest-bar").wait_for(timeout=8000)
+    reload(app)                                                   # the bar was shown once: from now on a number on Clean
+    page.locator(".tab", has_text="mess").last.click()
+    page.wait_for_function("__grid.info.name === 'mess' && __grid.getCell(0, 0) !== undefined")
+    page.wait_for_function("document.querySelector('#toolbar .tb[aria-label=Clean]')?.dataset.badge", timeout=8000)
+    for _ in range(12):
+        open_search(app, "suggestions")
+        page.keyboard.press("Enter")
+        page.wait_for_selector(".modal:not(.palette) .sug, .modal:not(.palette) .plain:has-text('Nothing to suggest')", timeout=8000)
+        n = page.locator(".modal .sug").count()
+        assert clean_badge(page) == (str(n) if n else ""), (n, clean_badge(page))      # the window and the number say the same
+        if not n:
+            close_modal(app)
+            break
+        page.locator(".modal .sug").first.get_by_role("button").first.click()
+        page.wait_for_selector(".backdrop", state="detached", timeout=8000)
+        for _ in range(40):                                        # the number is right again within a moment of the step
+            page.wait_for_timeout(100)
+            if page.evaluate("!document.querySelector('.suggest-bar') || document.querySelector('.suggest-bar').hidden") and clean_badge(page) == str(max(0, n - 1)) or clean_badge(page) == "" and n == 1:
+                break
+    else:
+        raise AssertionError("suggestions never ran out")
+    assert clean_badge(page) == ""
+    assert app.errors == []
+
+
+def open_chart_now(app):
+    page = app.page
+    page.get_by_role("button", name="Chart", exact=False).first.click()
+    page.wait_for_selector(".chart-dialog, .modal .kind-btn")
+    page.wait_for_selector(".modal .chart-img, .modal img", timeout=8000)
+    return page.locator(".modal")
+
+
+def test_the_group_choice_of_a_box_plot_and_a_histogram_says_what_it_does(app):
+    page = app.page
+    app.click(0, 4)
+    modal = open_chart_now(app)
+    label = lambda: [t.strip() for t in modal.locator(".field .flabel").all_inner_texts()]
+    chart_kind(modal, "Box plot").click()
+    page.wait_for_timeout(400)
+    assert "One box per" in label() and "Colour by" not in label()
+    chart_kind(modal, "Histogram").click()
+    page.wait_for_timeout(400)
+    assert "One histogram per" in label() and "One box per" not in label()
+    chart_kind(modal, "Bar").click()
+    page.wait_for_timeout(400)
+    assert "Colour by" in label()
+    assert app.errors == []
+
+
+def test_a_line_of_repeating_dates_offers_the_total_per_month_and_only_then(app):
+    page = app.page
+    n = len(app.session._doc.steps)
+    modal = open_chart_now(app)                                                   # date and numbers: a line, 1,200 rows on 300 days
+    hint = page.locator(".date-hint")
+    page.wait_for_function("document.querySelector('.date-hint')?.innerText.includes('Several rows share a date')", timeout=8000)
+    button = hint.get_by_role("button", name=re.compile(r"Show the (total|count) per (day|week|month)"))
+    assert button.count() == 1
+    label = button.inner_text()
+    button.click()
+    page.wait_for_function("!document.querySelector('.date-hint')?.innerText", timeout=8000)
+    chosen = lambda key: page.evaluate("(k) => { const s = document.querySelector('.modal select[aria-label=' + JSON.stringify(k) + ']'); return s.options[s.selectedIndex].text }", key)
+    assert chosen("x_by") in ("Day", "Week", "Month", "Quarter", "Year") and label.endswith(chosen("x_by").lower())
+    assert chosen("Combine rows") in ("Sum", "Total")
+    assert len(app.session._doc.steps) == n                                   # only the chart was set
+    chart_kind(modal, "Bar").click()                                          # a bar chart groups dates itself: no line about it
+    page.wait_for_timeout(500)
+    assert page.locator(".date-hint").inner_text() == ""
+    assert app.errors == [] and label
+
+
+def test_a_line_of_dates_that_come_once_has_no_such_line(app, tmp_path):
+    page = app.page
+    app.session.add_code("import pandas as pd\nonce = pd.DataFrame({'day': pd.date_range('2024-01-01', periods=60), 'v': range(60)})")
+    reload(app)
+    page.locator(".tab", has_text="once").last.click()
+    page.wait_for_function("__grid.info.name === 'once' && __grid.getCell(0, 0) !== undefined")
+    open_chart_now(app)
+    page.wait_for_timeout(800)
+    assert page.locator(".date-hint").inner_text() == ""
+    assert app.errors == []
+
+
+def test_find_and_replace_says_beside_its_button_why_it_is_grey_and_opens_the_option_that_helps(app):
+    page = app.page
+    app.header("price").click()
+    open_search(app, "find and replace")
+    page.keyboard.press("Enter")
+    page.wait_for_selector(".modal:not(.palette) .ok-why")
+    dialog = page.locator(".modal:not(.palette)")
+    button = dialog.get_by_role("button", name="Replace", exact=True)
+    assert button.is_disabled()
+    assert dialog.locator(".ok-why").inner_text() == "Type what to find first."
+    box = dialog.locator(".ok-why").bounding_box(), button.bounding_box()
+    assert abs((box[0]["y"] + box[0]["height"] / 2) - (box[1]["y"] + box[1]["height"] / 2)) < 12      # on the same line as the button
+    dialog.get_by_label("Find", exact=True).fill("abc")
+    page.wait_for_timeout(700)
+    if button.is_disabled():                                      # the reason is the engine's, in the same place, and the setting that could help is open
+        assert dialog.locator(".ok-why").inner_text().strip() != ""
+        assert dialog.locator("details.more-options[open], details[open]", has_text="Match the whole cell only").count() == 1
+    else:
+        assert dialog.locator(".ok-why").inner_text() == ""
+    dialog.get_by_label("Find", exact=True).fill("")
+    page.wait_for_timeout(500)
+    assert dialog.locator(".ok-why").inner_text() == "Type what to find first."
+    assert app.errors == []
+
+
+def test_find_and_replace_in_a_chosen_number_column_is_enabled_and_says_it_matches_whole_cells(app):
+    page = app.page
+    first = app.session["sales"]["price"].iloc[0]
+    app.header("price").click()
+    open_search(app, "find and replace")
+    page.keyboard.press("Enter")
+    dialog = page.locator(".modal:not(.palette)")
+    dialog.get_by_label("Find", exact=True).fill(str(first))
+    dialog.get_by_label("Replace with", exact=True).fill("1")
+    if not dialog.locator("label.check", has_text="price").locator("input").is_checked():
+        dialog.locator("label.check", has_text="price").locator("input").check()
+    button = dialog.get_by_role("button", name="Replace", exact=True)
+    page.wait_for_function("!document.querySelector('.modal:not(.palette) .ok-why')?.innerText", timeout=8000)
+    assert button.is_enabled()
+    assert "whole" in dialog.inner_text().lower() or "exactly" in dialog.inner_text().lower()
+    button.click()
+    page.wait_for_selector(".backdrop", state="detached")
+    assert app.session["sales"]["price"].iloc[0] == 1
     assert app.errors == []

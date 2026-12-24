@@ -45,6 +45,11 @@ export async function mutation(name, body, opts = {}) {
       if (st.notice) {
         const acts = name === 'undo' || name === 'redo' ? [] : [{ label: 'Undo', run: () => mutation('undo', {}) }];
         // formula columns that were worked out again: the old values can be kept
+        // "3,50" typed in a number column: the engine offers the same edit with a point. One click = undo, then that edit: one step is left.
+        if (st.offer?.kind === 'decimal_comma' && name === 'op') {
+          const o = st.offer;
+          acts.unshift({ label: o.label, run: async () => { if (o.undo_first && !(await mutation('undo', {}))) return; await mutation('op', { op: o.op, sheet: o.sheet, params: o.params }); } });
+        }
         if (st.recalculated?.length) acts.unshift({ label: 'Keep the old values', run: () => mutation('keep_formula_values', {}) });
         toast.info(st.notice, st.recalculated?.length ? 14000 : 10000, acts);
       }

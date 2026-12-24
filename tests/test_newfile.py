@@ -87,6 +87,26 @@ def test_check_changes_nothing_and_a_replace_runs_all_steps_on_the_new_file(tmp_
     assert len(s.frames()["march"]) == len(was) and s.frames()["march"].equals(was)
 
 
+def test_running_on_a_new_file_with_a_new_sheet_name_is_one_undo(tmp_path):
+    s, march, old = _doc(tmp_path)
+    april, new = _month(tmp_path, "april.csv", 300, 2)
+    sid = s.state()["steps"][0]["id"]
+    was = s.frames()["march"].copy()
+    out = s.replace_source(sid, str(april), sheet_name="april")
+    assert [x["name"] for x in out["sheets"]] == ["april"] and "april" in s.frames() and "march" not in s.frames()
+    assert "april.csv" in s.script()
+    s.undo()   # the run and the rename are one action
+    assert list(s.frames()) == ["march"] and s.frames()["march"].equals(was) and "march.csv" in s.script()
+    s.redo()
+    assert list(s.frames()) == ["april"]
+    # a name that is taken is said, and the run still stands
+    s.undo()
+    s.add_op("new_sheet", None, {"name": "april", "rows": 2, "cols": 2})
+    sid = s.state()["steps"][0]["id"]
+    out = s.replace_source(sid, str(april), sheet_name="april")
+    assert "keeps the name march" in out["notice"] and "march" in s.frames()
+
+
 def test_renamed_columns_are_written_as_a_rename_and_the_steps_keep_working(tmp_path):
     s, march, old = _doc(tmp_path)
     may, new = _month(tmp_path, "may.csv", 150, 3, income="Income ($)")

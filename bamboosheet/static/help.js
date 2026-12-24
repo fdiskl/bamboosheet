@@ -289,6 +289,8 @@ export const HELP = {
   // ---- fields of the chart window (by their label) ---------------------------------------
   'chart:Combine rows by': { name: 'Combine rows by', text: 'When many rows share one label, they become one bar or point: their sum, average, count and so on. Choose "Nothing" to draw every row.', excel: 'The summary of a PivotChart' },
   'chart:Colour by': { name: 'Colour by', text: 'Draws one line or set of bars, in its own colour, for each value of this column, such as one line for each city.', excel: 'Legend Fields (a PivotChart)' },
+  'chart:One box per': { name: 'One box per', text: 'Draws one box, in its own colour, for each value of this column, such as one box for each city, so that the groups can be compared.', excel: 'Legend Fields (a PivotChart)' },
+  'chart:One histogram per': { name: 'One histogram per', text: 'Draws the shape of the values once for each value of this column, such as one for each city, in its own colour, on the same axis.', excel: 'Legend Fields (a PivotChart)' },
   'chart:Panels': { name: 'Panels', text: 'Draws several small charts side by side instead of one crowded chart. They can share the same axes so that they are easy to compare.' },
   'chart:Panels share': { name: 'Panels share', text: 'Whether the small charts use the same scale. The same scale makes them comparable; their own scale shows each one in detail.' },
   'chart:Make a panel for each value of': { name: 'Panels', text: 'A small chart is drawn for each different value of this column, such as one for each city.' },

@@ -366,7 +366,13 @@ def plain_drawn(c: "Chart") -> str:
         word = AGG_WORD.get(c.agg, c.agg.title())
         if c.agg == "count":
             return f"Count of {rows:,} rows in {groups:,} group{'s' if groups != 1 else ''}."
-        return f"{word} of {rows:,} rows in {groups:,} group{'s' if groups != 1 else ''}."
+        text = f"{word} of {rows:,} rows in {groups:,} group{'s' if groups != 1 else ''}."
+        if k != "pie" and len(ys) == 1 and c.group is None and not c.x_by and c.top is None:  # a group of blanks only has no number: a gap, said here
+            has = pd.Series(c.series(ys[0]).notna().to_numpy(), index=c.series(c.x).to_numpy()).groupby(level=0).any()
+            empty = [v.strftime('%Y-%m-%d') if isinstance(v, pd.Timestamp) else str(v) for v, ok in has.items() if not ok and pd.notna(v)]
+            if empty:
+                text += f" {len(empty):,} group{'s' if len(empty) != 1 else ''} with only blank values {'have' if len(empty) != 1 else 'has'} no number, so nothing is drawn for {'them' if len(empty) != 1 else 'it'}: {', '.join(empty[:5])}{' and more' if len(empty) > 5 else ''}."
+        return text
     if c.agg and c.x is None:
         return f"{AGG_WORD.get(c.agg, c.agg.title())} of {n:,} rows in {len(ys)} column{'s' if len(ys) != 1 else ''}."
     if not ys:
@@ -1197,7 +1203,7 @@ class Chart:
         if not self.skip_totals:
             one = len(names) + len(cols) == 1
             self.more.append(f"{upper(' and '.join(what))} look{'s' if one else ''} like {'a total' if one else 'totals'}, not one more value, "
-                             f"so {'it dwarfs' if one else 'they dwarf'} the others. {'It is' if one else 'They are'} drawn like the rest: set skip_totals to leave {'it' if one else 'them'} out.")
+                             f"so {'it dwarfs' if one else 'they dwarf'} the others. {'It is' if one else 'They are'} drawn like the rest. Tick \"Leave out a row or column that is a total\" to leave {'it' if one else 'them'} out.")
             return
         one = len(names) + len(cols) == 1
         self.more.append(f"{upper(' and '.join(what))} {'is' if one else 'are'} left out, because {'it looks like a total' if one else 'they look like totals'}.")
@@ -1205,12 +1211,12 @@ class Chart:
             self.ys = [i for i in self.ys if i not in cols]
             self.y2 = [i for i in self.y2 if i not in cols]
             if not self.ys:
-                raise OpError("The only value column left would be a total. Choose the columns to draw, or turn skip_totals off.")
+                raise OpError("The only value column left would be a total. Choose the columns to draw, or untick \"Leave out a row or column that is a total\".")
         if names:
             key = self.key(self.x)
             keep = ~self.series(self.x).isin(names)
             if not keep.any():
-                raise OpError("Every row is a total, so there is nothing left to draw. Turn skip_totals off.")
+                raise OpError("Every row is a total, so there is nothing left to draw. Untick \"Leave out a row or column that is a total\".")
             test = f"{self.s}[{key}] != {lit(names[0])}" if len(names) == 1 else f"~{self.s}[{key}].isin({lit(names)})"
             self.df = self.df[keep.to_numpy()]
             self.prelude = [*self.prelude, f"rows = {self.s}[{test}]"]
@@ -1242,7 +1248,7 @@ class Chart:
             raise OpError(f'"{chosen}" is not a summary I know. Use one of {", ".join(AGGS)}.')
         if chosen is None and self.agg == "sum" and all(INTENSIVE.search(self.name(i)) for i in self.y2):
             chosen = "mean"  # a temperature, a rate, a price... is not added up over the rows of a period
-            self.more.append(f"The right axis shows the average of {', '.join(self.name(i) for i in self.y2[:3])} (values like these are not added up); set agg_y2 to sum to add them.")
+            self.more.append(f"The right axis shows the average of {', '.join(self.name(i) for i in self.y2[:3])} (values like these are not added up).")
         self.agg_y2 = chosen or self.agg
 
     def check_rows(self) -> None:
@@ -2319,6 +2325,17 @@ def rotation_lines(c: Chart, auto: bool = False) -> list[str]:
     return [TILT] if auto else []
 
 
+def mixed_signs(c: Chart, t: Table) -> bool:
+    """Does a column of the table hold numbers above and below 0? Found by running its lines once; False when that fails."""
+    try:
+        ns = {"pd": pd, "np": np, c.src: c.df}
+        exec("\n".join(l for l in t.lines if not l.startswith(("err", "lo", "hi"))), ns)  # noqa: S102
+        values = np.asarray(pd.DataFrame(ns["data"]), dtype="float64")
+        return bool(((values > 0).any(axis=0) & (values < 0).any(axis=0)).any())
+    except Exception:
+        return False
+
+
 def drawn_extent(c: Chart, t: Table, stacked: bool, from_zero: bool) -> tuple[float, float] | None:
     """(lowest, highest) of the numbers the table draws, found by running its lines once. None when that fails."""
     try:
@@ -2481,7 +2498,11 @@ def category_chart(c: Chart) -> list[str]:
         args += [f"width={c.bar_width or 0.8:g}", "rot=0"]
         if stacked:
             args.append("stacked=True")
-    if k == "area" and n > 1:
+    if k == "area" and (stacked or n == 1) and mixed_signs(c, t):  # pandas refuses to stack numbers above and below 0
+        stacked = False
+        args.append("stacked=False")
+        c.more.append("The numbers are above and below 0, which cannot be stacked: the areas are drawn over each other instead of on top of each other.")
+    elif k == "area" and n > 1:
         args.append(f"stacked={stacked}")
     if k in ("line", "area"):
         if c.line_width:

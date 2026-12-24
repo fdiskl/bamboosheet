@@ -20,12 +20,25 @@ function dismiss(name, ids) {
   try { localStorage.setItem(KEY, JSON.stringify(all)); } catch { /* storage blocked: it comes back next time */ }
 }
 
+// A sheet typed by hand has blank rows by design (the room to type in); empty rows are only worth saying for a file.
+// The bar, the number on Clean and the window all use this list, so that they never disagree.
+const worthSaying = (name, list) => {
+  const fromFile = (ctx.state?.steps || []).some((st) => st.op === 'open' && st.sheet === name);
+  return (list || []).filter((x) => fromFile || x.id !== 'empty_rows');
+};
+
 const example = (e) => `“${e.from}” → ${e.to === '' ? '(empty)' : e.to}`;
 
-const barShown = new Set();   // the files whose bar has been shown: once is enough, after that a number on Clean
+// The files whose bar has been shown: once is enough, after that a number on Clean. Kept in the browser, so that a reload does not bring it back.
+const SHOWN_KEY = 'bamboosheet.barshown';
+const barShown = {
+  has: (k) => { try { return (JSON.parse(localStorage.getItem(SHOWN_KEY) || '[]') || []).includes(k); } catch { return false; } },
+  add: (k) => { try { const l = JSON.parse(localStorage.getItem(SHOWN_KEY) || '[]') || []; if (!l.includes(k)) localStorage.setItem(SHOWN_KEY, JSON.stringify([...l, k].slice(-200))); } catch { /* storage blocked: it comes back next time */ } },
+};
 let found = { sheet: null, rev: null, list: [] };   // the last answer, for the menu and the window
 
 export const suggestionCount = () => (found.sheet === ctx.sheetName ? found.list.length : 0);
+let repaint = () => {};   // set by initSuggestions: the bar and the number on Clean follow `found`
 
 // ---- the bar ----------------------------------------------------------------------------------------------------------
 
@@ -35,6 +48,7 @@ export function initSuggestions(bars) {
   let seq = 0;
 
   const badge = (n) => ctx.setBadge?.('clean', n);
+  repaint = () => paint();
   const hide = () => { bar.hidden = true; clear(bar); };
   const paint = () => {
     const list = found.sheet === ctx.sheetName ? found.list.filter((s) => !dismissedFor(found.sheet).includes(s.id)) : [];
@@ -55,14 +69,12 @@ export function initSuggestions(bars) {
   };
   const ask = async () => {
     const s = sheetInfo();
-    if (!s || !s.columns.length || !s.rows) { found = { sheet: null, rev: null, list: [] }; hide(); return; }
+    if (!s || !s.columns.length || !s.rows) { found = { sheet: null, rev: null, list: [] }; hide(); badge(0); return; }
     const my = ++seq;
     try {
       const r = await call('suggestions', { sheet: s.name });
       if (my !== seq || sheetInfo()?.name !== s.name) return;
-      // A sheet typed by hand has blank rows by design (the room to type in); empty rows are only worth saying for a file.
-      const fromFile = (ctx.state?.steps || []).some((st) => st.op === 'open' && st.sheet === s.name);
-      found = { sheet: s.name, rev: r.rev, list: (r.suggestions || []).filter((x) => fromFile || x.id !== 'empty_rows') };
+      found = { sheet: s.name, rev: r.rev, list: worthSaying(s.name, r.suggestions) };
     } catch { if (my === seq) found = { sheet: null, rev: null, list: [] }; }
     paint();
   };
@@ -70,7 +82,7 @@ export function initSuggestions(bars) {
   on('state', ({ state }) => {
     if (found.sheet === ctx.sheetName && found.rev === state.rev) { paint(); return; }
     // what was found for an older version no longer stands: not shown while the new look is being made
-    if (found.sheet !== ctx.sheetName || found.rev !== state.rev) hide();
+    if (found.sheet !== ctx.sheetName || found.rev !== state.rev) { hide(); if (found.sheet !== ctx.sheetName) badge(0); }   // another sheet: its number is not this one's
     later();
   });
 }
@@ -104,7 +116,10 @@ export async function openSuggestions() {
   box.append(h('div', { class: 'pv-hint', text: 'Looking at the columns…' }));
   try {
     const r = await call('suggestions', { sheet });
-    draw(r.suggestions || []);
+    const list = worthSaying(sheet, r.suggestions);
+    draw(list);
+    // what this window found is what the number on Clean must say too
+    if (sheet === ctx.sheetName && ctx.state?.rev === r.rev) { found = { sheet, rev: r.rev, list }; repaint(); }
   } catch (e) { clear(box); err.textContent = e.message; }
   m.body.querySelector('button')?.focus();
 }

@@ -16,9 +16,10 @@ import { openFormatDialog, setNumberFormat, QUICK } from './formats.js';
 import { buildList, hint } from './shortcuts.js';
 import { initBig, syncBig, fetchRows, guardRows, diskOnly, figureNote } from './big.js';
 import './tips.js';
+import { initSearch } from './search.js';
 import { tipsOn, setTipsOn } from './helptip.js';
 import { ValueBar } from './values.js';
-import { goToColumn } from './picker.js';
+import { goToColumn, popup as listPopup } from './picker.js';
 import { showMenu, closeMenu, openPopover, closePopover } from './menus.js';
 import { menuItems, byId as commandById, whyNot } from './commands.js';
 import { defineAppCommands } from './commands-def.js';
@@ -387,8 +388,8 @@ async function exportScript(format, mode) {
 const tb = {};
 function tbButton(key, label, iconName, onClick, extra = {}) {
   const plain = (extra.title || label).replace(/\s*\([^()]*\)$/, '');
-  const b = h('button', { class: 'tb' + (extra.menu ? ' menu-btn' : '') + (extra.split ? ' split' : '') + (extra.optLabel ? ' opt-label' : ''), type: 'button', title: extra.sc ? `${plain} (${hint(extra.sc)})` : extra.title || label, 'data-sc': extra.sc || null, 'data-tip-name': extra.tipName || null, 'data-help': extra.help || null, 'aria-label': label === '?' ? 'Help and shortcuts' : label, 'aria-haspopup': extra.menu ? 'menu' : null,
-    onClick: (e) => onClick(e, b) }, iconName ? icon(iconName, 14) : null, h('span', { class: 'tl', text: label }), extra.menu ? icon('chevron', 10) : null);
+  const b = h('button', { class: 'tb' + (extra.menu ? ' menu-btn' : '') + (extra.split ? ' split' : '') + (extra.optLabel ? ' opt-label' : ''), type: 'button', title: extra.sc ? `${plain} (${hint(extra.sc)})` : extra.title || label, 'data-sc': extra.sc || null, 'data-tip-name': extra.tipName || null, 'data-help': extra.help || null, 'aria-label': label, 'aria-haspopup': extra.menu ? 'menu' : null,
+    onClick: (e) => onClick(e, b) }, iconName ? icon(iconName, 14) : null, h('span', { class: 'tl', text: label }), extra.menu && !extra.bare ? icon('chevron', 10) : null);
   tb[key] = b;
   return b;
 }
@@ -434,19 +435,15 @@ function openCommandSearch() { openPalette({ args: argsNow }); }
     tbButton('search', 'Search', 'search', () => openCommandSearch(), { sc: 'search', title: 'Search for any command (Ctrl+K)', optLabel: true }),
     h('span', { class: 'tspacer' }),
     tbButton('export', 'Export code', 'code', cmdMenu('export'), { menu: true, optLabel: true }),
-    tbButton('theme', 'Theme', 'theme', cmdMenu('theme'), { menu: true, title: 'Theme', optLabel: true }),
-    tbButton('help', '?', null, cmdMenu('help'), { menu: true, sc: 'help', title: 'Help and shortcuts (?)', tipName: 'Help' }),
+    tbButton('help', 'More', 'dots', cmdMenu('more'), { menu: true, bare: true, sc: 'help', title: 'Theme, tips, shortcuts and view settings (?)', tipName: 'Help' }),
     tbButton('panel', 'Code', 'panel', () => togglePanel(), { title: 'Show or hide the code panel', optLabel: true }),
   );
-  for (const k of ['open', 'open_more', 'search', 'theme', 'help', 'panel']) tb[k].classList.add('keep-empty');  // all that a first screen needs
+  for (const k of ['open', 'open_more', 'search', 'help', 'panel']) tb[k].classList.add('keep-empty');  // all that a first screen needs
   tb.panel.setAttribute('aria-pressed', 'true');
   tb.help.classList.add('tb-help');
 })();
 
-function updateThemeTitle() {
-  const p = window.pandasTheme?.get() || 'system';
-  tb.theme.title = 'Theme: ' + (p === 'system' ? 'same as the system' : p);
-}
+function updateThemeTitle() {}
 updateThemeTitle();
 
 // ---- tabs and status ----------------------------------------------------------------------
@@ -455,6 +452,13 @@ function renderTabs() {
   const el = $('tabs');
   clear(el);
   const st = ctx.state;
+  if (st.sheets.length > 6) {   // many sheets: one list with a search box, next to the tabs
+    const all = h('button', { class: 'tab all', 'aria-haspopup': 'listbox', title: 'All sheets, with search', onClick: () => {
+      listPopup(all, st.sheets.map((s) => ({ value: s.name, label: s.name })), { aria: 'Search the sheets', placeholder: 'Find a sheet', current: ctx.sheetName,
+        pick: (it) => { setSheet(it.value); grid.focus(); }, onClose: () => all.focus() });
+    } }, `All sheets (${st.sheets.length})`, icon('chevron', 10));
+    el.append(all);
+  }
   for (const s of st.sheets) {
     const on = s.name === ctx.sheetName;
     const tab = h('button', { class: 'tab' + (on ? ' on' : ''), role: 'tab', 'aria-selected': on, text: s.name, title: s.name,
@@ -668,6 +672,7 @@ async function fillByExample(col = grid.sel.ac, pending) {
 const hintBar = h('div', { class: 'bar hint-bar', hidden: true });
 $('bars').append(hintBar);
 initSuggestions($('bars'));
+initSearch();
 const HINTED = 'bamboosheet.hinted';
 const hinted = () => { try { return new Set(JSON.parse(sessionStorage.getItem(HINTED) || '[]')); } catch { return new Set(); } };
 const markHinted = (name) => { try { sessionStorage.setItem(HINTED, JSON.stringify([...hinted(), name])); } catch { /* ignore */ } };
@@ -885,8 +890,10 @@ function setWrap(on, remember = true) {
   $('panel').classList.toggle('wrap', on);
   if (remember) try { localStorage.setItem('bamboosheet.wrap', on ? '1' : '0'); } catch { /* ignore */ }
 }
-const panelHead = h('div', { class: 'panel-head' }, h('span', { class: 'panel-title', text: 'Code' }), h('span', { class: 'tspacer' }), wrapBtn,
-  h('button', { class: 'tbtn', title: 'Hide the code panel', 'aria-label': 'Hide the code panel', onClick: () => togglePanel() }, icon('close', 12)));
+// A small menu for what is rarely changed. The panel is closed with the Code button, so there is no second close button here.
+const panelMenuBtn = h('button', { class: 'tbtn', title: 'Settings of the code panel', 'aria-label': 'Panel settings', 'aria-haspopup': 'menu',
+  onClick: () => showMenu([{ label: 'Wrap long lines', checkbox: true, checked: wrapBtn.getAttribute('aria-pressed') === 'true', action: () => setWrap(wrapBtn.getAttribute('aria-pressed') !== 'true') }], { anchor: panelMenuBtn }) }, icon('dots', 14));
+const panelHead = h('div', { class: 'panel-head' }, h('span', { class: 'panel-title', text: 'Code' }), h('span', { class: 'tspacer' }), panelMenuBtn);
 $('panel').prepend(panelHead);
 try { if (localStorage.getItem('bamboosheet.wrap') !== '0') setWrap(true, false); } catch { setWrap(true, false); }
 applyPanel();
@@ -955,7 +962,6 @@ window.addEventListener('unhandledrejection', (e) => toast.error('Unexpected err
 // ---- show types, busy line, shortcuts, drop a file ------------------------------------------
 
 const typesBtn = h('button', { class: 'sbtn', 'data-help': 'show_types', 'aria-pressed': 'false', title: 'Show the data type of each column', onClick: () => setTypes(typesBtn.getAttribute('aria-pressed') !== 'true') }, 'Show types');
-$('status').insertBefore(typesBtn, $('shape'));
 function setTypes(on) {
   typesBtn.setAttribute('aria-pressed', String(on));
   try { localStorage.setItem('bamboosheet.types', on ? '1' : '0'); } catch { /* ignore */ }
@@ -971,7 +977,6 @@ function toggleRowNumbers() {
   syncRowNums();
 }
 const rowBtn = h('button', { class: 'sbtn', 'data-help': 'row_numbers', title: 'Row numbers: switch between 1, 2, 3 and the pandas index', onClick: () => toggleRowNumbers() });
-$('status').insertBefore(rowBtn, $('shape'));
 let lastRowLabel = '';
 function syncRowNums() {
   let mode; try { mode = localStorage.getItem(ROWNUMS); } catch { /* ignore */ }

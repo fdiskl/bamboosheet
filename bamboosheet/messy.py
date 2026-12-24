@@ -195,18 +195,34 @@ def _whole(df: pd.DataFrame) -> dict:
     return copy.deepcopy(got)
 
 
+_COMMA = {"decimal": ",", "thousands": "."}  # 1.234,50
+
+
 def _total_row(df: pd.DataFrame):
-    """(row position, its label) when the last row is a total (a text such as "Total" or "Summe" in a text column and numbers beside
-    it), else None. A total laid under the data is counted in by sums, charts and filters: better out."""
+    """(row position, its label) when the last row that holds anything is a total: a text such as "Total" or "Summe" in one of its cells
+    and a number beside it (numbers written as text count, "1,234.50"). The other cells may be blank, as the footer of an export is;
+    rows that are completely empty after it are not looked at. A total laid under the data is counted in by sums, charts, filters,
+    groups and pivot tables: better out."""
     from .charts import TOTAL_NAME
 
     n = len(df)
     if n < 3 or not df.shape[1]:
         return None
-    row = df.iloc[-1]
-    label = next((v.strip().rstrip(":") for v in row if isinstance(v, str) and v.strip()), None)
-    numbers = sum(isinstance(v, (int, float, np.number)) and not isinstance(v, bool) and v == v for v in row)
-    return (n - 1, label) if label and numbers and TOTAL_NAME.fullmatch(label) else None
+    last = n - 1
+    tail = df.iloc[max(0, n - 20):]  # a few empty lines can end a file, not hundreds
+    filled = tail.notna().any(axis=1).to_numpy()
+    if not filled.any():
+        return None
+    last = n - len(tail) + int(np.flatnonzero(filled)[-1])
+    if last < 2:
+        return None
+    row = df.iloc[last]
+    label = next((v.strip().rstrip(":") for v in row if isinstance(v, str) and TOTAL_NAME.fullmatch(v.strip().rstrip(":"))), None)
+    if not label:
+        return None
+    numbers = sum((isinstance(v, (int, float, np.number)) and not isinstance(v, bool) and v == v)
+                  or (isinstance(v, str) and (parse_number(v) is not None or parse_number(v, _COMMA) is not None)) for v in row)
+    return (last, label) if numbers else None
 
 
 def suggest(df: pd.DataFrame, skip=()) -> list[dict]:
@@ -379,13 +395,13 @@ def _key(text: str) -> str:
 
 
 def _best(values: list, sure=None) -> str:
-    """The spelling to keep: the most common one, then one without stray spaces. For spellings that only differ in case and spaces the
-    shorter, then one that starts with a capital. When close spellings are joined (`sure`: the ones already written in more than one
-    way, such as Germany and germany) a tie goes to those, not to the lone typo Germny, and then to the longer (a typo more often
-    lacks a letter)."""
+    """The spelling to keep: the most common one. On a tie one without stray spaces, then one that starts with a capital (Schulz, not
+    schulz or SCHULZ), then the shorter. When close spellings are joined (`sure`: the ones already written in more than one way, such as
+    Germany and germany) a tie goes to those first, not to the lone typo Germny, and at the end to the longer (a typo more often lacks
+    a letter)."""
     joined = sure is not None
     return max(values, key=lambda vc: (vc[1], vc[0] in sure if joined else 0, vc[0] == " ".join(vc[0].split()),
-                                       len(vc[0]) if joined else -len(vc[0]), vc[0][:1].isupper() and not vc[0].isupper()))[0]
+                                       vc[0][:1].isupper() and not vc[0].isupper(), len(vc[0]) if joined else -len(vc[0])))[0]
 
 
 def _digits_only_differ(a: str, b: str) -> bool:
