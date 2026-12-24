@@ -156,6 +156,9 @@ def routes(s: Session) -> dict:
         "export_xlsx": lambda b: s.export_xlsx(*xlsx(b)),
         "export_xlsx_check": lambda b: s.export_xlsx_check(*xlsx(b)),
         "script": lambda b: s.export(_arg(b, "format", str, "py")),
+        "open_editor": lambda b: s.open_editor(),
+        "editor_check": lambda b: s.editor_check(),
+        "editor_reload": lambda b: s.editor_reload(),
         "save_script": lambda b: s.save_script(_arg(b, "path", str), _arg(b, "overwrite", bool, False), _arg(b, "with_data", bool, False)),
     }
 

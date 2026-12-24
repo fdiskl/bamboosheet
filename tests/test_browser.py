@@ -1283,6 +1283,31 @@ def test_save_script_offers_the_data_when_it_came_from_python(browser, tmp_path,
     session.close()
 
 
+def test_continue_in_code_editor_saves_the_script_and_says_where(app, tmp_path, monkeypatch):
+    from bamboosheet import editor
+    opened = []
+    monkeypatch.setattr(editor, "find", lambda: (["ed"], "Ed"))
+    monkeypatch.setattr(editor, "launch", lambda cmd, name, path: opened.append(path))
+    page = app.page
+    page.locator(".panel-head").get_by_role("button", name="Continue in code editor").click()
+    page.locator(".toast", has_text="opened it in Ed").wait_for()
+    assert opened == [tmp_path / "sales.py"] and opened[0].exists()
+    bar = page.locator("#editorbar")
+    text = opened[0].read_text()
+    opened[0].write_text(text + "\n# %% Twice\nsales['twice'] = sales['price'] * 2\n")
+    bar.get_by_role("button", name="Load changes").click()
+    page.wait_for_function("__grid.info.columns.some((c) => c.label === 'twice')")
+    bar.wait_for(state="hidden")
+    opened[0].write_text(text)
+    bar.get_by_role("button", name="Not now").click()
+    page.wait_for_timeout(2500)
+    assert bar.is_hidden()  # the same version is not offered again
+    monkeypatch.setattr(editor, "find", lambda: None)
+    page.get_by_role("button", name="Export code").click()
+    page.get_by_role("menuitem", name="Continue in code editor").click()
+    page.locator(".toast.error", has_text="No code editor was found").wait_for()
+
+
 def test_save_script_has_no_data_option_for_plain_files(app):
     page = app.page
     page.get_by_role("button", name="Export code").click()

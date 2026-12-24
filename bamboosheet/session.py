@@ -11,6 +11,7 @@ import functools
 import ctypes
 import hashlib
 import importlib
+import importlib.metadata
 import io
 import json
 import math
@@ -40,7 +41,7 @@ import numpy as np
 import pandas as pd
 
 from . import complete as completion
-from . import columns as columns_view, disk, grid, live, loaders, memory, reuse, same, xlsxbig
+from . import columns as columns_view, disk, editor, grid, live, loaders, memory, reuse, same, xlsxbig
 from .codegen import Generated, OpError, lit
 
 if int(pd.__version__.split(".")[0]) < 3:  # snapshots rely on copy-on-write
@@ -272,6 +273,32 @@ class Doc:
     def with_head(self, head: tuple) -> "Doc":
         """This document with a new head: what comes after the marker stays after it."""
         return self.moved(head + self.steps[self.at:], len(head))
+
+
+class _Edited(NamedTuple):
+    """The script this document belongs to: opened from it, or saved as it next to the data. It is the one the code editor gets."""
+    path: Path
+    data: bytes  # what is in the file, as far as we know; anything else was written by the person
+    doc: Doc  # the document it stands for
+    base: Doc | None = None  # the document last loaded from it: only what was built on that may be written over the file
+    keep: bool = False  # it holds text that is not part of the document (markdown cells, say): never written over
+
+
+def _loses_text(data: bytes, script: str) -> bool:
+    """Would writing `script` over a file that holds `data` drop a line of it? Line breaks, the settings of the view and the usual
+    imports do not count."""
+    def lines(text):
+        found = ("".join(x.split()) for x in text.splitlines())
+        return Counter(x for x in found if x and x != "#%%")
+    def own(text):  # without the settings lines this program writes; a comment that merely starts like one counts
+        return "\n".join(x for x in text.splitlines() if not (_VIEW_LINE.match(x.rstrip()) or _XROW_LINE.match(x.rstrip())))
+    usual = {"".join(x.split()) for x in _IMPORTS.values()}
+    return any(x not in usual for x in lines(own(data.decode("utf-8-sig", "replace"))) - lines(own(script)))
+
+
+def _digest(path: Path) -> bytes:
+    with open(path, "rb") as f:
+        return hashlib.file_digest(f, "sha1").digest()
 
 
 def _registry(steps) -> dict:
@@ -831,7 +858,7 @@ def _plain_label(label: str, tag: str) -> str:
 TYPED_OPS = frozenset({"set_cells", "fill_missing", "replace", "filter"})  # ops that read text the person typed: the locale of the file goes with them
 COUNTED_LABELS = frozenset({"compare", "tidy_names", "drop_missing"})  # ops whose label says how many (see Session._recounted)
 VIEW_LIMIT = 20_000  # characters of JSON per sheet
-_VIEW_LINE = re.compile(r"^# view (\w+) (.*)$")
+_VIEW_LINE = re.compile(r"^# view (\w+) ([{\[].*)$")  # the bracket: "# view the result" is the person's comment
 _XROW_LINE = re.compile(r"^# xrow (\w+) (\d+)$")
 _DROP = object()
 
@@ -1269,6 +1296,8 @@ class Session:
         self._guard = _Guard()
         self.autosave = autosave
         self.title = title
+        self._edited: _Edited | None = None
+        self._wrote: dict[Path, bytes] = {}  # data file written next to a script -> digest of what we put in it
         self.cwd = Path(cwd or os.getcwd()).resolve()
         self.rev = 0
         self.url = None
@@ -1572,14 +1601,16 @@ class Session:
     def _replay(self, steps: tuple) -> tuple[tuple, dict]:
         """Namespace after the steps, running only what is not in a snapshot. Raises naming the failing step."""
         keys = self._keys(steps)
-        i = len(steps)
+        # a script being loaded is run from its start, as `python script.py` would: its files and modules may have changed
+        i = 0 if self._loading else len(steps)
         while i and keys[i] not in self._snaps:
             i -= 1
         ns = self._snaps[keys[i]] if i else self._base
         if i:
             self._snaps.move_to_end(keys[i])
         done, reg = list(steps[:i]), _registry(steps[:i]) if i < len(steps) else {}
-        key, last = keys[i], self._last_runs() if i < len(steps) else {}
+        key, last = keys[i], self._last_runs() if i < len(steps) and not self._loading else {}
+        later: list = []  # snapshots that would replace ones of the document before: only kept when the whole script ran
         for j in range(i, len(steps)):
             step = steps[j]
             if self._exited and self._loading:  # the script said it was finished: keep the rest, switched off
@@ -1601,8 +1632,15 @@ class Session:
             live.extend(reg, step)
             done.append(step)
             key = self._keys((step,), key)[-1]  # by the code it has now: its recalculation lines may have changed
-            self._sure[key] = same.epoch
-            self._put(key, ns, pin=j == 0, cost=time.perf_counter() - began)
+            put = (key, ns, j == 0, time.perf_counter() - began)
+            if self._loading and key in self._snaps:
+                later.append(put)
+            else:
+                self._sure[key] = same.epoch
+                self._put(*put)
+        for put in later:
+            self._sure[put[0]] = same.epoch
+            self._put(*put)
         return tuple(done), ns
 
     def _replay_changed(self, steps: tuple, i: int, removed: bool = False, new_file: bool = False) -> tuple[tuple, dict]:
@@ -1669,8 +1707,9 @@ class Session:
         saves = tuple(replace(v, code=_follow_code(v.code, seq)) for v in new.saves)
         return replace(new, charts=tuple(chart(c) for c in new.charts), saves=saves)
 
-    def _commit(self, doc: Doc, ns: dict, select: str | None = None, notice: str | None = None) -> dict:
-        doc = self._follow_renames(self._doc, doc, ns)
+    def _commit(self, doc: Doc, ns: dict, select: str | None = None, notice: str | None = None, follow: bool = True) -> dict:
+        if follow:
+            doc = self._follow_renames(self._doc, doc, ns)
         gone = self._hist[self._pos + 1: self._pos + 1 + KEEP_SNAPSHOTS]
         if gone:  # the undone changes cannot be redone any more: free what was kept for them
             keep = {self._pin}.union(*(self._keys(d.steps) for d in (*self._hist[max(0, self._pos - 5): self._pos + 1], doc)))
@@ -3846,7 +3885,7 @@ class Session:
             if replace_doc:
                 self.title = p.name
                 self._forget_modules()
-                self._script, self._base = None, base
+                self._script, self._base, self._edited = None, base, None
             out = self._commit(doc.with_head(steps), ns, gens[0].select, _import_notice(report))
             out["ambiguous_dates"] = report.get("ambiguous_dates", [])
             return out
@@ -4307,11 +4346,13 @@ class Session:
                         sizes_gb=[est.columns[c] / gb for c in names], rows=est.rows,
                         estimate_gb=need / gb, free_gb=free / gb)
 
-    def load_script(self, path, folder: Path | None = None, origin: Path | bool | None = None, split: bool = False) -> dict:
-        """Replace the document with a script. Nothing changes if one of its steps fails."""
+    def load_script(self, path, folder: Path | None = None, origin: Path | bool | None = None, split: bool = False, reuse: Doc | None = None) -> dict:
+        """Replace the document with a script. Nothing changes if one of its steps fails. Steps and charts whose code is the same in
+        `reuse` stay what they are there, with their settings."""
         with self._lock:
             p = self._path(path)
             try:
+                data = p.read_bytes()
                 text = p.read_text(encoding="utf-8-sig")
             except (OSError, UnicodeDecodeError) as e:
                 raise OpError(f"Cannot read {p.name}: {e.strerror if isinstance(e, OSError) else 'it is not UTF-8 text'}.") from None
@@ -4334,7 +4375,17 @@ class Session:
             self._base, self._mods_before, self._grab, self._exited = _new_ns(self._script), set(sys.modules), [], False
             self._loading = True
             try:
-                steps, ns = self._replay(tuple(Step(self._id(), label, code, off=k in offs) for k, (label, code) in enumerate(steps)))
+                known = list(reuse.steps) if reuse else []
+                new = []
+                for k, (label, code) in enumerate(steps):
+                    was_step = next((s for s in known if _clean(s.code) == code), None)
+                    if was_step:
+                        known.remove(was_step)
+                        same_label = _one_line(_plain_label(was_step.label, "[off] " if was_step.off else "")) == label
+                        new.append(replace(was_step, off=k in offs, label=was_step.label if same_label else label))
+                    else:
+                        new.append(Step(self._id(), label, code, off=k in offs))
+                steps, ns = self._replay(tuple(new))
             except BaseException:
                 self._forget_modules()
                 self.cwd, (self._script, self._base, self._mods_before, self._grab) = old, was
@@ -4344,7 +4395,11 @@ class Session:
             exited, self._exited = self._exited, False
             drawn, self._grab = self._grab, None
             figures = self._figure_charts(drawn)
-            doc = Doc(steps, tuple(Chart(self._id(), label, code) for label, code in charts) + figures, tuple(Save(*s) for s in saves))
+            drawn_before = {_clean(c.code): c for c in reuse.charts} if reuse else {}
+            pictures = tuple(drawn_before.pop(code, None) or Chart(self._id(), label, code) for label, code in charts)
+            doc = Doc(steps, pictures + figures, tuple(Save(*s) for s in saves))
+            self._edited = None
+            own = reuse is not None or (folder is None and origin is None and p.suffix.lower() == ".py")  # not a copy of the script
             self.title = p.name
             self._saved = doc
             self._views = {k: v for k, v in views.items() if k in _frames(ns)}
@@ -4355,7 +4410,10 @@ class Session:
                           "its table and keep it in a variable at the end of the script, for example df = main().")
             if exited:
                 notice = "The script ended with exit(), so the steps after that point were not run. They are kept, switched off."
-            return self._commit(doc, ns, next(iter(_frames(ns)), None), notice)
+            out = self._commit(doc, ns, next(iter(_frames(ns)), None), notice, follow=reuse is None)
+            if own:  # saved again while it was loading: the next editor_check sees it
+                self._edited = _Edited(p, data, self._doc, self._doc, _loses_text(data, self.script()))
+            return out
 
     def _recalculated(self) -> dict:
         """After a recovery of a document that had steps after its marker: their recalculation lines may lack formulas that
@@ -4821,21 +4879,106 @@ class Session:
             raise OpError("Export as py or ipynb.")
         return {"text": self.script(folder=folder, loads=loads), "filename": f"{stem}.py"}
 
-    def save_script(self, path: str, overwrite: bool = False, with_data: bool = False) -> dict:
+    def save_script(self, path: str, overwrite: bool = False, with_data: bool = False, keep_data: bool = False) -> dict:
         """Write the script. With `with_data`, the frames passed in from Python are saved next to it (parquet, or pickle for
-        what parquet cannot hold) and loaded by their cell, so the script runs on its own."""
+        what parquet cannot hold) and loaded by their cell, so the script runs on its own. `keep_data`: with `overwrite`, still
+        refuse to replace a data file that is not as we wrote it."""
         with self._lock:
             p = self._path(path)
             if p.is_dir() or not p.parent.is_dir():
                 raise OpError(f"{p.name} is a folder." if p.is_dir() else f"The folder {p.parent} does not exist.")
             if p.exists() and not overwrite:
                 raise Exists(f"{p.name} already exists.")
-            loads, files = ({}, []) if not with_data else self._data_files(p, overwrite)
+            loads, files = ({}, []) if not with_data else self._data_files(p, overwrite, keep_data)
             text = self.export("ipynb" if p.suffix.lower() == ".ipynb" else "py", p.parent, loads)["text"]
             p.write_text(text, encoding="utf-8", newline="\n")  # \n on every system
             self._saved = self._doc
+            if p.suffix.lower() == ".py" and p.parent.resolve() == self.cwd:  # elsewhere its paths are not the ones of the document
+                was = self._edited
+                self._edited = _Edited(p, text.encode(), self._doc, was.base if was and was.path == p else None)
             note = self._relative_names(p)
             return {"path": str(p), **({"data": [str(f) for f in files]} if with_data else {}), **({"notice": note} if note else {})}
+
+    def _save_for_editor(self) -> dict:
+        """Write the script next to the data, never over a file that is not ours or that was changed since we wrote it."""
+        title = Path(self.title).stem
+        if title == "bamboosheet":  # no name of its own: the first file that was opened gives one
+            title = next((Path(paths[0][1]).stem for s in self._doc.steps if s.info and (paths := s.info.paths)), "analysis")
+        stem = re.sub(r"[^\w-]+", "_", title).strip("_") or "analysis"
+        if stem.lower() in sys.stdlib_module_names or stem.lower() in importlib.metadata.packages_distributions():
+            stem += "_analysis"  # a pandas.py or statistics.py next to a script breaks the imports of the script
+        old, data = self._edited, self._as_edited()
+        kept, n = old.path.name if old and data is not None else None, 1
+        if old and data is not None:
+            if _signature(old.doc) == _signature(self._doc):
+                return {"path": str(old.path)}  # nothing new here: the file stays as it is, also with changes that were not loaded yet
+            if data == old.data and not old.keep and (old.base is None or any(d is old.base for d in self._hist[: self._pos + 1])):
+                try:
+                    return self.save_script(str(old.path), overwrite=True, with_data=True, keep_data=True)
+                except Exists as e:  # a data file was changed, or is the person's own: all goes under a new name
+                    kept = e.file
+        same = None if any(s.id in self._inputs for s in self._doc.steps) else self.export("py", self.cwd)["text"].encode()
+        while True:
+            p = self.cwd / f"{stem}{'' if n == 1 else f'_{n}'}.py"
+            if p.is_dir() or (p.is_file() and not os.access(p, os.R_OK)):  # taken, and not to be looked into
+                kept, n = kept or p.name, n + 1
+                continue
+            if same and p.is_file() and p.read_bytes() == same:  # saved from the same work before, in another session
+                self._edited = _Edited(p, same, self._doc)
+                return {"path": str(p)}
+            try:
+                return {**self.save_script(str(p), with_data=True), **({"kept": kept} if kept else {})}
+            except Exists:
+                kept, n = kept or p.name, n + 1
+
+    def open_editor(self) -> dict:
+        """Save the script next to the data and open it in a code editor. The script is kept when no editor can be opened."""
+        with self._lock:
+            try:
+                out = self._save_for_editor()
+            except OSError as e:
+                raise OpError(f"The script could not be saved in {self.cwd}: {e.strerror or e}.") from None
+            p = Path(out["path"])
+        name = problem = None
+        try:
+            found = editor.find()
+            if found:
+                editor.launch(*found, p)
+                name = found[1]
+            else:
+                problem = "No code editor was found. Open the file yourself, or set BAMBOOSHEET_EDITOR to the command of your editor."
+        except OpError as e:
+            problem = str(e)
+        return {**out, "editor": name, "problem": problem}
+
+    def _as_edited(self) -> bytes | None:
+        """What is in the script of the code editor now; None when it cannot be read (an editor may replace the file as it saves)."""
+        try:
+            return self._edited.path.read_bytes() if self._edited else None
+        except OSError:
+            return None
+
+    def editor_check(self) -> dict:
+        """Was the script changed in the code editor? Asked often, so it does not wait for a step that is running."""
+        old, data = self._edited, self._as_edited()
+        if old is None:
+            return {"name": None, "changed": False}
+        if data is None or data == old.data or not data.strip():  # empty: most likely in the middle of being saved
+            return {"name": old.path.name, "changed": False}
+        return {"name": old.path.name, "changed": True, "version": hashlib.sha1(data).hexdigest(),
+                "newer": _signature(old.doc) != _signature(self._doc)}  # steps were changed here too: loading replaces them
+
+    def editor_reload(self) -> dict:
+        """Load the script as it was saved in the code editor. One undo brings back the document from before."""
+        with self._lock:
+            old, data = self._edited, self._as_edited()
+            if old is None:
+                raise OpError("No script is open in a code editor.")
+            if data is None:
+                raise OpError(f"Cannot read {old.path.name}.")
+            if not data.strip():
+                raise OpError(f"{old.path.name} is empty, so nothing was loaded.")
+            return self.load_script(old.path, reuse=self._doc)
 
     def _relative_names(self, p: Path) -> str | None:
         """A sentence when hand-written code reads or writes files by relative name and the script now lives in another folder."""
@@ -4882,8 +5025,9 @@ class Session:
         except (AssertionError, TypeError, ValueError):
             return False
 
-    def _data_files(self, script: Path, overwrite: bool) -> tuple[dict, list]:
-        """Write the data passed in from Python. Returns (step id -> code that loads its frames, files written)."""
+    def _data_files(self, script: Path, overwrite: bool, keep_data: bool = False) -> tuple[dict, list]:
+        """Write the data passed in from Python. Returns (step id -> code that loads its frames, files written). All are made
+        under other names first, so a frame that cannot be saved leaves the files there were."""
         todo, taken = [], set()
         for s in self._doc.steps:
             for name, df in self._inputs.get(s.id, {}).items():
@@ -4895,23 +5039,41 @@ class Session:
                     if (script.parent / (stem + ext)).exists() and not overwrite:
                         raise Exists(f"{stem + ext} already exists.")
                 todo.append((s.id, name, df, script.parent / stem))
-        loads, written = {}, []
-        for sid, name, df, base in todo:
-            try:
-                target = base.with_name(base.name + ".parquet")
+        made, loads, written = [], {}, []  # made: (step id, name, file under another name, file)
+        try:
+            for sid, name, df, base in todo:
+                tmp = base.with_name(f".{base.name}.{os.getpid()}.parquet")
                 try:
-                    df.to_parquet(target)
-                    if not self._same_frame(df, pd.read_parquet(target)):
-                        raise ValueError("parquet changes the data")
-                except Exception:  # complex numbers, mixed kinds, Arrow lists, other dtypes: parquet cannot keep them exactly
-                    target.unlink(missing_ok=True)
-                    target = base.with_name(base.name + ".pkl")
-                    df.to_pickle(target)
-            except Exception as e:
-                for f in written:
-                    f.unlink(missing_ok=True)
-                raise OpError(f"Could not save the data of {name}: {e}") from None
-            written.append(target)
-            shown = loaders.shown(target, self.cwd) if script.parent.resolve() == self.cwd.resolve() else str(target)
-            loads.setdefault(sid, []).append(f"{name} = pd.read_{"pickle" if target.suffix == ".pkl" else "parquet"}({lit(shown)})")
+                    try:
+                        df.to_parquet(tmp)
+                        if not self._same_frame(df, pd.read_parquet(tmp)):
+                            raise ValueError("parquet changes the data")
+                        made.append((sid, name, tmp, base.with_name(base.name + ".parquet")))
+                    except Exception:  # complex numbers, mixed kinds, Arrow lists, other dtypes: parquet cannot keep them exactly
+                        tmp.unlink(missing_ok=True)
+                        tmp = tmp.with_suffix(".pkl")
+                        made.append((sid, name, tmp, base.with_name(base.name + ".pkl")))
+                        df.to_pickle(tmp)
+                except Exception as e:
+                    raise OpError(f"Could not save the data of {name}: {e}") from None
+            for _, _, tmp, target in made:
+                if keep_data and target.exists() and not (target.is_file() and os.access(target, os.R_OK)
+                                                           and _digest(target) in (self._wrote.get(target), _digest(tmp))):
+                    e = Exists(f"{target.name} was changed, so it was not written over.")
+                    e.file = target.name
+                    raise e
+            for sid, name, tmp, target in made:
+                try:
+                    digest = _digest(tmp)
+                    if not target.exists() or _digest(target) != digest:
+                        os.replace(tmp, target.resolve() if target.is_symlink() else target)
+                except OSError as e:
+                    raise OpError(f"Could not save the data of {name}: {e.strerror or e}") from None
+                self._wrote[target] = digest
+                written.append(target)
+                shown = loaders.shown(target, self.cwd) if script.parent.resolve() == self.cwd.resolve() else str(target)
+                loads.setdefault(sid, []).append(f"{name} = pd.read_{"pickle" if target.suffix == ".pkl" else "parquet"}({lit(shown)})")
+        finally:
+            for _, _, tmp, _ in made:
+                tmp.unlink(missing_ok=True)
         return {k: "\n".join(v) for k, v in loads.items()}, written

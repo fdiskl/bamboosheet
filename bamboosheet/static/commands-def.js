@@ -137,6 +137,8 @@ export function defineAppCommands(d) {
 
   // ---- Export code, Theme, Help ------------------------------------------------------------------------------
   define([
+    { id: 'code.editor', menu: 'export', name: 'Continue in code editor', run: () => d.openInEditor(), about: 'Saves all steps as a Python script next to your data and opens it in your code editor.',
+      words: 'continue in code editor, open in editor, vs code, vscode, cursor, zed, pycharm, sublime, ide, edit script' },
     { id: 'code.py', menu: 'export', name: 'Download script (.py)', run: () => d.exportScript('py', 'download'), about: 'Downloads all steps as a Python script you can run again.',
       words: 'download script, python script, py file, export code, save code, macro to steps, code, pandas code, script' },
     { id: 'code.ipynb', menu: 'export', name: 'Download notebook (.ipynb)', run: () => d.exportScript('ipynb', 'download'), about: 'Downloads all steps as a Jupyter notebook.',

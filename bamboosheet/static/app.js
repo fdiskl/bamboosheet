@@ -383,6 +383,60 @@ async function exportScript(format, mode) {
   } catch (e) { toast.error(e.message); }
 }
 
+let openingEditor = false;
+async function openInEditor() {
+  if (openingEditor) return;
+  openingEditor = true;
+  editorBtn.disabled = true;
+  try {
+    const r = await mutation('open_editor', {});
+    if (!r) return;
+    const saved = `${r.kept ? `${r.kept} has changes of your own, so it was not changed. ` : ''}Saved ${r.path}` + (r.data?.length ? ` and ${r.data.length} data file${r.data.length === 1 ? '' : 's'}` : '');
+    if (r.problem) toast.error(`${'data' in r ? saved : `The script is ${r.path}`}. ${r.problem}`);
+    else toast.info(`${'data' in r ? `${saved} and opened it` : `Opened ${r.path}`} in ${r.editor}. When you save changes there, you can load them here.`, 8000);
+    watchEditor(true);
+  } finally { openingEditor = false; editorBtn.disabled = !hasSheets(); }
+}
+
+// The script is looked at while the page is visible; a change is offered, never loaded by itself.
+const editorBar = $('editorbar');
+let editorTimer = null, editorSkipped = null, editorAsking = false, editorLoading = false;
+function watchEditor(on) {
+  clearInterval(editorTimer);
+  editorTimer = on ? setInterval(checkEditor, 2000) : null;
+}
+async function checkEditor() {
+  if (editorAsking || editorLoading || document.hidden) return;
+  editorAsking = true;
+  try {
+    const r = await call('editor_check');
+    if (editorLoading) return;
+    if (!r.name) watchEditor(false); else if (!editorTimer) watchEditor(true);
+    renderEditorBar(r);
+  } catch { /* the next call the person makes says what is wrong */ } finally { editorAsking = false; }
+}
+function renderEditorBar(r) {
+  const key = r.changed && r.version !== editorSkipped ? r.version + r.newer : '';
+  if (editorBar.dataset.key === key) return;  // the buttons keep the focus
+  editorBar.dataset.key = key;
+  clear(editorBar);
+  editorBar.hidden = !key;
+  if (!key) return;
+  editorBar.append(h('span', { class: 'stale-text', text: `${r.name} was changed in the code editor.` + (r.newer ? ' Loading it replaces the changes you made here since. Undo brings them back.' : '') }),
+    h('button', { class: 'btn small', type: 'button', onClick: async (e) => {
+      const b = e.currentTarget;
+      b.disabled = editorLoading = true;
+      try {
+        const st = await mutation('editor_reload', {});
+        if (st) { renderEditorBar({ changed: false }); if (!st.notice) toast.info(`Loaded the changes from ${r.name}`); }
+      } finally { b.disabled = editorLoading = false; }
+    } }, icon('refresh', 12), ' Load changes'),
+    h('button', { class: 'link', type: 'button', onClick: () => { editorSkipped = r.version; renderEditorBar({ changed: false }); grid.focus(); } }, 'Not now'));
+}
+document.addEventListener('visibilitychange', () => { if (editorTimer) checkEditor(); });
+window.addEventListener('focus', () => { if (editorTimer) checkEditor(); });
+checkEditor();  // the page may be loaded again while a script is open
+
 // ---- toolbar ------------------------------------------------------------------------------
 
 const tb = {};
@@ -524,6 +578,7 @@ on('state', ({ state, sheetChanged, fromMutation }) => {
   renderBars();
   tb.undo.disabled = !state.can_undo; tb.redo.disabled = !state.can_redo;
   for (const k of ['save', 'sort', 'filter', 'clean', 'reshape', 'export']) tb[k].disabled = !any;
+  editorBtn.disabled = !any || openingEditor;
   tb.chart.disabled = !any || !s?.columns.length;
   $('shape').textContent = s ? `${fmtInt(s.rows)} rows × ${fmtInt(s.columns.length)} columns` : '';
   $('shape').disabled = !s || !s.columns.length;
@@ -895,7 +950,8 @@ function setWrap(on, remember = true) {
 // A small menu for what is rarely changed. The panel is closed with the Code button, so there is no second close button here.
 const panelMenuBtn = h('button', { class: 'tbtn', title: 'Settings of the code panel', 'aria-label': 'Panel settings', 'aria-haspopup': 'menu',
   onClick: () => showMenu([{ label: 'Wrap long lines', checkbox: true, checked: wrapBtn.getAttribute('aria-pressed') === 'true', action: () => setWrap(wrapBtn.getAttribute('aria-pressed') !== 'true') }], { anchor: panelMenuBtn }) }, icon('dots', 14));
-const panelHead = h('div', { class: 'panel-head' }, h('span', { class: 'panel-title', text: 'Code' }), h('span', { class: 'tspacer' }), panelMenuBtn);
+const editorBtn = h('button', { class: 'tbtn txt to-editor', type: 'button', title: 'Save the script next to your data and open it in your code editor', onClick: () => openInEditor() }, 'Continue in code editor');
+const panelHead = h('div', { class: 'panel-head' }, h('span', { class: 'panel-title', text: 'Code' }), h('span', { class: 'tspacer' }), editorBtn, panelMenuBtn);
 $('panel').prepend(panelHead);
 try { if (localStorage.getItem('bamboosheet.wrap') !== '0') setWrap(true, false); } catch { setWrap(true, false); }
 applyPanel();
@@ -1041,7 +1097,7 @@ function atEndFirst(what, action) {
 defineAppCommands({
   ctx, grid, info, openOpDialog, runOp, mutation, call, toast,
   openFileDialog, saveDialog, atEndFirst, openChartDialog, openSuggestions, suggestionCount, mergeSimilar, fillByExample, showColumns,
-  openOverview, exportScript, shortcutsDialog, openPopover, openFormatDialog, openHighlightDialog, setNumberFormat, copyRemote, clearRange, fillDown,
+  openOverview, exportScript, openInEditor, shortcutsDialog, openPopover, openFormatDialog, openHighlightDialog, setNumberFormat, copyRemote, clearRange, fillDown,
   showFullValue, markXRow, wideSheet, confirmDialog, pasteAsSheet, openFind, goToColumnDialog, notebook, togglePanel, openImportDialog,
   panelHidden: () => $('app').classList.contains('panel-hidden'),
   openPalette: openCommandSearch,
