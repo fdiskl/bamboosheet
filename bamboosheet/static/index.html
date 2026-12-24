@@ -1,0 +1,42 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="token" content="{{TOKEN}}">
+<meta name="color-scheme" content="light dark">
+<meta name="theme-color" content="#f3f2f8">
+<script src="/static/theme.js"></script>
+<title>BambooSheet</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns=%27http://www.w3.org/2000/svg%27 viewBox=%270 0 64 64%27%3E%3Crect width=%2764%27 height=%2764%27 rx=%2714%27 fill=%27%2314532d%27/%3E%3Cg fill=%27%23d9f7c4%27%3E%3Crect x=%2711%27 y=%2738%27 width=%2711%27 height=%279%27 rx=%273.5%27/%3E%3Crect x=%2711%27 y=%2749.500%27 width=%2711%27 height=%276%27 rx=%273%27/%3E%3Crect x=%2726.500%27 y=%2727%27 width=%2711%27 height=%2712%27 rx=%273.5%27/%3E%3Crect x=%2726.500%27 y=%2741%27 width=%2711%27 height=%2714.500%27 rx=%273.500%27/%3E%3Crect x=%2742%27 y=%2716%27 width=%2711%27 height=%2710%27 rx=%273.5%27/%3E%3Crect x=%2742%27 y=%2728%27 width=%2711%27 height=%2710%27 rx=%273.5%27/%3E%3Crect x=%2742%27 y=%2740%27 width=%2711%27 height=%2715.500%27 rx=%273.5%27/%3E%3C/g%3E%3Cpath d=%27M6 48C16 20 38 8 58 8C54 30 34 46 6 48Z%27 fill=%27%234ade80%27 stroke=%27%2314532d%27 stroke-width=%273%27 stroke-linejoin=%27round%27/%3E%3C/svg%3E">
+<link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+<div id="app">
+  <header id="toolbar" role="toolbar" aria-label="Actions"></header>
+  <div id="fbar" class="fbar"></div>
+  <div id="vbar" class="vbar" role="group" aria-label="Single cells" hidden></div>
+  <main id="main">
+    <section id="gridwrap" aria-label="Sheet">
+      <div id="bars">
+        <div id="findbar" class="bar" hidden></div>
+        <div id="filterbar" class="bar" hidden></div>
+        <div id="stalebar" class="bar" hidden></div>
+      </div>
+      <div id="gridbox">
+        <div id="grid"></div>
+        <div id="empty" hidden></div>
+      </div>
+    </section>
+    <div id="split" role="separator" aria-orientation="vertical" aria-label="Resize the code panel" tabindex="0"></div>
+    <aside id="panel" aria-label="Code"></aside>
+  </main>
+  <footer id="status">
+    <div id="tabs" role="tablist" aria-label="Sheets"></div>
+    <div id="stats" aria-live="polite"></div>
+    <button type="button" id="shape" title="Show the columns as a table"></button>
+  </footer>
+</div>
+<script type="module" src="/static/app.js"></script>
+</body>
+</html>

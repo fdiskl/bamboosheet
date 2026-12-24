@@ -1,0 +1,50 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "bamboosheet"
+version = "0.1.0"
+description = "A spreadsheet for people for whom Excel is too limited and pandas too scary: every click is written down as pandas code."
+readme = "README.md"
+requires-python = ">=3.11"
+license = "MIT"
+license-files = ["LICENSE"]
+authors = [{ name = "fdiskl" }]
+keywords = ["pandas", "spreadsheet", "dataframe", "data cleaning", "charts", "excel", "csv"]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Environment :: Web Environment",
+    "Intended Audience :: Science/Research",
+    "Operating System :: OS Independent",
+    "Programming Language :: Python :: 3",
+    "Topic :: Office/Business :: Financial :: Spreadsheet",
+    "Topic :: Scientific/Engineering :: Information Analysis",
+    "Topic :: Scientific/Engineering :: Visualization",
+]
+dependencies = [
+    "pandas>=3.0",
+    "numpy",
+    "matplotlib",
+    "openpyxl",
+    "pyarrow",
+]
+
+[project.optional-dependencies]
+dev = ["pytest", "playwright"]
+
+[project.urls]
+Homepage = "https://github.com/fdiskl/bamboosheet"
+Issues = "https://github.com/fdiskl/bamboosheet/issues"
+
+[project.scripts]
+bamboosheet = "bamboosheet.__main__:main"
+
+[tool.setuptools.packages.find]
+include = ["bamboosheet*"]
+
+[tool.setuptools.package-data]
+bamboosheet = ["static/*", "static/**/*", "data/*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
