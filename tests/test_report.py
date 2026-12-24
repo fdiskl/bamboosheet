@@ -347,21 +347,15 @@ def test_native_charts_have_the_drawn_numbers(tmp_path):
     assert type(ws._charts[4]).__name__ == "ScatterChart" and len(ws._charts[4].series[0].yVal.numRef.f) > 0  # dates on a number axis
     assert type(ws._charts[5]).__name__ == "ScatterChart" and len(ws._charts[5].series) == 4
     assert type(ws._charts[6]).__name__ == "PieChart"
-    pie_values = [c.value for c in data["B"] if isinstance(c.value, (int, float))]
-    assert any(abs(v - sums.iloc[0]) < 1e-6 for v in pie_values)
-
-
-def test_title_axis_names_and_colours_follow_the_drawn_chart(tmp_path):
-    s = sales_session(tmp_path)
-    s.add_chart({"kind": "bar", "sheet": "sales", "x": 1, "y": [4, 5]})
-    s.export_xlsx("out.xlsx")
-    ch = book(tmp_path / "out.xlsx")["Charts"]._charts[0]
+    ch = ws._charts[1]  # title, axis names and colours follow the drawn chart
     title = "".join(r.t for p in ch.title.tx.rich.p for r in (p.r or []))
     assert title == "Sum of price and quantity by region"
     assert "".join(r.t for p in ch.x_axis.title.tx.rich.p for r in p.r) == "region"
     assert "".join(r.t for p in ch.y_axis.title.tx.rich.p for r in p.r) == "sum of values"
-    assert [s.graphicalProperties.solidFill.srgbClr for s in ch.series] == ["257DE0", "F47230"]
+    assert [x.graphicalProperties.solidFill.srgbClr for x in ch.series] == ["257DE0", "F47230"]
     assert ch.legend is not None
+    pie_values = [c.value for c in data["B"] if isinstance(c.value, (int, float))]
+    assert any(abs(v - sums.iloc[0]) < 1e-6 for v in pie_values)
 
 
 def test_pictures_when_excel_cannot_say_the_same(tmp_path):
@@ -402,9 +396,10 @@ def test_pictures_mode_and_none_mode(tmp_path):
         s.export_xlsx("bad.xlsx", charts="gif")
 
 
-def test_charts_do_not_overlap(tmp_path):
+@pytest.mark.parametrize("bars", [3, pytest.param(7, marks=pytest.mark.full)])
+def test_charts_do_not_overlap(tmp_path, bars):
     s = sales_session(tmp_path)
-    for i in range(7):
+    for i in range(bars):
         s.add_chart({"kind": "bar" if i % 2 else "scatter", "sheet": "sales", "x": 1 if i % 2 else 4, "y": [4] if i % 2 else [5]})
     s.add_chart({"kind": "hist", "sheet": "sales", "x": 4})
     s.export_xlsx("out.xlsx")
@@ -416,7 +411,7 @@ def test_charts_do_not_overlap(tmp_path):
     for im in ws._images:
         a = im.anchor
         boxes.append((a._from.col, a._from.row, a._from.col + im.width / 64, a._from.row + im.height / 20))
-    assert len(boxes) == 8
+    assert len(boxes) == bars + 1 and ws._charts and ws._images
     for i, p in enumerate(boxes):
         for q in boxes[i + 1:]:
             assert p[2] <= q[0] or q[2] <= p[0] or p[3] <= q[1] or q[3] <= p[1], (p, q)
@@ -620,9 +615,10 @@ def test_http_routes(tmp_path):
 
 # -- size and speed
 
-def test_a_big_sheet_is_written_in_write_only_mode_in_good_time(tmp_path):
+@pytest.mark.parametrize("n", [6_000, pytest.param(30_000, marks=pytest.mark.full)])
+def test_a_big_sheet_is_written_in_write_only_mode_in_good_time(tmp_path, monkeypatch, n):
+    monkeypatch.setattr(report, "CHUNK", n // 3 * 2)  # more than one block of rows, as a big sheet has
     rng = np.random.default_rng(0)
-    n = 30_000
     df = pd.DataFrame({f"c{j}": rng.normal(size=n) if j % 2 else rng.integers(0, 1000, n) for j in range(20)})
     df["c0"] = pd.Timestamp("2024-01-01") + pd.to_timedelta(rng.integers(0, 400, n), unit="D")
     df["c2"] = rng.choice(["alpha", "beta", "=gamma"], n)
@@ -640,6 +636,7 @@ def test_a_big_sheet_is_written_in_write_only_mode_in_good_time(tmp_path):
     assert isinstance(rows[1][0], datetime.datetime)
 
 
+@pytest.mark.full
 def test_libreoffice_opens_it_and_prints(tmp_path):
     soffice = shutil.which("soffice")
     if not soffice:

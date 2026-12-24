@@ -760,6 +760,7 @@ def test_rows_bounds(s):
     assert s.rows("z", 0, 10)["rows"] == [[], []]
 
 
+@pytest.mark.full
 def test_big_frame_is_fast():
     n = 1_000_000
     rng = np.random.default_rng(1)
@@ -1202,6 +1203,7 @@ def test_a_late_stop_never_hits_a_later_request(s):
     def hammer():
         while not stop.is_set():
             s.stop()
+            time.sleep(0.0001)  # still many stops per request, without starving it of the interpreter
 
     h = threading.Thread(target=hammer)
     h.start()
@@ -1692,6 +1694,7 @@ def test_find(shop):
         shop.find("nope", "a")
 
 
+@pytest.mark.full
 def test_find_is_cached_and_fast_on_a_million_rows():
     n = 1_000_000
     rng = np.random.default_rng(0)
@@ -1792,10 +1795,20 @@ LIVE = Counter()  # live formula columns seen holding after a step
 USED = Counter()  # which of B's ops the random runs really applied
 
 
-@pytest.mark.parametrize("seed", range(12))
-def test_random_edits_updates_deletes_and_undos_keep_state_and_code_in_step(seed):
+@pytest.mark.parametrize("seeds", [pytest.param((3,), id="3"), pytest.param((0, 2, 4, 6, 8, 10), id="even", marks=pytest.mark.full),
+                                   pytest.param((1, 5, 7, 9, 11), id="odd", marks=pytest.mark.full)])
+def test_random_edits_updates_deletes_and_undos_keep_state_and_code_in_step(seeds):
     """After every call: running the code of the steps gives exactly the sheets shown, and a refused call changes nothing."""
     pytest.importorskip("bamboosheet.ops")
+    USED.clear(), LIVE.clear()
+    for seed in seeds:
+        _random_run(seed)
+    if len(seeds) > 1:  # the runs really did the things they are for
+        assert all(USED[o] > 0 for o in ("lookup", "running", "flag_outliers", "rename_column", "rename_sheet", "delete_rows", "drop_duplicates")), USED
+        assert LIVE["looked"] > 20 and LIVE["both"] > 10 and LIVE["run"] > 10 and LIVE["share"] > 10, LIVE
+
+
+def _random_run(seed):
     import random
 
     rnd = random.Random(seed)
@@ -2128,6 +2141,7 @@ def test_overview():
         s.overview("nope")
 
 
+@pytest.mark.full
 def test_overview_on_a_million_rows_is_quick():
     s = Session(autosave=False)
     s.add_code("d = pd.DataFrame({'a': np.arange(1_000_000), 'b': np.where(np.arange(1_000_000) % 7 == 0, np.nan, 1.0)})\nd['c'] = d['b']")
@@ -2240,18 +2254,6 @@ def test_preview_result_has_the_decimals_of_the_whole_result_not_of_its_first_ro
     res = s.op_preview("sort", "d", {"by": [{"col": 0, "asc": True}]}, result=True)["result"]
     assert res["rows"][0][0] == 1 and res["last_row"][0] == 2.345
     assert res["decimals"] == [3, None]  # the first eight rows alone would say 0 and round the last one to 2
-
-
-def test_random_runs_really_used_lookup_running_and_flag_outliers():
-    if not USED:
-        pytest.skip("run together with the random test")
-    assert all(USED[o] > 0 for o in ("lookup", "running", "flag_outliers", "rename_column", "rename_sheet", "delete_rows", "drop_duplicates")), USED
-
-
-def test_random_runs_kept_the_cross_sheet_formula_live_at_times():
-    if not LIVE:
-        pytest.skip("run together with the random test")
-    assert LIVE["looked"] > 20 and LIVE["both"] > 10 and LIVE["run"] > 10 and LIVE["share"] > 10, LIVE
 
 
 @pytest.fixture
@@ -3233,6 +3235,7 @@ def test_index_kind_follows_the_ops():
     assert s.state()["sheets"][0]["index_kind"] == "range"
 
 
+@pytest.mark.full
 def test_index_kind_costs_nothing_on_a_million_rows():
     s = Session(autosave=False)
     s.add_code("d = pd.DataFrame({'a': np.arange(1_000_000)}).iloc[::-1]")
@@ -3730,11 +3733,13 @@ def test_timeline_is_unsaved_only_when_the_script_changes(tmp_path):
     assert s.state()["unsaved"]
 
 
-def test_timeline_randomized(tmp_path, monkeypatch):
+@pytest.mark.parametrize("seeds", [pytest.param(range(0, 2), id="0-1"), pytest.param(range(2, 7), id="2-6", marks=pytest.mark.full),
+                                   pytest.param(range(7, 12), id="7-11", marks=pytest.mark.full)])
+def test_timeline_randomized(tmp_path, monkeypatch, seeds):
     import random as rnd
     import matplotlib.pyplot as plt
     monkeypatch.chdir(tmp_path)
-    for seed in range(12):
+    for seed in seeds:
         r = rnd.Random(seed)
         plt.close("all")
         s = Session(cwd=tmp_path, autosave=False)
@@ -4590,7 +4595,7 @@ def test_editing_the_code_of_a_value_keeps_it_live(tmp_path):
     assert st["values"][0]["code_from"]["id"] == sid
 
 
-@pytest.mark.parametrize("seed", range(8))
+@pytest.mark.parametrize("seed", [0] + [pytest.param(i, marks=pytest.mark.full) for i in range(1, 8)])
 def test_random_value_and_column_chains_match_a_plain_run(tmp_path, seed):
     rng = np.random.default_rng(seed)
     s = _values_session(tmp_path)
@@ -4743,7 +4748,7 @@ def _hand_chart(tmp_path):
     return s, s.state()["charts"][-1]["id"], s.state()["charts"][0]["id"]
 
 
-@pytest.mark.parametrize("w,h", [(1081, 607), (800, 600), (50, 50), (3001, 77), (1920, 1080)])
+@pytest.mark.parametrize("w,h", [(1081, 607), (50, 50), pytest.param(800, 600, marks=pytest.mark.full), pytest.param(3001, 77, marks=pytest.mark.full), pytest.param(1920, 1080, marks=pytest.mark.full)])
 def test_a_picture_in_pixels_has_exactly_those_pixels(tmp_path, w, h):
     s, hand, dialog = _hand_chart(tmp_path)
     for cid in (hand, dialog):  # also a flat one: the dpi is raised so that no side is under an inch
@@ -4856,7 +4861,7 @@ _LAYOUTS = {
 
 
 @pytest.mark.parametrize("kind", _LAYOUTS)
-@pytest.mark.parametrize("size", [{"width": 8.5, "height": 6, "unit": "cm"}, {"width": 21, "height": 9, "unit": "cm"}, {"width": 1500, "height": 643, "unit": "px"}])
+@pytest.mark.parametrize("size", [{"width": 8.5, "height": 6, "unit": "cm"}, pytest.param({"width": 21, "height": 9, "unit": "cm"}, marks=pytest.mark.full), pytest.param({"width": 1500, "height": 643, "unit": "px"}, marks=pytest.mark.full)])
 def test_script_figures_with_their_own_layout_have_no_text_cut_off(tmp_path, kind, size):
     import numpy as np
     p = tmp_path / "lay.py"
@@ -5165,7 +5170,7 @@ def test_notes_above_the_table_pass_through_the_session_into_the_chart(tmp_path)
     assert s._notes_of("plain") == {}
 
 
-def test_find_in_mixed_columns_equals_the_slow_way_and_is_quick():
+def test_find_in_mixed_columns_equals_the_slow_way():
     import datetime as dt
     import decimal
     import time
@@ -5183,6 +5188,12 @@ def test_find_in_mixed_columns_equals_the_slow_way_and_is_quick():
             if t is not None:
                 slow += [(r * df.shape[1] + j) for r in np.flatnonzero(grid._contains(t, needle))]
         assert grid.find_cells(df, needle).tolist() == sorted(slow), needle
+
+
+@pytest.mark.full
+def test_find_in_a_wide_sheet_of_mixed_columns_is_quick():
+    from bamboosheet import grid
+
     wide = pd.DataFrame({f"c{j}": pd.Series([("x%d" % i) if (i + j) % 3 else (i * 0.5 if j % 2 else i) for i in range(2000)], dtype=object) for j in range(1500)})
     t0 = time.time()
     grid.find_cells(wide, "5.5")

@@ -12,7 +12,10 @@ git clone https://github.com/fdiskl/bamboosheet
 cd bamboosheet
 python -m venv .venv
 .venv/bin/pip install -e ".[dev]"
-.venv/bin/pytest
+.venv/bin/pytest          # the main tests, about a minute
+.venv/bin/pytest --full   # everything, with edge cases and fuzzing, a few minutes
 ```
+
+The tests run on half of the processor cores; `-n 8` sets another number and `-n0` runs them one by one. Mark a slow or rare test with `@pytest.mark.full`, or put it in `tests/full/`.
 
 The browser tests need Chrome and are skipped without it. The page is plain JavaScript in `bamboosheet/static`, with no build step.

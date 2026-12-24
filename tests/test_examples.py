@@ -71,104 +71,9 @@ def test_names_last_comma_first():
     assert g.code == 's["out"] = s["name"].str.split(" ").str[-1] + ", " + s["name"].str.split(" ").str[0]'
 
 
-def test_names_first_word():
-    case([first(n) for n in NAMES], rows=(0, 1, 2))
-
-
-def test_names_initials():
-    case([first(n)[0].upper() + n.split(" ")[-1][0].upper() for n in NAMES], rows=(0, 1, 2))
-
-
-def test_names_upper():
-    case([n.upper() for n in NAMES])
-
-
-def test_names_title_case():
-    case([n.title() for n in NAMES], rows=(2, 4))
-
-
 def test_emails_user_part_lower():
     g = case([e.split("@")[0].lower() for e in EMAILS], rows=(0, 1))
     assert g.code == 's["out"] = s["email"].str.split("@").str[0].str.lower()'
-
-
-def test_emails_domain():
-    case([e.split("@")[1] for e in EMAILS], rows=(0, 1))
-
-
-def test_emails_domain_name_without_tld():
-    case([e.split("@")[1].split(".")[0] for e in EMAILS], rows=(0, 2))
-
-
-def test_phone_area_code():
-    case([p.split("-")[0] for p in PHONES], rows=(0, 2))
-
-
-def test_phone_parentheses():
-    case([f"({p[:3]}) {p[4:7]}-{p[8:]}" for p in PHONES], rows=(0, 2))
-
-
-def test_phone_digits_only():
-    case([p.replace("-", "") for p in PHONES], rows=(0, 1))
-
-
-def test_url_host():
-    case([u.split("/")[2] for u in URLS], rows=(0, 1))
-
-
-def test_url_protocol():
-    case([u.split(":")[0] for u in URLS], rows=(0, 1))
-
-
-def test_code_middle_number():
-    case([c.split("-")[1] for c in CODES], rows=(0, 1))
-
-
-def test_code_with_constant_prefix_and_part():
-    case([f"ID_{c.split('-')[0]}" for c in CODES], rows=(0, 1))
-
-
-def test_code_first_and_last_part():
-    case([f"{c.split('-')[2]}{c.split('-')[0]}" for c in CODES], rows=(0, 1))
-
-
-def test_code_digits_run():
-    case([f"No. {c.split('-')[1]}" for c in CODES], rows=(0, 1))
-
-
-def test_path_file_name_and_extension():
-    case([p.split("/")[-1] for p in PATHS], rows=(0, 1))
-    case([p.split("/")[-1].split(".")[-1] for p in PATHS], rows=(0, 1))
-
-
-def test_path_folder_name():
-    case([p.split("/")[2] for p in PATHS], rows=(0, 1))
-
-
-def test_date_year():
-    case([str(d.year) for d in DATES], rows=(0, 1))
-
-
-def test_date_year_month():
-    case([d.strftime("%Y-%m") for d in DATES], rows=(0, 1))
-
-
-def test_date_german_format():
-    case([d.strftime("%d.%m.%Y") for d in DATES], rows=(0, 1))
-
-
-def test_date_month_name_and_year():
-    case([f"{d.strftime('%B')} {d.year}" for d in DATES], rows=(0, 1))
-
-
-def test_date_weekday_and_unpadded_day():
-    case([d.strftime("%A") for d in DATES], rows=(0, 1))
-    case([str(d.day) for d in DATES], rows=(0, 1, 2))
-
-
-def test_price_two_decimals_and_thousands():
-    case([f"{p:,.2f}" for p in PRICES], rows=(0, 1))
-    case([f"${p:,.2f}" for p in PRICES], rows=(0, 1))
 
 
 def test_price_whole_numbers():
@@ -176,18 +81,46 @@ def test_price_whole_numbers():
     case([half_up(p) for p in PRICES], rows=(0, 1, 2))
 
 
-def test_id_zero_padded():
-    case([str(i).zfill(5) for i in IDS], rows=(0, 1))
-    case([f"ID{i:05d}" for i in IDS], rows=(0, 2))
-
-
 def test_id_thousands_and_plain():
-    case([f"{i:,}" for i in IDS], rows=(2,)) if False else None
     case([f"#{i}" for i in IDS], rows=(0, 1))
 
 
-def test_name_plus_email_domain_two_columns():
-    case([f"{first(n)} at {e.split('@')[1]}" for n, e in zip(NAMES, EMAILS)], rows=(0, 1))
+TWO_EXAMPLES = [
+    pytest.param([first(n) for n in NAMES], (0, 1, 2), id="names_first_word", marks=pytest.mark.full),
+    pytest.param([first(n)[0].upper() + n.split(" ")[-1][0].upper() for n in NAMES], (0, 1, 2), id="names_initials"),
+    pytest.param([n.upper() for n in NAMES], (0, 1), id="names_upper", marks=pytest.mark.full),
+    pytest.param([n.title() for n in NAMES], (2, 4), id="names_title_case", marks=pytest.mark.full),
+    pytest.param([e.split("@")[1] for e in EMAILS], (0, 1), id="emails_domain"),
+    pytest.param([e.split("@")[1].split(".")[0] for e in EMAILS], (0, 2), id="emails_domain_name_without_tld", marks=pytest.mark.full),
+    pytest.param([p.split("-")[0] for p in PHONES], (0, 2), id="phone_area_code", marks=pytest.mark.full),
+    pytest.param([f"({p[:3]}) {p[4:7]}-{p[8:]}" for p in PHONES], (0, 2), id="phone_parentheses"),
+    pytest.param([p.replace("-", "") for p in PHONES], (0, 1), id="phone_digits_only", marks=pytest.mark.full),
+    pytest.param([u.split("/")[2] for u in URLS], (0, 1), id="url_host", marks=pytest.mark.full),
+    pytest.param([u.split(":")[0] for u in URLS], (0, 1), id="url_protocol", marks=pytest.mark.full),
+    pytest.param([c.split("-")[1] for c in CODES], (0, 1), id="code_middle_number", marks=pytest.mark.full),
+    pytest.param([f"ID_{c.split('-')[0]}" for c in CODES], (0, 1), id="code_with_constant_prefix_and_part", marks=pytest.mark.full),
+    pytest.param([f"{c.split('-')[2]}{c.split('-')[0]}" for c in CODES], (0, 1), id="code_first_and_last_part", marks=pytest.mark.full),
+    pytest.param([f"No. {c.split('-')[1]}" for c in CODES], (0, 1), id="code_digits_run", marks=pytest.mark.full),
+    pytest.param([p.split("/")[-1] for p in PATHS], (0, 1), id="path_file_name_and_extension-0"),
+    pytest.param([p.split("/")[-1].split(".")[-1] for p in PATHS], (0, 1), id="path_file_name_and_extension-1", marks=pytest.mark.full),
+    pytest.param([p.split("/")[2] for p in PATHS], (0, 1), id="path_folder_name", marks=pytest.mark.full),
+    pytest.param([str(d.year) for d in DATES], (0, 1), id="date_year", marks=pytest.mark.full),
+    pytest.param([d.strftime("%Y-%m") for d in DATES], (0, 1), id="date_year_month"),
+    pytest.param([d.strftime("%d.%m.%Y") for d in DATES], (0, 1), id="date_german_format", marks=pytest.mark.full),
+    pytest.param([f"{d.strftime('%B')} {d.year}" for d in DATES], (0, 1), id="date_month_name_and_year"),
+    pytest.param([d.strftime("%A") for d in DATES], (0, 1), id="date_weekday_and_unpadded_day-0", marks=pytest.mark.full),
+    pytest.param([str(d.day) for d in DATES], (0, 1, 2), id="date_weekday_and_unpadded_day-1", marks=pytest.mark.full),
+    pytest.param([f"{p:,.2f}" for p in PRICES], (0, 1), id="price_two_decimals_and_thousands-0"),
+    pytest.param([f"${p:,.2f}" for p in PRICES], (0, 1), id="price_two_decimals_and_thousands-1", marks=pytest.mark.full),
+    pytest.param([str(i).zfill(5) for i in IDS], (0, 1), id="id_zero_padded-0"),
+    pytest.param([f"ID{i:05d}" for i in IDS], (0, 2), id="id_zero_padded-1", marks=pytest.mark.full),
+    pytest.param([f"{first(n)} at {e.split('@')[1]}" for n, e in zip(NAMES, EMAILS)], (0, 1), id="name_plus_email_domain_two_columns"),
+]
+
+
+@pytest.mark.parametrize("wanted, rows", TWO_EXAMPLES)
+def test_column_from_a_few_examples(wanted, rows):
+    case(wanted, rows=rows)
 
 
 def test_missing_source_gives_missing_result():
@@ -271,6 +204,7 @@ def test_no_rule_found_and_contradictory_or_wrong_examples():
         examples.infer(df, OUT, [{"row": 0, "text": "John"}, {"row": 1, "text": "Lopez"}], "s")
 
 
+@pytest.mark.full
 def test_search_is_fast_on_30_columns_and_huge_frames():
     n = 10_000_000
     rng = np.random.default_rng(0)
@@ -290,6 +224,7 @@ def test_search_is_fast_on_30_columns_and_huge_frames():
     assert time.perf_counter() - start < 0.1
 
 
+@pytest.mark.full
 def test_search_time_with_many_columns_and_long_examples():
     rng = np.random.default_rng(1)
     df = pd.DataFrame({f"c{i}": [f"word{i} foo-{j}@bar.com / {rng.integers(100)}" for j in range(50)] for i in range(30)})
@@ -404,66 +339,33 @@ def expect(text, wanted, row=0, df=None):
     assert out == wanted, (g.code, out)
 
 
-def test_single_first_name():
-    expect("Anna", [n.split()[0] for n in W["name"]])
-
-
-def test_single_email_user_lower():
-    expect("anna.m", [e.split("@")[0].lower() for e in W["email"]])
-
-
-def test_single_email_host():
-    expect("Mail", [e.split("@")[1].split(".")[0] for e in W["email"]])
-
-
 def test_single_area_code():
     expect("555", [p.split("-")[0] for p in W["phone"]], row=1) if False else expect("555", [p.split("-")[0] for p in W["phone"]])
 
 
-def test_single_sku_number():
-    expect("123", [s.split("-")[1] for s in W["sku"]])
+ONE_EXAMPLE = [
+    pytest.param("Anna", [n.split()[0] for n in W["name"]], id="first_name"),
+    pytest.param("anna.m", [e.split("@")[0].lower() for e in W["email"]], id="email_user_lower"),
+    pytest.param("Mail", [e.split("@")[1].split(".")[0] for e in W["email"]], id="email_host", marks=pytest.mark.full),
+    pytest.param("123", [s.split("-")[1] for s in W["sku"]], id="sku_number", marks=pytest.mark.full),
+    pytest.param("AB123X", [s.replace("-", "") for s in W["sku"]], id="sku_without_dashes", marks=pytest.mark.full),
+    pytest.param("blue", [s.split("(")[1].rstrip(")") for s in W["label"]], id="between_brackets"),
+    pytest.param("Berlin", [c.split(",")[0] for c in W["city"]], id="before_comma_and_country-0", marks=pytest.mark.full),
+    pytest.param("DE", [c.split(", ")[1] for c in W["city"]], id="before_comma_and_country-1", marks=pytest.mark.full),
+    pytest.param("$1,234.50", [f"${a:,.2f}" for a in W["amount"]], id="currency"),
+    pytest.param("25.6%", [f"{Decimal(repr(s * 100)).quantize(Decimal('0.1'), rounding=ROUND_HALF_UP)}%" for s in W["share"]], id="percent", marks=pytest.mark.full),
+    pytest.param("05.01.2024", [d.strftime("%d.%m.%Y") for d in W["date"]], id="german_date"),
+    pytest.param("January 2024", [d.strftime("%B %Y") for d in W["date"]], id="long_month_year", marks=pytest.mark.full),
+    pytest.param("00007", [str(q).zfill(5) for q in W["qty"]], id="zero_padded_quantity", marks=pytest.mark.full),
+    pytest.param("pdf", [p.split(".")[-1] for p in W["path"]], id="file_extension_and_name-0", marks=pytest.mark.full),
+    pytest.param("report", [p.split("/")[-1].split(".")[0] for p in W["path"]], id="file_extension_and_name-1", marks=pytest.mark.full),
+    pytest.param("Meyer A.", [f"{last(n)} {n[0]}." for n in W["name"]], id="last_name_first_initial", marks=pytest.mark.full),
+]
 
 
-def test_single_sku_without_dashes():
-    expect("AB123X", [s.replace("-", "") for s in W["sku"]])
-
-
-def test_single_between_brackets():
-    expect("blue", [s.split("(")[1].rstrip(")") for s in W["label"]])
-
-
-def test_single_before_comma_and_country():
-    expect("Berlin", [c.split(",")[0] for c in W["city"]])
-    expect("DE", [c.split(", ")[1] for c in W["city"]])
-
-
-def test_single_currency():
-    expect("$1,234.50", [f"${a:,.2f}" for a in W["amount"]])
-
-
-def test_single_percent():
-    expect("25.6%", [f"{Decimal(repr(s * 100)).quantize(Decimal('0.1'), rounding=ROUND_HALF_UP)}%" for s in W["share"]])
-
-
-def test_single_german_date():
-    expect("05.01.2024", [d.strftime("%d.%m.%Y") for d in W["date"]])
-
-
-def test_single_long_month_year():
-    expect("January 2024", [d.strftime("%B %Y") for d in W["date"]])
-
-
-def test_single_zero_padded_quantity():
-    expect("00007", [str(q).zfill(5) for q in W["qty"]])
-
-
-def test_single_file_extension_and_name():
-    expect("pdf", [p.split(".")[-1] for p in W["path"]])
-    expect("report", [p.split("/")[-1].split(".")[0] for p in W["path"]])
-
-
-def test_single_last_name_first_initial():
-    expect("Meyer A.", [f"{last(n)} {n[0]}." for n in W["name"]])
+@pytest.mark.parametrize("typed, wanted", ONE_EXAMPLE)
+def test_column_from_one_example(typed, wanted):
+    expect(typed, wanted)
 
 
 def test_initials_of_any_number_of_parts():

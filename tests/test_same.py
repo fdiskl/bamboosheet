@@ -260,6 +260,7 @@ def test_find_sees_the_shown_text():
         assert grid.find_cells(df, needle).tolist() == sorted(by_text)
 
 
+@pytest.mark.full
 def test_find_in_many_columns_equals_find_in_each():
     r = np.random.default_rng(7)
     words = np.array(["alpha", "Beta", "STRASSE 5", "\u00dcber", "a.b", None, "5"], dtype=object)
@@ -270,7 +271,8 @@ def test_find_in_many_columns_equals_find_in_each():
         each = [grid.find_cells(df.iloc[:, [j]], needle) * 12 + j for j in range(12)]
         assert grid.find_cells(df, needle).tolist() == sorted(np.concatenate(each).tolist())
         whole = pd.concat([df] * 1000, ignore_index=True)[[3]]  # one long column, cut into pieces
-        assert grid.find_cells(whole, needle).tolist() == [i * 300 + k for i in range(1000) for k in grid.find_cells(df[[3]], needle)]
+        one = grid.find_cells(df[[3]], needle).tolist()
+        assert grid.find_cells(whole, needle).tolist() == [i * 300 + k for i in range(1000) for k in one]
 
 
 def test_a_search_holds_no_lock_and_ends_when_a_newer_one_starts(s, monkeypatch):

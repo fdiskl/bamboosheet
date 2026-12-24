@@ -46,6 +46,7 @@ def test_one_column_with_decimal_commas_is_one_column(tmp_path):
     assert list(df.columns) == ["x"] and df["x"].tolist() == [1.5, 2.5, 3.25]
 
 
+@pytest.mark.full
 def test_one_column_decimal_commas_on_the_from_disk_path(tmp_path, monkeypatch):
     monkeypatch.setattr(loaders, "BIG_TEXT", 20_000)
     monkeypatch.setattr(loaders, "FIRST_BYTES", 4000)
@@ -93,6 +94,7 @@ def test_one_column_with_other_digit_counts_is_decimal_commas(tmp_path):
     assert df["x"].tolist() == [1.234, 2.5]
 
 
+@pytest.mark.full
 def test_a_stray_comma_value_far_down_a_big_one_column_file(tmp_path, monkeypatch):
     monkeypatch.setattr(loaders, "BIG_TEXT", 20_000)
     monkeypatch.setattr(loaders, "FIRST_BYTES", 4000)
@@ -174,7 +176,7 @@ def test_the_years_of_a_date_column_are_read_back_as_a_formula():
 
 # ---- 3. a pivot keeps groups whose values are all blank
 
-@pytest.mark.parametrize("fn", ["mean", "median", "min", "max", "sum", "count"])
+@pytest.mark.parametrize("fn", ["mean", "sum"] + [pytest.param(f, marks=pytest.mark.full) for f in ("median", "min", "max", "count")])
 def test_pivot_keeps_rows_and_columns_whose_values_are_blank(fn):
     t = pd.DataFrame({"r": ["a", "b", "c"], "c": ["x", "x", None], "v": [1.0, None, None]})
     for totals in (False, True):
@@ -253,6 +255,8 @@ def test_join_does_not_match_blank_keys(how):
     assert "blank key" in g.notice
     rows = {"inner": 1, "left": 4, "right": 3, "outer": 6}[how]
     assert len(got) == rows
+    checked = run("join", "L", dict(other="R", left_on=[0], right_on=[0], how=how, validate="many_to_one"), {"L": L, "R": R})[1]["L_R"]
+    assert len(checked) == rows  # blank keys on both sides are not "repeated keys" for the match check
 
 
 def test_join_leaves_the_code_alone_when_only_one_side_has_blank_keys():
@@ -401,12 +405,6 @@ def test_times_of_now():
     assert abs(column("=NOW()-NOW()", d)[1][0]) < 1e-3
     got = column("=NOW()-TODAY()", d)[1][0]
     assert 0 <= got < 1 and got != int(got)
-
-
-def test_join_with_blank_keys_on_both_sides_and_a_match_check():
-    for how in ("inner", "left", "right", "outer"):
-        g, out = run("join", "L", dict(other="R", left_on=[0], right_on=[0], how=how, validate="many_to_one"), {"L": L, "R": R})
-        assert len(out["L_R"]) == {"inner": 1, "left": 4, "right": 3, "outer": 6}[how]
 
 
 def test_sample_rows_by_a_column_of_different_kinds():

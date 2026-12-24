@@ -369,6 +369,7 @@ def _reloaded(s, tmp_path):
     return other
 
 
+@pytest.mark.full
 def test_a_column_rename_remakes_charts_from_their_settings_and_every_way_back_agrees(tmp_path):
     import openpyxl
 
@@ -392,6 +393,7 @@ def test_a_column_rename_remakes_charts_from_their_settings_and_every_way_back_a
     assert _draws(again) and list(again.frames()["sales"].columns) == ["Region", "Price", "Qty"]
 
 
+@pytest.mark.full
 def test_editing_switching_off_and_deleting_the_rename_step_move_the_charts(tmp_path):
     s = _sales(tmp_path)
     s.add_chart({"kind": "scatter", "sheet": "sales", "x": 2, "y": [1]})
@@ -436,6 +438,7 @@ def test_hand_edited_chart_code_changes_only_where_a_column_is_meant():
     assert fix("not python (", "sales", {"a": "b"}) == "not python ("
 
 
+@pytest.mark.full
 def test_hand_edited_chart_follows_a_rename_and_a_chart_of_the_whole_file_keeps_working(tmp_path):
     s = _sales(tmp_path)
     s.add_chart({"kind": "scatter", "sheet": "sales", "x": 2, "y": [1]})
@@ -450,6 +453,7 @@ def test_hand_edited_chart_follows_a_rename_and_a_chart_of_the_whole_file_keeps_
     assert 'sales["Unit Price"]' in s.state()["charts"][0]["code"]
 
 
+@pytest.mark.full
 def test_the_new_file_run_with_a_sheet_name_is_one_undo_and_the_chart_follows(tmp_path):
     s = _plants(tmp_path)
     s.add_chart({"kind": "scatter", "sheet": "plants", "x": 0, "y": 1})
@@ -465,6 +469,7 @@ def test_the_new_file_run_with_a_sheet_name_is_one_undo_and_the_chart_follows(tm
     assert list(s.frames()) == ["plants_april"] and _draws(s)
 
 
+@pytest.mark.full
 def test_sheet_rename_steps_off_and_deleted_move_charts_too(tmp_path):
     s = _plants(tmp_path)
     s.add_chart({"kind": "scatter", "sheet": "plants", "x": 0, "y": 1})

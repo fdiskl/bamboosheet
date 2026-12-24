@@ -16,6 +16,7 @@ from bamboosheet.session import OpError, Session
 
 SEQUENCES = int(os.environ.get("REUSE_SEQUENCES", 96))  # 1600 (with values) and 3000 (without) were run when this was written; 0.2 s each
 PARTS = 12
+MAIN_PART = 3  # its sequences take every shortcut
 ACTIONS = 20
 START = (
     "sales = pd.DataFrame({'price': [3.0, 1.0, None, 5.0, 4.0, 7.0, -0.0, 2.5], 'qty': [2, 3, 4, 5, 6, 1, 3, 2], 'region': ['N', 'S', 'n', None, 'E', 'W', 'S', 'N'],"
@@ -205,9 +206,10 @@ def call(s, method, args):
         return "refused", str(e), None
 
 
-@pytest.mark.parametrize("part", range(PARTS))
+@pytest.mark.parametrize("part", [pytest.param(i, marks=[] if i == MAIN_PART else pytest.mark.full) for i in range(PARTS)])
 def test_random_sequences_give_what_a_full_fresh_run_gives(part, monkeypatch):
     again, known = reuse.again, live._known
+    HIT.clear()
 
     def counted(*a):
         got = again(*a)
@@ -253,6 +255,9 @@ def test_random_sequences_give_what_a_full_fresh_run_gives(part, monkeypatch):
                 exactly(a[k], b[k], (seed, it, k, log[-1]))
             assert repr(live.scalars(quick._ns)) == repr(live.scalars(slow._ns)), where
             HIT[want[0]] += 1
+    assert HIT["taken"] > HIT["done"] // 100, HIT  # the shortcuts were taken
+    if part == MAIN_PART:  # formulas are rarer: not every part meets one
+        assert HIT["formula"] and HIT["part"], HIT
 
 
 @pytest.mark.parametrize("code, fine", [
@@ -265,13 +270,6 @@ def test_only_plain_columns_are_trusted_to_change_nothing_else(code, fine):
     ns = {"pd": pd, "np": np, "d": pd.DataFrame({"a": [1.0], "t": ["x"]}), "poke": len, "mine": {"a": 1}}
     assert reuse.harmless(ns, code) is fine
     assert not reuse.harmless({**ns, "np": object()}, 'd["b"] = np.sqrt(d["a"])')
-
-
-def test_the_random_sequences_did_take_the_shortcuts():
-    if sum(HIT.values()) == 0:
-        pytest.skip("runs after the random sequences")
-    print(HIT)
-    assert HIT["taken"] > HIT["done"] // 100 and HIT["formula"] and HIT["part"], HIT
 
 
 def a_formula(rnd, kind, deep=0):
@@ -295,7 +293,7 @@ def a_formula(rnd, kind, deep=0):
                        lambda: f"LEFT({f('text')}, 1)", lambda: f"TRIM({f('text')})", lambda: f'TEXT({f("number")}, "0.00")', lambda: f"IF({f('bool')}, {f('text')}, {f('number')})"])()
 
 
-@pytest.mark.parametrize("part", range(4))
+@pytest.mark.parametrize("part", [0] + [pytest.param(i, marks=pytest.mark.full) for i in range(1, 4)])
 def test_a_formula_worked_out_for_the_changed_rows_equals_the_whole_column(part, monkeypatch):
     monkeypatch.setattr(live, "PART_ROWS", 0)
     monkeypatch.setattr(live, "_SLOW_TEXT", live.re.compile(""))
