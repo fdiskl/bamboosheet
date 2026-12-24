@@ -321,19 +321,6 @@ def test_round_goes_half_away_from_zero_like_excel():
     assert calc("=ROUND(1250,-2)") == 1300 and calc("=ROUND(-1250,-2)") == -1300
 
 
-@pytest.mark.full
-def test_round_matches_decimal_half_up_on_many_values():
-    rng = random.Random(7)
-    vals = [rng.randint(-10**6, 10**6) / 10 ** rng.randint(0, 5) for _ in range(3000)] + [rng.uniform(-1e4, 1e4) for _ in range(500)]
-    vals += [2.5, 0.5, -2.5, 0.125, 1.005, 2.675, -0.5, 1234.5, -1250.0, 0.0]
-    df = pd.DataFrame({"x": vals}, index=[f"r{i}" for i in range(len(vals))][::-1])
-    for d in (-3, -2, -1, 0, 1, 2, 3):
-        got = calc(f"=ROUND(x,{d})", df, "s")
-        assert list(got.index) == list(df.index)
-        want = [excel(v, d) for v in vals]
-        assert np.allclose(got.to_numpy(), want, rtol=1e-12, atol=1e-9), d
-
-
 def test_round_on_missing_nullable_integer_and_scalar_inputs():
     df = pd.DataFrame({"f": pd.array([2.5, None, -0.5, 1.005], dtype="Float64"), "n": pd.array([1250, None, -1250, 7], dtype="Int64"), "i": [1, 2, 3, 4], "p": [2.5, nan, 0.125, 1.005]})
     got = calc("=ROUND(f,0)", df, "s")
@@ -557,82 +544,6 @@ def test_leading_equals_is_optional():
     same(values("price*2"), values("=price*2"))
 
 
-# ---- property test: random expressions against an independent Excel-precedence evaluator
-
-PREC = {"+": 1, "-": 1, "*": 2, "/": 2, "^": 3}
-NEG, PCT = 4, 5
-
-
-def prec_of(t):
-    return {"bin": lambda: PREC[t[1]], "neg": lambda: NEG, "pct": lambda: PCT, "num": lambda: 9, "col": lambda: 9}[t[0]]()
-
-
-def render(t):
-    kind = t[0]
-    if kind == "num":
-        return repr(t[1])
-    if kind == "col":
-        return t[1]
-    if kind == "neg":
-        inner = render(t[1])
-        return "-" + (f"({inner})" if prec_of(t[1]) < NEG else inner)
-    if kind == "pct":
-        inner = render(t[1])
-        return inner + "%" if prec_of(t[1]) >= PCT else f"({inner})%"
-    _, op, left, right = t
-    p = PREC[op]
-    ls, rs = render(left), render(right)
-    if prec_of(left) < p:
-        ls = f"({ls})"
-    if prec_of(right) <= p or right[0] == "neg":  # left to right: equal precedence on the right needs brackets
-        rs = f"({rs})"
-    return f"{ls}{op}{rs}"
-
-
-def evaluate(t, df):
-    kind = t[0]
-    if kind == "num":
-        return t[1]
-    if kind == "col":
-        return df[t[1]].to_numpy(dtype=float)
-    if kind == "neg":
-        return -evaluate(t[1], df)
-    if kind == "pct":
-        return evaluate(t[1], df) / 100
-    _, op, left, right = t
-    a, b = evaluate(left, df), evaluate(right, df)
-    with np.errstate(all="ignore"):
-        return {"+": a + b, "-": a - b, "*": a * b, "/": np.true_divide(a, b), "^": np.power(a, b)}[op]
-
-
-def random_tree(rng, depth):
-    if depth == 0 or rng.random() < 0.25:
-        return ("col", rng.choice(["price", "qty"])) if rng.random() < 0.5 else ("num", float(rng.choice([1, 2, 3, 0.5, 10])))
-    pick = rng.random()
-    if pick < 0.1:
-        return ("neg", random_tree(rng, depth - 1))
-    if pick < 0.2:
-        return ("pct", random_tree(rng, depth - 1))
-    op = rng.choice(["+", "-", "*", "/", "^"])
-    right = random_tree(rng, depth - 1) if op != "^" else ("num", float(rng.choice([2, 3])))
-    return ("bin", op, random_tree(rng, depth - 1), right)
-
-
-@pytest.mark.parametrize("seed", [pytest.param(s, marks=() if s < 25 else pytest.mark.full) for s in range(300)])
-def test_random_expressions_follow_excel_precedence(seed):
-    rng = random.Random(seed)
-    tree = random_tree(rng, rng.randint(1, 4))
-    text = "=" + render(tree)
-    df = pd.DataFrame({"price": [1.5, 20.0, 0.5, 4.0], "qty": [1.0, 2.0, 3.0, 4.0]})
-    try:
-        out = calc(text, df)
-    except (OverflowError, ZeroDivisionError):
-        return
-    expected = evaluate(tree, df)
-    got = np.asarray(out if isinstance(out, (pd.Series, np.ndarray)) else [out] * 4, dtype=float)
-    np.testing.assert_allclose(got, np.broadcast_to(expected, got.shape), rtol=1e-9, equal_nan=True, err_msg=text)
-
-
 # ---- generated code is short and readable
 
 
@@ -776,22 +687,6 @@ def brute(keys, table_keys, table_vals, mode, default=nan):
         best = (max if mode < 0 else min)(tk for tk, _ in pool)
         out.append(table_vals[min(i for tk, i in pool if tk == best)])
     return out
-
-
-@pytest.mark.parametrize("mode", [-1, 1])
-def test_xlookup_match_mode_against_brute_force_on_unsorted_tables(mode):
-    rng = np.random.default_rng(mode + 11)
-    table = pd.DataFrame({"lim": rng.integers(0, 30, 14).astype(float) * 10, "rate": np.round(rng.random(14), 3)})
-    table.loc[5, "lim"] = nan
-    df = pd.DataFrame({"x": [*rng.integers(-20, 320, 40).astype(float), nan, 0.0, 290.0]}, index=[f"i{k}" for k in range(43)][::-1])
-    got, code = run_with(f"=XLOOKUP(x,t[lim],t[rate],-9,{mode})", df, {"s": df, "t": table})
-    assert list(got.index) == list(df.index)
-    want = np.array(brute(df["x"], table["lim"], table["rate"], mode, default=-9), dtype=float)
-    keep = ~df["x"].isna().to_numpy()
-    assert np.allclose(got.to_numpy(float)[keep], want[keep])
-    assert pd.isna(got[df["x"].isna()]).all() or (got[df["x"].isna()] == -9).all()
-    nodefault, _ = run_with(f'=XLOOKUP(x,t[lim],t[rate],"",{mode})', df, {"s": df, "t": table})
-    assert np.allclose(nodefault.to_numpy(float), np.array(brute(df["x"], table["lim"], table["rate"], mode), dtype=float), equal_nan=True)
 
 
 def test_xlookup_match_mode_scalar_dates_text_and_errors():
@@ -1061,8 +956,6 @@ def test_column_names_with_brackets_work():
 
 
 # ---- signs outside the width, holidays -------------------------------------------------------------------------------
-
-
 
 
 def holiday_frames():

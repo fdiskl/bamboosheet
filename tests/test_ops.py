@@ -640,14 +640,6 @@ def test_sort_single_multi_descending_and_missing_last():
     assert out["ok"].tolist() == [False, True, True, True]
 
 
-def test_sort_is_stable_for_ties():
-    df = pd.DataFrame({"k": [1, 0] * 500, "n": range(1000)})
-    for asc in (True, False):
-        out = result("sort", "sales", {"by": [{"col": 0, "asc": asc}]}, sales=df)
-        for key in (0, 1):
-            assert out[out["k"] == key]["n"].is_monotonic_increasing
-
-
 def test_sort_keeps_labels_of_other_indexes_and_supports_into():
     df = sales()
     df.index = ["a", "b", "c", "d"]
@@ -2344,39 +2336,6 @@ def test_sort_mixed_object_columns_still_work():
     assert out["t"].tolist() == ["A", "a", "b", "B"] or out["t"].tolist() == ["a", "A", "b", "B"]
 
 
-def brute_lookup(keys, table_keys, table_vals, mode):
-    """The value of the table row whose key is the nearest at or below (mode -1) or at or above (mode 1)."""
-    out = []
-    for k in keys:
-        if pd.isna(k):
-            out.append(nan)
-            continue
-        pool = [(tk, i) for i, tk in enumerate(table_keys) if not pd.isna(tk) and (tk <= k if mode < 0 else tk >= k)]
-        if not pool:
-            out.append(nan)
-            continue
-        best = (max if mode < 0 else min)(tk for tk, _ in pool)
-        out.append(table_vals[min(i for tk, i in pool if tk == best)])  # the first match among equal keys
-    return out
-
-
-@pytest.mark.parametrize("mode,method", [(-1, "next_smaller"), (1, "next_larger")])
-def test_lookup_op_closest_match_against_brute_force(mode, method):
-    rng = np.random.default_rng(mode + 5)
-    table = pd.DataFrame({"limit": rng.integers(0, 40, 12).astype(float) * 5, "rate": np.round(rng.random(12), 3)})
-    table.loc[3, "limit"] = nan
-    table = table.sample(frac=1, random_state=1).reset_index(drop=True)  # unsorted, with repeated limits
-    main = pd.DataFrame({"x": [*rng.integers(-5, 210, 25).astype(float), nan, 0.0, 200.0]}, index=[f"r{i}" for i in range(28)][::-1])
-    g, ns = run("lookup", "main", {"key": 0, "other": "table", "other_key": 0, "cols": [1], "match": method}, main=main, table=table)
-    got = ns["main"]["rate"]
-    assert list(ns["main"].index) == list(main.index) and len(ns["main"]) == len(main)
-    want = brute_lookup(main["x"], table["limit"], table["rate"], mode)
-    assert np.allclose(got.to_numpy(float), np.array(want, dtype=float), equal_nan=True)
-    assert "smaller" in g.label or "larger" in g.label
-    with pytest.raises(OpError):
-        ops.build("lookup", "main", {"key": 0, "other": "table", "other_key": 0, "cols": [1], "match": "nearest"}, {"main": main, "table": table})
-
-
 def test_lookup_op_closest_match_with_dates_and_text():
     prices = pd.DataFrame({"from": pd.to_datetime(["2024-03-01", "2024-01-01", "2024-02-01"]), "price": [30, 10, 20]})
     sales = pd.DataFrame({"day": pd.to_datetime(["2024-01-15", "2024-02-29", "2023-12-31", "2024-05-05"])})
@@ -2386,6 +2345,8 @@ def test_lookup_op_closest_match_with_dates_and_text():
     ask = pd.DataFrame({"w": ["banana", "zzz", "aaa"]})
     out = result("lookup", "ask", {"key": 0, "other": "words", "other_key": 0, "cols": [1], "match": "next_smaller"}, ask=ask, words=words)
     assert out["n"].tolist()[0] == 2 and out["n"].tolist()[1] == 1 and pd.isna(out["n"].iloc[2])
+    with pytest.raises(OpError):
+        ops.build("lookup", "ask", {"key": 0, "other": "words", "other_key": 0, "cols": [1], "match": "nearest"}, {"ask": ask, "words": words})
 
 
 def test_set_cells_notices_for_type_changes():

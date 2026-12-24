@@ -8,7 +8,7 @@ import numpy as np
 import pandas as pd
 import pytest
 
-from bamboosheet import loaders, ops
+from bamboosheet import formula, loaders, ops
 from bamboosheet.codegen import OpError
 from bamboosheet.session import Session
 
@@ -520,3 +520,84 @@ def test_a_semicolon_file_with_decimal_commas_is_not_read_with_the_comma(tmp_pat
     text = "a;b\n0,5;\n-2,25;2021-03-13 20:30:00-05:00\n0,3;2021-11-07 07:00:00-05:00\n1,5;x\n1000000,5;y\n"
     _, df = opened(tmp_path, "s.csv", text)
     assert list(df.columns) == ["a", "b"] and df["a"].tolist()[:2] == [0.5, -2.25]
+
+
+@pytest.mark.parametrize("dtype", ["uint8", "UInt8", "int8", "Int8", "uint64"])
+@pytest.mark.parametrize("formula, wanted", [  # what the formula gives for 5, 10 and a blank (a blank has no value in a column of plain whole numbers)
+    ("=MOD(n, 300)", [5, 10, None]), ("=MOD(n, -3)", [-1, -2, None]),
+    ("=IF(n > 5, n, -3)", [-3, 10, -3]), ("=IF(n > 5, 300, n)", [5, 300, None]),
+    ("=MAX(n, 300)", [300, 300, None]), ("=MIN(n, -3)", [-3, -3, None]),
+    ("=IFERROR(n, 300)", [5, 10, 300]), ("=IFBLANK(n, -3)", [5, 10, -3]), ("=IFNA(n, 300)", [5, 10, 300]),
+])
+def test_a_number_that_does_not_fit_a_small_column_type_gives_the_true_result(formula, wanted, dtype):
+    """A whole number in the formula (300 beside 8 bits, -3 beside unsigned) raised OverflowError in numpy 2 for IF, MOD, MAX, MIN and the fills."""
+    nullable = dtype[0] == "U" and dtype != "uint8" or dtype == "Int8"
+    n = 3 if nullable else 2
+    got = column(formula, pd.DataFrame({"n": pd.array([5, 10, None][:n], dtype=dtype)}))[1]
+    assert [None if pd.isna(g) else g for g in got] == wanted[:n]
+
+
+def test_a_negative_number_written_as_code_keeps_its_sign_in_a_power():
+    df = pd.DataFrame({"p": [-4, 2]})
+    for text, want in (("=(-3)%^2", [0.0009] * 2), ("=(-4)^p", [0.00390625, 16.0])):
+        out = eval(formula.translate(text, df, "t"), {"pd": pd, "np": np, "t": df})
+        assert (out.tolist() if np.ndim(out) else [out] * 2) == pytest.approx(want), text
+
+
+@pytest.mark.parametrize("dtype", ["int8", "uint8", "UInt8", "uint64"])
+def test_single_values_from_a_small_column_do_not_wrap(dtype):
+    df = pd.DataFrame({"n": pd.array([100], dtype=dtype), "g": ["a"]})
+    for text, want in (("=SUM(n) + n", 200), ("=MAX(n) + 300", 400), ("=MAX(n) * 256", 25600), ("=LARGE(n, 1) + 300", 400),
+                       ("=INDEX(n, 1) + 300", 400), ("=-MAX(n)", -100), ("=SUM(n) - 300", -200), ('=MAXIFS(n, g, "a") + 300', 400), ('=SUMIFS(n, g, g) * n', 10000)):
+        out = eval(formula.translate(text, df, "t"), {"pd": pd, "np": np, "t": df})
+        assert (out.tolist() if np.ndim(out) else [out]) == [want], text
+
+
+# ---- names that Python writes in another form, blank single values, group totals that wrap
+
+def test_a_name_Python_rewrites_is_the_same_name_the_second_time():
+    s = Session(cwd=None, autosave=False)
+    for _ in range(2):
+        s.add_op("new_sheet", None, {"name": "µm"})
+    frames = s.frames()
+    assert len(frames) == 2 and "μm" in frames and "μm_2" in frames  # the first sheet is not replaced without a word
+    from bamboosheet.codegen import ident, unique_name
+    assert ident("µm") == "μm" and ident("ｐｄ") == "pd_" and ident("½ m") == ident("1⁄2 m") and unique_name("µm", ["μm"]) == "μm_2"
+
+
+def test_a_single_cell_name_is_written_the_way_Python_remembers_it():
+    df = pd.DataFrame({"a": [1, 2]})
+    g, out = run("set_value", "t", dict(name="µm", formula="=SUM(a)"), {"t": df})
+    assert g.code.startswith("μm = ")
+
+
+def test_the_largest_of_a_blank_column_stays_blank_next_to_a_big_number():
+    n = pd.DataFrame({"n": pd.array([None, None], dtype="UInt8")})
+    for f in ("=MAX(n) + 300", "=MIN(n) + 300", "=LARGE(n, 1) + 300", "=SMALL(n, 1) + 300", "=INDEX(n, 1) + 300"):
+        assert all(pd.isna(v) for v in column(f, n)[1]), f
+    assert column("=MAX(n) + 300", pd.DataFrame({"n": pd.array([5, None], dtype="UInt8")}))[1] == [305, 305]
+
+
+def test_group_totals_that_do_not_fit_64_bits_are_decimals_with_a_note():
+    big = 2**63 + 2**62
+    u = pd.DataFrame({"u": pd.array([big, big, 5], dtype="uint64"), "g": ["a", "a", "b"]})
+    g, got = column("=SUMIFS(u, g, g)", u)
+    assert got == [pytest.approx(2.0 * big), pytest.approx(2.0 * big), 5.0] and g.notice
+    i = pd.DataFrame({"b": [2**62, 2**62, 5, 7], "g": ["a", "a", "b", "b"]})
+    g, got = column("=SUMIFS(b, g, g)", i)
+    assert got == [pytest.approx(2.0**63), pytest.approx(2.0**63), 12.0, 12.0] and g.notice
+    small = pd.DataFrame({"b": [2, 3, 5, 7], "g": ["a", "a", "b", "b"]})
+    g, got = column("=SUMIFS(b, g, g)", small)  # fits: plain integers, no note
+    assert got == [5, 5, 12, 12] and not g.notice
+
+
+@pytest.mark.parametrize("mode", [-1, 1])
+def test_closest_text_match_with_a_blank_key(mode):
+    ref = pd.DataFrame({"k": ["a", "c", "e"], "price": [1.0, 2.0, 3.0]})
+    t = pd.DataFrame({"k": ["b", None, "d"]})
+    _, out = run("add_column", "t", dict(name="r", formula=f"XLOOKUP(k, ref[k], ref[price], 0, {mode})"), {"t": t, "ref": ref})
+    want = [1.0, 0.0, 2.0] if mode < 0 else [2.0, 0.0, 3.0]
+    assert out["t"]["r"].tolist() == want
+    _, out = run("lookup", "t", dict(other="ref", key=0, other_key=0, cols=[1], match="next_smaller" if mode < 0 else "next_larger"), {"t": t, "ref": ref})
+    got = out["t"].iloc[:, 1].tolist()
+    assert math.isnan(got[1]) and [got[0], got[2]] == want[::2]

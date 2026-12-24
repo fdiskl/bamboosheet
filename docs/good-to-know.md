@@ -18,4 +18,6 @@ python -m venv .venv
 
 The tests run on half of the processor cores; `-n 8` sets another number and `-n0` runs them one by one. Mark a slow or rare test with `@pytest.mark.full`, or put it in `tests/full/`.
 
+The most important promises (no number wraps around, undo brings everything back, the script makes the sheet you see) are not tested with examples but checked for every case, some of them with a theorem prover. [How that works and how to add one](../tests/proofs/README.md).
+
 The browser tests need Chrome and are skipped without it. The page is plain JavaScript in `bamboosheet/static`, with no build step.

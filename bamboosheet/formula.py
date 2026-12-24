@@ -314,6 +314,29 @@ class E:
         return f"({self.code})" if self.prec < prec else self.code
 
 
+def _number(value, **kw) -> E:
+    """A number written as code: a negative one binds like a unary minus (-0.03 ** 2 is -0.0009 in Python), so it gets that precedence."""
+    code = repr(value)
+    return E(code, P_UNARY if code.startswith("-") else P_ATOM, "num", "v", val=value, **kw)
+
+
+def _element(x: E, total: bool = False) -> dict:
+    """What is known of one value taken from the whole-number column x (its largest, the third, ...), so that no_wrap can work on it:
+    the same type and range as the column (the largest of a column that can be blank can be blank), or for a total the 64-bit type a total comes in."""
+    ints = x.extra.get("ints")
+    sp = _span(x)
+    if not ints or sp is None or x.shape == "v":
+        return {}
+    if not total:
+        return {"ints": ints, "span": x.extra["span"]}
+    n = x.extra.get("n")
+    if n is None:
+        return {}
+    res = (min(0, n * sp[0]), max(0, n * sp[1]))
+    lo, hi = _int_bounds(64, ints[1])
+    return {"ints": (64, ints[1], False), "span": res} if lo <= res[0] and res[1] <= hi else {}
+
+
 def _kind(dtype) -> str:
     from .ops import kind_of
 
@@ -634,7 +657,7 @@ class Emitter:
             x = self.emit(node[1])
             if x.val is not None and x.kind == "num":
                 val = float(Decimal(repr(x.val)) / 100)
-                return E(repr(val), kind="num", shape="v", val=val)
+                return _number(val)
             self.need_number(x, "%")
             return E(f"{x.at(P_MUL)} / 100", P_MUL, "num", x.shape)
         if tag == "cat":
@@ -665,7 +688,7 @@ class Emitter:
     def neg(self, x: E) -> E:
         self.need_number(x, "-")
         if x.val is not None and x.kind == "num":
-            return E(repr(-x.val), P_UNARY, "num", "v", val=-x.val)
+            return _number(-x.val)
         x = self.numeric(x)
         x, _, known = self.no_wrap("neg", x)
         return E(f"-{x.at(P_UNARY)}", P_UNARY, "num", x.shape, extra=known)
@@ -683,7 +706,9 @@ class Emitter:
         known = [e.extra["ints"] for e in both if e.extra.get("ints")]
         if not known or any(sp is None for sp in spans):
             return l, r, {}
-        if len(known) > 1:
+        if len(known) > 1 and any(e.shape == "v" for e in both) and not all(e.shape == "v" for e in both):
+            bits, signed = next(e for e in both if e.shape != "v").extra["ints"][:2]  # pandas gives a single value the type of the column beside it
+        elif len(known) > 1:
             base = np.promote_types(*(np.dtype(f"{'i' if sg else 'u'}{b // 8}") for b, sg, _ in known[:2]))
             if base.kind not in "iu":
                 return l, r, {}
@@ -696,7 +721,7 @@ class Emitter:
         else:
             res = _interval(op, spans[0], spans[1])
         if res is not None:
-            if _int_bounds(bits, signed)[0] <= res[0] and res[1] <= _int_bounds(bits, signed)[1]:
+            if all(_int_bounds(bits, signed)[0] <= x and y <= _int_bounds(bits, signed)[1] for x, y in [res, *spans]):  # the result and every operand fit the type
                 return l, r, {"ints": (bits, signed, nullable), "span": res}
             lo, hi = _int_bounds(64, True)
             small = lambda e: bool(e.extra.get("ints")) and (e.extra["ints"][0] < 64 or not e.extra["ints"][1])  # noqa: E731
@@ -733,9 +758,29 @@ class Emitter:
             self.notes.append(_WRAP_NOTE)
         return self._decimal(x)
 
+    def fit(self, x: E, *others: E) -> E:
+        """x, made wide enough for the whole numbers written in the formula next to it (-3 beside an unsigned 8-bit column, 300 beside a
+        signed one): numpy 2 refuses a number that does not fit the type. Made 64 bits wide when they fit that, else decimals, with a note."""
+        ints = x.extra.get("ints")
+        if not ints or x.shape == "v":
+            return x
+        lits = [o.val for o in others if o.shape == "v" and isinstance(o.val, int) and not isinstance(o.val, bool)]
+        lo, hi = _int_bounds(ints[0], ints[1])
+        if all(lo <= v <= hi for v in lits):
+            return x
+        lo, hi = _int_bounds(64, True)
+        if ints[0] < 64 and all(lo <= v <= hi for v in lits):
+            return self._widen(x)
+        if _WRAP_NOTE not in self.notes:
+            self.notes.append(_WRAP_NOTE)
+        return self._decimal(x)
+
     @staticmethod
     def _widen(e: E) -> E:
         bits, signed, nullable = e.extra["ints"]
+        if nullable and e.shape == "v":  # a single value of a column that can be blank may be blank itself, and pd.NA has no astype
+            return E(f'pd.array([{e.code}], dtype="Int64")[0]', P_ATOM, "num", "v", nullable=e.nullable,
+                     extra={k: v for k, v in e.extra.items() if k != "ser"} | {"ints": (64, True, nullable)})
         return E(f'{e.at(P_ATOM)}.astype("{"Int64" if nullable else "int64"}")', P_ATOM, "num", e.shape, nullable=e.nullable,
                  extra={**{k: v for k, v in e.extra.items() if k != "ser"}, "ints": (64, True, nullable)})
 
@@ -743,7 +788,7 @@ class Emitter:
     def _decimal(e: E) -> E:
         """e as decimal numbers (a whole number written in the formula gets a decimal point)."""
         if e.val is not None and e.shape == "v" and isinstance(e.val, int):
-            return E(repr(float(e.val)), kind="num", shape="v", val=float(e.val))
+            return _number(float(e.val))
         if e.shape == "v":
             return e
         return E(f"{e.at(P_ATOM)}.astype(float)", P_ATOM, "num", e.shape, nullable=e.nullable)
@@ -777,6 +822,8 @@ class Emitter:
         if op in ("/", "%", "//") and r.val == 0 and r.shape == "v" and l.shape == "v":  # Excel: #DIV/0!, a blank cell here
             return E("np.nan", P_ATOM, "num", "v")
         prec = P_ADD if op in ("+", "-") else P_MUL
+        if op in ("%", "//"):
+            l, r = self.fit(l, r), self.fit(r, l)
         known = {}
         if op in ("+", "-", "*"):
             l, r, known = self.no_wrap(op, l, r)
@@ -1044,6 +1091,7 @@ def f_if(em: Emitter, test: E, a: E, b: E | None = None) -> E:
     if b is not None:
         a, b = _blank_for(a, b), _blank_for(b, a)
     b = b or E("None" if a.kind == "str" else "np.nan", kind="null", shape="v")
+    a, b = em.fit(a, b), em.fit(b, a)
     kind = _merge(a, b)
     if test.shape == "v" and a.shape == "v" and b.shape == "v":
         return E(f"{a.at(P_TERNARY + 1)} if {test.at(P_TERNARY + 1)} else {b.at(P_TERNARY + 1)}", P_TERNARY, kind, "v")
@@ -1155,7 +1203,7 @@ def f_round(em: Emitter, x: E, digits: E | None = None) -> E:
         raise OpError("ROUND needs a whole number of digits such as 2, not a column.")
     if isinstance(x.val, (int, float)) and not isinstance(x.val, bool) and x.shape == "v":
         value = excel_round(x.val, n)
-        return E(lit(int(value) if n <= 0 else value), P_ATOM, "num", "v", val=value)
+        return E(lit(int(value) if n <= 0 else value), P_UNARY if value < 0 else P_ATOM, "num", "v", val=value)
     if x.intlike and n >= 0:
         return x
     if x.shape == "v":
@@ -1486,7 +1534,7 @@ def f_time(em: Emitter, h: E, m: E, sec: E) -> E:
         em.need_number(e, "TIME")
     if all(e.val is not None for e in parts):
         value = (parts[0].val * 3600 + parts[1].val * 60 + parts[2].val) % 86400 / 86400
-        return E(repr(value), P_ATOM, "num", "v", val=value)
+        return _number(value)
     return E(f"({parts[0].at(P_MUL)} * 3600 + {parts[1].at(P_MUL)} * 60 + {parts[2].at(P_MUL)}) % 86400 / 86400", P_MUL, "num", _shape(*parts))
 
 
@@ -1542,6 +1590,7 @@ def f_ifna(em: Emitter, x: E, other: E) -> E:
         return x
     if _blank_for(other, x) is not other:
         return x
+    x = em.fit(x, other)
     if _differs(x, other):
         return E(f"{em.series(x)}.astype(object).fillna({_fill_value(em, other)})", P_ATOM, "mixed", "s")
     return E(f"{em.series(x)}.fillna({_fill_value(em, other)})", P_ATOM, _merge(x, other), "s")
@@ -1553,6 +1602,7 @@ def f_ifblank(em: Emitter, x: E, other: E) -> E:
         return x
     if x.shape == "v":
         return E(f"{other.at(P_TERNARY + 1)} if pd.isna({x.code}) else {x.at(P_TERNARY + 1)}", P_TERNARY, _merge(x, other), "v")
+    x = em.fit(x, other)
     kind = _merge(x, other)
     if _differs(x, other):
         return E(f"{em.series(x)}.astype(object).fillna({_fill_value(em, other)})", P_ATOM, "mixed", "s")
@@ -1928,14 +1978,18 @@ def _aggregate(name: str, method: str, help: str, keep_kind: bool = False, text_
             x = args[0]
             if x.shape == "v":
                 return E(x.code if method != "count" else "1", P_ATOM, kind, "v", val=x.val)
+            known = {}
             if name == "SUM":
                 x = em.total_wraps(x)
-            return E(f"{em.series(x)}.{method}({extra})", P_ATOM, kind, "v")
+                known = _element(x, True)
+            elif name in ("MAX", "MIN"):
+                known = _element(x)
+            return E(f"{em.series(x)}.{method}({extra})", P_ATOM, kind, "v", extra=known)
         if name in ("MAX", "MIN"):
             series = [a for a in args if a.shape != "v"]
             single = [a for a in args if a.shape == "v" and a.kind == "num"]
             if len(series) == 1 and len(series) + len(single) == len(args):  # one column and single numbers: a blank stays blank, the numbers clip the rest
-                code = em.series(series[0])
+                code = em.series(em.fit(series[0], *single))
                 for a in single:
                     code += f".clip({'lower' if name == 'MAX' else 'upper'}={a.code})"
                 return E(code, P_ATOM, "num", "s")
@@ -2028,6 +2082,7 @@ def f_iferror(em: Emitter, x: E, other: E) -> E:
             return other
         failed = "pd.isna(v)" + (" or abs(v) == np.inf" if x.kind == "num" else "")
         return E(f"(lambda v: {other.at(P_TERNARY + 1)} if {failed} else v)({x.code})", P_ATOM, _merge(x, other), "v")
+    x = em.fit(x, other)
     body = em.series(x)
     if x.kind == "num":
         body += ".replace([np.inf, -np.inf], np.nan)"
@@ -2143,13 +2198,16 @@ def _ifs(em: Emitter, how: str, value: E | None, pairs: list[tuple[E, E]], name:
             raise OpError(f"{name} needs a column of numbers to work on, not a single value.")
         _num_only(em, value, name)
     joined = " & ".join(code if atomic or len(masks) == 1 else f"({code})" for code, atomic in masks)
+    if how == "sum":
+        value = em.total_wraps(value)  # the total of a group wraps around when it does not fit 64 bits: such sums are decimals, with a note
     series = em.series(value) if value is not None else None
     agg = {"sum": "sum", "mean": "mean", "median": "median", "std": "std", "min": "min", "max": "max", "count": "sum"}[how]
     if not keys:
         if how == "count":
             return E(f"{joined}.sum()" if len(masks) == 1 and masks[0][1] else f"({joined}).sum()", P_ATOM, "num", "v", intlike=True)
         got = f"{series}.loc[{joined}].{agg}()"
-        return E(f"np.nan_to_num({got})" if how in ("min", "max") else got, P_ATOM, "num", "v")  # no match gives 0, like Excel
+        known = _element(value, True) if how == "sum" else _element(value) if how in ("min", "max") else {}
+        return E(f"np.nan_to_num({got})" if how in ("min", "max") else got, P_ATOM, "num", "v", extra=known)  # no match gives 0, like Excel
     by = keys[0].code if len(keys) == 1 else "[" + ", ".join(k.code for k in keys) + "]"
     if any(k.extra.get("blanks") or k.col is None for k in keys):  # a calculation may be blank for some rows
         by += ", dropna=False"
@@ -2158,8 +2216,15 @@ def _ifs(em: Emitter, how: str, value: E | None, pairs: list[tuple[E, E]], name:
         if not masks:
             return E(f'{keys[0].code}.groupby({by}).transform("size")', P_ATOM, "num", "s", intlike=True)
         return E(f'{body}.groupby({by}).transform("sum")', P_ATOM, "num", "s", intlike=True)
+    known = {}
+    if not masks and how in ("min", "max"):
+        known = _element(value)
+    elif not masks and how == "sum" and value.extra.get("ints") and value.extra["ints"][0] < 64 and value.extra.get("n") is not None:
+        sp = _span(value)  # a small type is made 64 bits wide: the total of a group does not fit its type
+        series = em.series(em._widen(value))
+        known = {"ints": (64, True, value.extra["ints"][2]), "span": (min(0, value.extra["n"] * sp[0]), max(0, value.extra["n"] * sp[1]))}
     body = f"{series}.where({joined})" if masks else series
-    return E(f'{body}.groupby({by}).transform("{agg}")' + (".fillna(0)" if how in ("min", "max") else ""), P_ATOM, "num", "s")
+    return E(f'{body}.groupby({by}).transform("{agg}")' + (".fillna(0)" if how in ("min", "max") else ""), P_ATOM, "num", "s", extra=known)
 
 
 CASE_NOTE = 'capitals do not matter in a criterion (COUNTIF(region, "north") counts North), while = in a formula does tell them apart'
@@ -2235,7 +2300,11 @@ def f_xlookup(em: Emitter, key: E, look: E, result: E, default: E | None = None,
             code = f'{found}.reindex([{key.code}], method="{method}")'
             code += fill
             return E(f"{code}.iloc[0]", P_ATOM, result.kind, "v")
-        code = f'{found}.reindex({em.series(key)}, method="{method}").set_axis({em.series(key)}.index)'
+        k = em.series(key)
+        if key.kind == "str" and (key.extra.get("blanks") or key.nullable):  # a blank text cannot be put in order with the others
+            code = f'{found}.reindex({k}.fillna(""), method="{method}").set_axis({k}.index).where({k}.notna())'
+        else:
+            code = f'{found}.reindex({k}, method="{method}").set_axis({k}.index)'
         code += fill
         return E(code, P_ATOM, result.kind, "s")
     if key.shape == "v":
@@ -2283,7 +2352,7 @@ def f_index(em: Emitter, rng: E, pos: E, col: E | None = None) -> E:
     frame = em.df if sheet == em.name else em.frames[sheet]
     if n > len(frame):
         raise OpError(f"INDEX asks for row {n}, but {sheet} has {len(frame):,} rows.")
-    return E(f"{sheet}[{rng.col}].iloc[{n - 1}]", P_ATOM, rng.kind, "v")
+    return E(f"{sheet}[{rng.col}].iloc[{n - 1}]", P_ATOM, rng.kind, "v", extra=_element(rng))
 
 
 def index_match(em: Emitter, nodes: list) -> E:
@@ -2476,7 +2545,7 @@ def f_value(em: Emitter, x: E) -> E:
         number = _read_number(str(x.val))
         if number is None:
             raise OpError(f'"{x.val}" cannot be read as a number.')
-        return E(repr(number), P_ATOM, "num", "v", val=number)
+        return _number(number)
     if x.shape == "v":  # read like a column of texts: the same marks, and blank where it is no number
         text = em.text(x).code
         if x.kind == "str":
@@ -2542,7 +2611,7 @@ def _whole_number(em: Emitter, e: E) -> E:
     if e.intlike or e.kind != "num" or (e.val is not None and float(e.val).is_integer()):
         return e
     if e.shape == "v":
-        return E(str(int(e.val)), P_ATOM, "num", "v", val=int(e.val), intlike=True) if e.val is not None else E(f"int({e.code})", P_ATOM, "num", "v", intlike=True)
+        return _number(int(e.val), intlike=True) if e.val is not None else E(f"int({e.code})", P_ATOM, "num", "v", intlike=True)
     return E(f"np.trunc({e.code})", P_ATOM, "num", e.shape)
 
 
@@ -2798,7 +2867,7 @@ def _nth(name: str, method: str, help: str):
         x = _num(em, x, name)
         if not isinstance(k.val, int) or isinstance(k.val, bool) or k.val < 1:
             raise OpError(f"{name} needs the position as a whole number such as 3 written in the formula.")
-        return E(f"{em.series(x)}.{method}({k.val}).reset_index(drop=True).get({k.val - 1}, np.nan)", P_ATOM, "num", "v")
+        return E(f"{em.series(x)}.{method}({k.val}).reset_index(drop=True).get({k.val - 1}, np.nan)", P_ATOM, "num", "v", extra=_element(x))
 
     return run
 

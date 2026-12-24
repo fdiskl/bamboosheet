@@ -8,6 +8,7 @@ import json
 import keyword
 import math
 import re
+import unicodedata
 from collections.abc import Iterable
 from dataclasses import dataclass
 
@@ -76,14 +77,23 @@ def lit(value) -> str:
 _RESERVED = set(keyword.kwlist) | set(dir(builtins)) | {"pd", "np", "plt", "fig", "ax", "data"}
 
 
+def _nfkc(name: str) -> str:
+    return unicodedata.normalize("NFKC", name)
+
+
 def ident(text: str, fallback: str = "sheet") -> str:
-    """Turn any text into a safe variable name: 'Sales 2024.csv' -> 'Sales_2024_csv'."""
-    name = re.sub(r"\W+", "_", str(text)).strip("_")
+    """Turn any text into a safe variable name: 'Sales 2024.csv' -> 'Sales_2024_csv'.
+    Python writes every name in NFKC form (`µm` is remembered as `μm`), so the name returned is already in that form."""
+    name = str(text)
+    for _ in range(3):  # normalising can bring in characters that are no word characters ("½" -> "1⁄2"), so until it is stable
+        name = re.sub(r"\W+", "_", _nfkc(name)).strip("_")
+        if _nfkc(name) == name:
+            break
     if not name:
         name = fallback
     if name[0].isdigit():
         name = f"{fallback}_{name}"
-    if not name.isidentifier():
+    if not name.isidentifier() or _nfkc(name) != name:
         name = fallback
     return f"{name}_" if name in _RESERVED else name
 
@@ -91,7 +101,7 @@ def ident(text: str, fallback: str = "sheet") -> str:
 def unique_name(text: str, taken: Iterable[str], fallback: str = "sheet") -> str:
     """Like ident(), but adds _2, _3... until the name is free."""
     base = ident(text, fallback)
-    taken = set(taken)
+    taken = {_nfkc(str(t)) for t in taken}
     name, n = base, 2
     while name in taken:
         name, n = f"{base}_{n}", n + 1

@@ -1069,8 +1069,8 @@ _RESERVED = {*dir(builtins), "pd", "np", "plt", "data", "fig", "ax"}  # a cell c
 
 
 def _value_name(ctx: Ctx, key: str = "name") -> str:
-    name = ctx.text(key).strip()
-    if not re.fullmatch(r"[^\W\d]\w*", name) or keyword.iskeyword(name) or name in ("True", "False", "None"):
+    name = unicodedata.normalize("NFKC", ctx.text(key).strip())  # Python remembers a name in this form (`µm` is `μm`)
+    if not re.fullmatch(r"[^\W\d]\w*", name) or not name.isidentifier() or keyword.iskeyword(name) or name in ("True", "False", "None"):
         raise OpError("A name for a single cell is letters, digits and underscores, starting with a letter (like avg_price).")
     if name.startswith("_") or name in _RESERVED or name in ctx.frames:
         raise OpError(f'"{name}" already means something else in the code. Choose another name, like {name.strip("_") or "value"}_1.')
@@ -2125,7 +2125,7 @@ def _by_name(parts) -> str:
 
 
 def _safe(text: str, taken: set[str]) -> str:
-    name = unicodedata.normalize("NFKC", re.sub(r"\W+", "_", text).strip("_")) or "value"
+    name = re.sub(r"\W+", "_", unicodedata.normalize("NFKC", text)).strip("_") or "value"
     if name[0].isdigit():
         name = f"col_{name}"
     base, n = name, 2
@@ -2554,7 +2554,11 @@ def lookup(ctx: Ctx) -> Generated:
         lines.append(f"{ctx.s}[{target}] = {found}.reindex({ctx.ref(key)}){rename}.set_axis({ctx.s}.index)")
     else:  # the closest key at or below (ffill) or at or above (bfill): the other sheet need not be sorted
         method = "ffill" if match == "next_smaller" else "bfill"
-        lines.append(f'{ctx.s}[{target}] = {found}.sort_index().reindex({ctx.ref(key)}, method="{method}"){rename}.set_axis({ctx.s}.index)')
+        ref, tail = ctx.ref(key), ""
+        if lk == "text" and ctx.series(key).isna().any():  # a blank text cannot be put in order with the others
+            tail = f".where({ref}.notna(), axis=0)"
+            ref += '.fillna("")'
+        lines.append(f'{ctx.s}[{target}] = {found}.sort_index().reindex({ref}, method="{method}"){rename}.set_axis({ctx.s}.index){tail}')
     label = f"Look up {', '.join(short(n) for n in new_names[:3])}{' and more' if len(new_names) > 3 else ''} from {other}"
     if match != "exact":
         label += " (next smaller value)" if match == "next_smaller" else " (next larger value)"
