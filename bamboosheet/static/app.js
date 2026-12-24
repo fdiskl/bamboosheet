@@ -391,7 +391,7 @@ async function openInEditor() {
   try {
     const r = await mutation('open_editor', {});
     if (!r) return;
-    const saved = `${r.kept ? `${r.kept} has text of its own, so it was not changed. ` : ''}Saved ${r.path}` + (r.data?.length ? ` and ${r.data.length} data file${r.data.length === 1 ? '' : 's'}` : '');
+    const saved = `${r.kept ? `${r.kept} has changes of your own, so it was not changed. ` : ''}Saved ${r.path}` + (r.data?.length ? ` and ${r.data.length} data file${r.data.length === 1 ? '' : 's'}` : '');
     if (r.problem) toast.error(`${'data' in r ? saved : `The script is ${r.path}`}. ${r.problem}`);
     else toast.info(`${'data' in r ? `${saved} and opened it` : `Opened ${r.path}`} in ${r.editor}. When you save changes there, you can load them here.`, 8000);
     watchEditor(true);

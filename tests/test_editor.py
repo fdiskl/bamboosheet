@@ -265,3 +265,109 @@ def test_launch_passes_the_path_does_not_wait_and_says_failures(tmp_path):
 def test_a_batch_file_never_gets_a_path_cmd_would_read(tmp_path):
     with pytest.raises(OpError, match="special characters"):
         editor.launch(["code.cmd"], "VS Code", tmp_path / "a&b.py")
+
+
+def _passed_in(tmp_path, **frames):
+    s = Session(cwd=tmp_path, autosave=False)
+    s.add_frames({k: pd.DataFrame({"a": v}) for k, v in frames.items()})
+    return s
+
+
+def test_a_changed_data_file_is_never_written_over(tmp_path, opened):
+    s = _passed_in(tmp_path, d=[1, 2])
+    s.open_editor()
+    pd.DataFrame({"a": [99]}).to_parquet(tmp_path / "analysis_d.parquet")
+    s.add_code("e = d * 2")
+    out = s.open_editor()
+    assert out["path"] == str(tmp_path / "analysis_2.py") and out["kept"] == "analysis_d.parquet"
+    assert pd.read_parquet(tmp_path / "analysis_d.parquet")["a"].tolist() == [99]
+    assert pd.read_parquet(tmp_path / "analysis_2_d.parquet")["a"].tolist() == [1, 2]
+
+
+def test_a_file_named_like_a_new_frame_is_never_written_over(tmp_path, opened):
+    s = _passed_in(tmp_path, d=[1])
+    s.open_editor()
+    (tmp_path / "analysis_g.parquet").write_bytes(b"mine")
+    s.add_frames({"g": pd.DataFrame({"a": [5]})})
+    assert s.open_editor()["path"] == str(tmp_path / "analysis_2.py")
+    assert (tmp_path / "analysis_g.parquet").read_bytes() == b"mine"
+
+
+def test_a_frame_that_cannot_be_saved_leaves_the_data_files(tmp_path, opened):
+    class Bad:
+        def __reduce__(self):
+            raise TypeError("no")
+
+    s = _passed_in(tmp_path, d=[1])
+    s.open_editor()
+    before = {f.name: f.read_bytes() for f in tmp_path.iterdir()}
+    s.add_frames({"z": pd.DataFrame({"a": [Bad()]})})
+    with pytest.raises(OpError, match="Could not save"):
+        s.open_editor()
+    assert {f.name: f.read_bytes() for f in tmp_path.iterdir()} == before
+
+
+@pytest.mark.parametrize("taken", ["folder", "unreadable"])
+def test_a_script_that_cannot_be_looked_into_does_not_block_the_button(s, tmp_path, opened, taken):
+    s.open_editor()
+    p = tmp_path / "sales.py"
+    if taken == "folder":
+        p.unlink()
+        p.mkdir()
+    else:
+        p.chmod(0)
+        if os.access(p, os.R_OK):
+            pytest.skip("this user reads every file")
+    s.add_code("d = 1")
+    assert s.open_editor()["path"] == str(tmp_path / "sales_2.py")
+
+
+@pytest.mark.parametrize("comment", ["# view the result here", "# view totals below"])
+def test_a_comment_that_starts_like_a_setting_is_not_lost(s, tmp_path, opened, comment):
+    p = tmp_path / "x.py"
+    p.write_text(f"import pandas as pd\n\n# %% Load\nsales = pd.read_csv('sales.csv')\n\n{comment}\n")
+    s.open(str(p), replace_doc=True)
+    s.add_code("e = 1")
+    s.open_editor()
+    assert comment in p.read_text() and "e = 1" in opened[-1].read_text()
+
+
+def test_loading_runs_the_script_as_opening_it_would(s, tmp_path, opened):
+    (tmp_path / "helper.py").write_text("V = 1\n")
+    s.open_editor()
+    p = tmp_path / "sales.py"
+    good = p.read_text()
+    p.write_text(good + "\n# %% H\nimport helper\nv = helper.V\n")
+    s.editor_reload()
+    (tmp_path / "helper.py").write_text("V = 2222\n")
+    (tmp_path / "sales.csv").write_text("a,b\n7,8\n")
+    p.write_text(good + "\n# %% H\nimport helper\nv = helper.V\n\n# %% Main\nif __name__ == '__main__':\n    where = __file__\n\n# %% End\nexit()\n")
+    s.editor_reload()
+    assert s._ns["v"] == 2222 and s["sales"]["a"].tolist() == [7] and s._ns["where"] == str(p)
+
+
+def test_a_script_that_fails_keeps_what_was_run_before(s, tmp_path, opened):
+    s.open_editor()
+    p = tmp_path / "sales.py"
+    (tmp_path / "sales.csv").write_text("a,b\n7,8\n")
+    p.write_text(p.read_text() + "\n# %% Bad\n1/0\n")
+    with pytest.raises(OpError, match="division"):
+        s.editor_reload()
+    s.add_code("d = 1")
+    s.undo()
+    assert s["sales"]["a"].tolist() == [1, 3]
+
+
+def test_an_empty_file_is_not_loaded(s, tmp_path, opened):
+    s.open_editor()
+    (tmp_path / "sales.py").write_text("\n")
+    assert not s.editor_check()["changed"]
+    with pytest.raises(OpError, match="empty"):
+        s.editor_reload()
+    assert list(s.frames()) == ["sales"]
+
+
+def test_an_unclosed_quote_is_said_and_the_script_is_saved(s, tmp_path, monkeypatch):
+    monkeypatch.setenv("BAMBOOSHEET_EDITOR", '"code --wait')
+    out = s.open_editor()
+    assert "quote" in out["problem"] and (tmp_path / "sales.py").exists()

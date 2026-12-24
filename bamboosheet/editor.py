@@ -26,7 +26,10 @@ def find() -> tuple[list, str] | None:
     own = os.environ.get("BAMBOOSHEET_EDITOR", "").strip()
     if own:
         # a path with spaces may be given as it is
-        cmd = [own] if shutil.which(own) else [x.strip('"') for x in shlex.split(own, posix=os.name != "nt")]
+        try:
+            cmd = [own] if shutil.which(own) else [x.strip('"') for x in shlex.split(own, posix=os.name != "nt")]
+        except ValueError:  # a quote that is not closed
+            raise OpError(f"BAMBOOSHEET_EDITOR is set to {own}, which cannot be read: a quote is not closed.") from None
         exe = shutil.which(cmd[0]) if cmd else None
         if not exe:
             raise OpError(f"BAMBOOSHEET_EDITOR is set to {own}, which cannot be found.")
