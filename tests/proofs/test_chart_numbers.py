@@ -74,3 +74,27 @@ def test_one_number_per_category_and_group(how):
         assert {p: v for p, v in got.items() if v} == pytest.approx({p: v for p, v in want.items() if v}), cells
         drawn += 1
     assert drawn > 400
+
+
+@pytest.mark.parametrize("sort", [None, "value_desc", "value_asc", "label"])
+@pytest.mark.parametrize("top", [None, 1, 2])
+def test_top_and_sort_only_choose_and_order_the_bars(sort, top):
+    """The bars kept are the largest, their numbers are those without `top`, and they stand in the order asked for."""
+    orders = [k for n in (1, 2, 3) for k in itertools.permutations(("b", "a", None), n)]  # each category once: repeats are summed as proved above
+    for cells in [list(zip(k, v)) for k in orders for v in itertools.product((None, -1.0, 2.0), repeat=len(k))]:
+        t = pd.DataFrame({"k": pd.Series([k for k, _ in cells], dtype="str"), "v": pd.Series([v for _, v in cells], dtype="float64")})
+        if not any(k and v is not None for k, v in cells):
+            continue  # refused: nothing to draw
+        every = {k: plain(v) for k, v in numbers(t, kind="bar", x=0, y=[1], agg="sum").items()}
+        got = {k: plain(v) for k, v in numbers(t, kind="bar", x=0, y=[1], agg="sum", **({"sort": sort} if sort else {}), **({"top": top} if top else {})).items()}
+        assert all(got[k] == every[k] for k in got), (cells, got)
+        there = [v for v in got.values() if v is not None]
+        if top:
+            assert there == sorted(there, reverse=True) or sort in ("value_asc", "label")
+            assert sorted(there, reverse=True) == sorted((v for v in every.values() if v is not None), reverse=True)[:top], (cells, got)
+        else:
+            assert got.keys() == every.keys()
+        if sort == "label":
+            assert list(got) == sorted(got), cells
+        elif sort:
+            assert there == sorted(there, reverse=sort == "value_desc"), (cells, got)

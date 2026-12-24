@@ -1071,6 +1071,7 @@ def _sheet_settings(book, s: str, opts) -> tuple[dict, list, dict] | None:
     chosen = {c: k for c, k in _by_column(opts.get("kinds"), names).items() if c in sample.columns}
     codes = [c for c in sample.columns if chosen.get(c) == "text" or (isinstance(c, str) and c not in chosen and (
         _is_code(sample[c]) or all(isinstance(v, str) for v in sample[c].dropna()) and _written_unlike_a_number(sample[c].dropna().tolist())))]
+    mixed = [c for c in sample.columns if c not in chosen and c not in codes and _code_beside_numbers(sample[c])]
     if len(sample) == 2000:  # the sample was cut: a column of digits so far may hold 00042 further down
         digits = [c for c in sample.columns if isinstance(c, str) and c not in chosen and c not in codes
                   and _all(sample[c].map(lambda v: v if isinstance(v, str) else "-", na_action="ignore"), _DIGITS)]
@@ -1078,8 +1079,8 @@ def _sheet_settings(book, s: str, opts) -> tuple[dict, list, dict] | None:
         _excel_rows(opts, loaded, skip, bool(header), rows)
         if digits and (loaded.get("nrows", 2001) > 2000 or loaded.get("skiprows") != kw.get("skiprows")):
             codes += _later_codes(book, s, sorted(names.index(c) for c in digits), {**loaded, **missing})
-    if codes:
-        args["dtype"] = {c: "str" for c in codes}
+    if codes or mixed:
+        args["dtype"] = {**{c: "str" for c in codes}, **{c: "object" for c in mixed}}  # object: the numbers stay numbers beside the codes
     args.update(missing)
     if opts.get("nrows"):
         args["nrows"] = int(opts["nrows"])
@@ -1095,6 +1096,14 @@ def _sheet_settings(book, s: str, opts) -> tuple[dict, list, dict] | None:
         elif kind == "date" and not pd.api.types.is_datetime64_any_dtype(inferred):
             after.append((c, _date_kind(sample[c][sample[c].map(lambda v: isinstance(v, str))], opts.get("day_first"), ambiguous, c)))
     return args, after, {"skip": skip, "header": bool(header), "columns": names, "top": top, "ambiguous": ambiguous}
+
+
+def _code_beside_numbers(col: pd.Series) -> bool:
+    """A column of an Excel sheet with numbers and texts that are all digits, of which some are a code ("007"): read_excel would make a
+    number of each text and lose the zeros. (A column with other words is left as it is by pandas.)"""
+    vals = col.dropna()
+    text = vals[vals.map(lambda v: isinstance(v, str))]
+    return bool(len(text)) and len(text) < len(vals) and any(isinstance(v, (int, float, np.number)) for v in vals) and (_is_code_each(text, len(col)) or any(re.fullmatch(r"[+-]?0\d+", v) for v in text))
 
 
 def _later_codes(book, s: str, positions: list, kw: dict) -> list:

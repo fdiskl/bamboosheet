@@ -633,3 +633,53 @@ def test_a_pie_group_of_blanks_is_no_slice(agg, extra):
     g = charts.build({"sheet": "t", "kind": "pie", "x": 0, "y": [1], "agg": agg, **extra}, {"t": t})
     exec(compile(g.code, "<chart>", "exec"), {"t": t, "pd": pd, "np": np, "plt": plt})
     plt.close("all")
+
+
+# ---- typing into cells: whole numbers are not rounded, small ints take a pasted block, a bare number is not a duration
+
+def _typed(df, rows):
+    return run("set_cells", "t", {"row": 1, "col": 0, "values": [[x] for x in rows]}, {"t": df})[1]["t"]["a"]
+
+
+@pytest.mark.parametrize("dtype, vals", [("int64", [2**53 + 1, 0, -(2**63)]), ("Int64", [2**53 + 1, 0, 3]), ("uint64", [2**64 - 1, 0, 3])])
+def test_typing_a_decimal_does_not_round_a_big_whole_number(dtype, vals):
+    got = _typed(pd.DataFrame({"a": pd.Series(vals, dtype=dtype)}), ["1.5"])
+    assert got.tolist() == [vals[0], 1.5, vals[2]]
+
+
+def test_unsigned_columns_take_blank_and_negative_numbers():
+    t = pd.DataFrame({"a": pd.Series([2**64 - 1, 0, 3], dtype="uint64")})
+    blank = _typed(t, [""])
+    assert str(blank.dtype) == "UInt64" and blank[0] == 2**64 - 1 and pd.isna(blank[1])
+    assert _typed(t, ["-3"]).tolist() == [2**64 - 1, -3, 3]
+
+
+@pytest.mark.parametrize("dtype", ["int8", "uint8", "int16", "Int8", "float32"])
+def test_two_cells_into_a_small_number_column(dtype):
+    t = pd.DataFrame({"a": pd.Series([1, 2, 3, 4], dtype=dtype)})
+    got = run("set_cells", "t", {"row": 0, "col": 0, "values": [["5"], ["5"]]}, {"t": t})[1]["t"]["a"]
+    assert got.tolist() == [5, 5, 3, 4] and got.dtype == t["a"].dtype
+
+
+def test_a_bare_number_is_not_a_duration_and_a_finer_one_does_not_crash():
+    t = pd.DataFrame({"a": pd.to_timedelta([1, 2, 3], unit="s").astype("timedelta64[us]")})
+    assert _typed(t, ["5"]).tolist()[1] == 5
+    t = pd.DataFrame({"a": pd.to_timedelta([1, 2, 3], unit="s").astype("timedelta64[s]")})
+    assert _typed(t, ["0:00:00.0005"]).tolist()[1] == pd.Timedelta(microseconds=500)
+
+
+# ---- an Excel column of numbers and a text code keeps the code
+
+@pytest.mark.parametrize("cells, code", [([0, "007"], "007"), ([-3, "007"], "007"), ([None, 0, "007"], "007"), ([5, "+358401234567", 6], "+358401234567")])
+def test_excel_text_code_beside_numbers(tmp_path, cells, code):
+    import openpyxl
+    wb = openpyxl.Workbook()
+    wb.active.append(["h"])
+    for v in cells:
+        wb.active.append([v])
+    wb.save(tmp_path / "c.xlsx")
+    g = loaders.open_code(str(tmp_path / "c.xlsx"), {})
+    ns = {"pd": pd, "np": np}
+    exec("\n".join(x.code for x in g), ns)
+    got = ns["c"]["h"].tolist()
+    assert code in got and [v for v in got if not isinstance(v, str) and not pd.isna(v)] == [v for v in cells if v is not None and not isinstance(v, str)]

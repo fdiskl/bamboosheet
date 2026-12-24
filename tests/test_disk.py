@@ -58,10 +58,9 @@ def _open(path, enc, stride=None, block=None, monkeypatch=None):
     return d, full
 
 
-# main: every kind of file once, and two of them with small blocks; full: the whole matrix
-PAGES = [pytest.param(name, stride, block, id=f"{name}-{stride}-{block}",
-                      marks=[] if stride is None or (stride == 7 and name in ("crlf", "cp1257")) else pytest.mark.full)
-         for name in CASES for stride, block in [(None, None), (7, 1000), (1, 4093)]]
+# every kind of file once, and two of them with small blocks (every small file: tests/proofs/test_big_files.py, every cut: test_line_index.py)
+PAGES = [pytest.param(name, stride, block, id=f"{name}-{stride}-{block}")
+         for name in CASES for stride, block in [(None, None), (7, 1000)] if stride is None or name in ("crlf", "cp1257")]
 
 
 @pytest.mark.parametrize("name,stride,block", PAGES)

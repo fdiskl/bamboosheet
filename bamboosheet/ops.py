@@ -289,6 +289,8 @@ def parse_as(vk: str, text: str, tz=None, locale: dict | None = None):
         value = parsers[vk](text)
         return BAD if value is None else value
     if vk == "timedelta":
+        if parse_number(text, locale) is not None:  # a bare number is not a duration
+            return BAD
         try:
             value = pd.Timedelta(text.strip())
         except ValueError:
@@ -336,8 +338,39 @@ def _cls(v) -> str:
     return "other"
 
 
-def fit(dtype, values: list) -> tuple[str | None, str]:
+def _inexact(series: pd.Series | None, skip: tuple[int, int] | None) -> bool:
+    """Is there a whole number in this integer column (not counting the rows about to be written) that float64 cannot hold exactly?"""
+    if series is None or len(series) == 0 or getattr(series.dtype, "itemsize", 8) < 8:
+        return False
+    parts = [series] if skip is None else [series.iloc[: skip[0]], series.iloc[skip[1]:]]
+    for part in parts:
+        a = part.dropna().to_numpy(dtype=part.dtype.numpy_dtype) if is_nullable(part.dtype) else part.to_numpy()
+        if not len(a) or (int(a.max()) <= 2**53 and int(a.min()) >= -(2**53)):  # quick: nothing that big
+            continue
+        big = a[(a > 2**53) | (a < -(2**53))] if a.dtype.kind == "i" else a[a > 2**53]
+        f = big.astype("float64")
+        within = f < (2.0**63 if a.dtype.kind == "i" else 2.0**64)
+        with np.errstate(all="ignore"):
+            if not within.all() or (f[within].astype(a.dtype) != big[within]).any():
+                return True
+    return False
+
+
+def _range_of(series: pd.Series | None, info) -> tuple[int, int]:
+    """Smallest and largest whole number in the column, also in the rows about to be written, which get the new type first (the type's
+    own limits when the column is not known)."""
+    if series is None:
+        return int(info.min), int(info.max)
+    got = [int(x) for x in (series.min(), series.max()) if not pd.isna(x)]
+    return (min(got), max(got)) if got else (0, 0)
+
+
+_UNITS = ("s", "ms", "us", "ns")
+
+
+def fit(dtype, values: list, series: pd.Series | None = None, skip: tuple[int, int] | None = None) -> tuple[str | None, str]:
     """What must be done to a column of this dtype so that `values` can be written without loss.
+    `series` is the column itself and `skip` the rows (first, after the last) that are written over: what stays is looked at too.
 
     Returns (method call to apply first or None, code for a missing value afterwards).
     """
@@ -349,15 +382,25 @@ def fit(dtype, values: list) -> tuple[str | None, str]:
     if kind == "float":
         return (None, "pd.NA" if nullable else "np.nan") if got <= {"int", "float"} else obj
     if kind == "int":
-        if got <= {"int"}:
-            info = np.iinfo(dtype.numpy_dtype if nullable else dtype)
-            inside = all(info.min <= v <= info.max for v in values if v is not MISSING)
-            if nullable:
-                return (None if inside else 'astype("Int64")', "pd.NA")
-            if gap:
-                return ('astype("Int64")', "pd.NA")
-            return (None if inside else 'astype("int64")', "np.nan")
+        base = np.dtype(dtype.numpy_dtype if nullable else dtype)
+        if got <= {"int", "bigint"}:
+            info = np.iinfo(base)
+            nums = [v for v in values if v is not MISSING]
+            unsigned = base.kind == "u"
+            if all(info.min <= v <= info.max for v in nums):
+                if nullable or not gap:
+                    return (None, "pd.NA" if nullable else "np.nan")
+                return ('astype("UInt64")' if base == np.uint64 else 'astype("Int64")', "pd.NA")
+            lo, hi = _range_of(series, info)
+            lo, hi = min([lo, *nums]), max([hi, *nums])
+            if -(2**63) <= lo and hi < 2**63:
+                return ('astype("Int64")', "pd.NA") if nullable or gap else ('astype("int64")', "np.nan")
+            if unsigned and lo >= 0 and hi < 2**64:
+                return ('astype("UInt64")', "pd.NA") if nullable or gap else ('astype("uint64")', "np.nan")
+            return obj
         if got <= {"int", "float"}:
+            if not all(int(np.float64(v)) == v for v in values if _cls(v) == "int") or _inexact(series, skip):
+                return obj
             return ('astype("Float64")', "pd.NA") if nullable else ('astype("float64")', "np.nan")
         return obj
     if kind == "bool":
@@ -373,7 +416,18 @@ def fit(dtype, values: list) -> tuple[str | None, str]:
     if kind == "date":
         return (None, "pd.NaT") if got <= {"ts"} else obj
     if kind == "timedelta":
-        return (None, "pd.NaT") if got <= {"td"} else obj
+        if not got <= {"td"}:
+            return obj
+        have = np.datetime_data(dtype)[0]
+        wanted = [v for v in values if v is not MISSING]
+        for unit in _UNITS[_UNITS.index(have):]:  # a duration finer than the column's unit: the column gets the finer unit
+            try:
+                for v in wanted:
+                    v.as_unit(unit, round_ok=False)
+            except ValueError:
+                continue
+            return (None if unit == have else f'astype("timedelta64[{unit}]")', "pd.NaT")
+        return obj
     if kind == "category":
         cats = dtype.categories
         base = value_kind(pd.Series(cats))
@@ -835,7 +889,7 @@ def set_cells(ctx: Ctx) -> Generated:
             dtype, values = cast0[1], cast0[2]
         if kind_of(dtype) == "int":  # 5.0 and 1e3 are whole numbers
             values = [int(v) if isinstance(v, float) and v.is_integer() and abs(v) < 2**53 else v for v in values]
-        cast, na = fit(dtype, values)
+        cast, na = fit(dtype, values, series, (row, row + n))
         if cast:
             lines.append(ctx.set_column(i, f"{ctx.col_expr(i)}.{cast}"))
             notices.append(_type_notice(ctx.name(i), dtype, cast, values, [r[j] for r in block]))
@@ -847,7 +901,11 @@ def set_cells(ctx: Ctx) -> Generated:
         else:
             rows = f"{row}" if n == 1 else f"{row}:{row + n}"
             target = f"{ctx.s}.iloc[{rows}, {i}]"
-        lines.append(f"{target} = {codes[0] if n == 1 else '[' + ', '.join(codes) + ']'}")
+        many = "[" + ", ".join(codes) + "]"
+        small = cast == 'astype("uint64")' or not cast and kind_of(dtype) == "int" and not is_nullable(dtype) and dtype != np.int64
+        if n > 1 and small:  # a list of Python ints goes into int64 only
+            many = f'np.array({many}, dtype="{"uint64" if cast else np.dtype(dtype)}")'
+        lines.append(f"{target} = {codes[0] if n == 1 else many}")
         back = _number_again(ctx, i, series, row, values, restore)
         if back:  # the last text is gone: the column is the number column it was before an edit made it general
             lines.append(ctx.set_column(i, f"{ctx.col_expr(i)}.astype({lit(back)})"))
@@ -1652,7 +1710,7 @@ def fill_missing(ctx: Ctx) -> Generated:
                 if text == "" and vk != "text":
                     raise OpError("Enter the value to fill with.")
                 value = read(series, text, _locale(ctx))
-            cast, _ = fit(series.dtype, [value])
+            cast, _ = fit(series.dtype, [value], series)
             items.append((i, cast, f"fillna({value_lit(value)})"))
         if not items:
             raise OpError("Nothing to fill with zero: there are no number columns with missing values.")
@@ -2020,7 +2078,7 @@ def _whole_cell_items(ctx: Ctx, cols: list[int], find: str, new: str, explicit: 
                 shared[series.dtype] = None
             continue
         replacement = MISSING if new == "" else read(series, new, _locale(ctx))
-        cast, na = fit(series.dtype, [replacement])
+        cast, na = fit(series.dtype, [replacement], series)
         code_new = na if replacement is MISSING else value_lit(replacement)
         items.append((i, cast, f"replace({value_lit(found)}, {code_new})"))
         if memo:
