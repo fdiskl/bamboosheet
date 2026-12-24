@@ -2653,6 +2653,7 @@ class Session:
             i, doc, step = self._source_step(sid)
             params, _, old, new = self._source_frames(i, doc, step, path, None, force)
             later = "\n".join(s.code for s in doc.head[i + 1:] if not s.off)
+            used_by = [(k + 1, s.code) for k, s in enumerate(doc.head) if k > i and not s.off]  # (step number, code)
             sheets, rename, problems, lines = [], {}, 0, []
             for name, df in old.items():
                 if name not in new:
@@ -2660,7 +2661,7 @@ class Session:
                     problems += 1
                     lines.append(f'The new file has no sheet "{name}".')
                     continue
-                got = newfile.compare(df, new[name], later)
+                got = newfile.compare(df, new[name], later, used_by)
                 sheets.append({"sheet": name, **got})
                 problems += got["problems"]
                 rename.update({r["new"]: r["old"] for r in got["renamed"]})

@@ -196,3 +196,93 @@ def test_excel_with_two_sheets_and_the_server_routes(tmp_path):
     finally:
         c.conn.close()
         s.close()
+
+
+def test_missing_columns_come_with_their_kind_the_steps_that_use_them_and_the_guess():
+    old = pd.DataFrame({"quantity": [1, 2], "note": ["a", "b"], "region": ["x", "y"]})
+    new = pd.DataFrame({"qty": [1, 2], "member": ["a", "b"], "region": ["x", "y"]})
+    steps = [(2, 'sheet["total"] = sheet["quantity"] * 2'), (3, 'sheet = sheet.sort_values("region")')]
+    got = newfile.compare(old, new, "\n".join(c for _, c in steps), steps)
+    g = {x["name"]: x for x in got["gone"]}
+    assert g["quantity"] == {"name": "quantity", "kind": "number", "guess": "qty", "used_in": [2]}
+    assert g["note"]["guess"] is None and g["note"]["used_in"] == []
+    assert [x["name"] for x in got["came"]] == ["qty", "member"] and got["came"][0]["kind"] == "number"
+    assert got["problems"] == 1 + 0   # "note" is gone but no step uses it: no problem; the guess is one to look at
+    left = newfile.compare(old, new.rename(columns={"qty": "z1"}), "\n".join(c for _, c in steps), steps)
+    assert left["gone"][0]["guess"] is None and left["problems"] == 1
+
+
+@pytest.mark.parametrize("was,now", [("qty", "quantity"), ("Amt", "amount"), ("cust_id", "customer_id"), ("Cust No", "customer_number"),
+                                     ("desc", "Description"), ("addr", "Address"), ("dept", "Department"), ("tel", "Phone"), ("order_nr", "OrderNumber")])
+def test_common_short_forms_are_guessed_in_both_directions_when_the_kind_fits(was, now):
+    for a, b in ((was, now), (now, was)):
+        got = newfile.compare(pd.DataFrame({a: [1, 2], "keep": [1, 2]}), pd.DataFrame({b: [1, 2], "keep": [1, 2]}), "")
+        assert got["renamed"] == [{"old": a, "new": b}], (a, b)
+    text_old = pd.DataFrame({was: ["a", "b"]})
+    assert newfile.compare(text_old, pd.DataFrame({now: [1, 2]}), "")["renamed"] == []   # a number cannot stand for text
+
+
+def test_a_short_form_is_not_guessed_when_two_columns_could_be_meant():
+    old = pd.DataFrame({"tel": [1, 2]})
+    new = pd.DataFrame({"phone": [1, 2], "telephone": [3, 4]})
+    got = newfile.compare(old, new, "")
+    assert got["renamed"] == [] and got["gone"][0]["guess"] is None and [x["name"] for x in got["came"]] == ["phone", "telephone"]   # the person chooses
+    far = newfile.compare(pd.DataFrame({"no": [1]}), pd.DataFrame({"north": [1]}), "")
+    assert far["renamed"] == []
+
+
+def test_a_step_that_ignores_capitals_does_not_call_a_value_gone_that_is_there_in_other_letters(tmp_path):
+    s, march, _ = _doc(tmp_path)
+    s.add_op("filter", "march", {"conditions": [{"col": 2, "op": "eq", "value": "North"}]})   # no match_case: compares in lower case
+    code = s.script()
+    assert '.str.lower() == "north"' in code
+    sid = s.state()["steps"][0]["id"]
+    old = pd.DataFrame({"region": ["North", "South", "West"]})
+    folded = 'march = march[march["region"].str.lower() == "north"]'
+    got = newfile.compare(old, pd.DataFrame({"region": ["north", "South", "West"]}), folded)
+    assert got["problems"] == 0 and not got["values"]                    # "north" still finds the rows
+    gone = newfile.compare(old, pd.DataFrame({"region": ["Nord", "South", "West"]}), folded)
+    assert gone["values"][0]["used"] == ["North"] and gone["problems"] == 1   # the code says "north": the value in the file is "North"
+    exact = newfile.compare(old, pd.DataFrame({"region": ["north", "South", "West"]}), 'march = march[march["region"] == "North"]')
+    assert exact["values"][0]["used"] == ["North"]                       # a step that tells capitals apart does
+    both = newfile.compare(old, pd.DataFrame({"region": ["NORTH", "South", "West"]}), 'x = march["region"].str.contains("North", case=False)')
+    assert both["problems"] == 0
+    # through the session as well: a new file with another spelling
+    june = tmp_path / "june.csv"
+    df = pd.read_csv(tmp_path / "march.csv")
+    df["region"] = df["region"].str.lower()
+    df.to_csv(june, index=False)
+    check = s.replace_source_check(sid, str(june))
+    said = [v for v in check["sheets"][0]["values"] if v["name"] == "region"]
+    assert all("North" not in v["used"] for v in said)
+
+
+def test_a_second_run_on_a_third_file_works_with_the_name_the_steps_use(tmp_path):
+    def sheet(name, qty):
+        df = pd.DataFrame({"id": [1, 2, 3], qty: [5, 6, 7], "region": ["a", "b", "c"]})
+        df.to_csv(tmp_path / name, index=False)
+        return tmp_path / name
+
+    jan, feb, mar, apr = sheet("jan.csv", "quantity"), sheet("feb.csv", "qty"), sheet("mar.csv", "quantity"), sheet("apr.csv", "Qty")
+    s = Session(cwd=tmp_path, autosave=False)
+    s.open(str(jan))
+    s.add_op("add_column", "jan", {"name": "double", "formula": "=quantity * 2"})
+    sid = s.state()["steps"][0]["id"]
+    check = s.replace_source_check(sid, str(feb))
+    assert check["rename"] == {"qty": "quantity"}
+    s.replace_source(sid, str(feb), rename=check["rename"])
+    assert 'rename(columns={"qty": "quantity"})' in s.state()["steps"][0]["code"]
+    third = s.replace_source_check(sid, str(mar))     # "quantity" again: nothing to do
+    assert third["rename"] == {} and third["problems"] == 0
+    s.replace_source(sid, str(mar))
+    assert "rename" not in s.state()["steps"][0]["code"] and list(s.frames()["jan"]["double"]) == [10, 12, 14]
+    fourth = s.replace_source_check(sid, str(apr))
+    assert fourth["rename"] == {"Qty": "quantity"}    # only another spelling
+    s.replace_source(sid, str(apr), rename=fourth["rename"])
+    f = tmp_path / "out.py"
+    f.write_text(s.script())
+    s2 = Session(cwd=tmp_path, autosave=False)
+    s2.load_script(f)
+    pd.testing.assert_frame_equal(s2.frames()["jan"], s.frames()["jan"])
+    s.undo()
+    assert "rename" not in s.state()["steps"][0]["code"] and "mar.csv" in s.script()

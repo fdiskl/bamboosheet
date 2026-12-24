@@ -11,7 +11,7 @@ You cleaned the January file, added columns, made a summary and a chart. Now Feb
 The window tells you:
 
 - which columns are the same, new or missing;
-- which missing column was probably renamed. Untick it if the guess is wrong;
+- which columns are missing. For each one you can choose, from a list, the column of the new file to use instead (BambooSheet preselects one when the name looks alike, such as qty for quantity). Choose Nothing if there is none; the window says in red only if a step needs a column that is still missing;
 - which values your steps mention that are not in the new file.
 
 4. Press the button to run. The tables, formulas and charts now show February. One Undo brings January back.
