@@ -6897,7 +6897,7 @@ def test_find_in_a_big_excel_sheet_says_the_rest_cannot_be_searched_and_what_to_
     box = page.get_by_role("textbox", name=re.compile("Find", re.I)).first
     box.fill("no such text anywhere")
     box.press("Enter")
-    page.wait_for_function("/Excel file cannot be searched/.test(document.body.innerText)", timeout=8000)
+    page.wait_for_function("/to search the rest/.test(document.body.innerText)", timeout=8000)
     text = page.locator("body").inner_text()
     assert "Parquet or CSV" in text and "Load all" in text
     shots(page, "excel_find")
