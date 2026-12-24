@@ -459,10 +459,15 @@ def _lost(old: dict, new: dict) -> str | None:
         if not isinstance(b, pd.DataFrame):
             gone.append(f"{name}")
         elif a.size < 20_000_000 and b.size < 20_000_000 and len(b) and a.columns.is_unique and b.columns.is_unique:
-            for c in a.columns:
-                if c not in b.columns:
+            if a is b:
+                continue
+            same = a.columns.equals(b.columns)
+            here = np.ones(len(a.columns), dtype=bool) if same else b.columns.get_indexer(a.columns) >= 0
+            blank = b.isna().all().reindex(a.columns, fill_value=False).to_numpy() if not same else b.isna().all().to_numpy()  # every column at once: a wide sheet has thousands
+            for c, kept, empty_now in zip(a.columns, here, blank):
+                if not kept:
                     gone.append(f"{c}")
-                elif b[c].isna().all() and not a[c].isna().all():
+                elif empty_now and not a[c].isna().all():
                     empty.append(f"{c}")
     def said(names, what):
         shown = ", ".join(names[:3]) + (f" and {len(names) - 3} more" if len(names) > 3 else "")
@@ -3260,7 +3265,9 @@ class Session:
         except OSError:
             aside = None
         try:
-            self._exec(_clone(self._ns), code)
+            from . import xlsxfast
+            with xlsxfast.faster_cells() if ext == ".xlsx" else contextlib.nullcontext():  # to_excel writes the same file, quicker
+                self._exec(_clone(self._ns), code)
         except BaseException as e:
             if aside:
                 os.replace(aside, p)

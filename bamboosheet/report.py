@@ -24,13 +24,14 @@ import matplotlib.colors as mcolors
 import numpy as np
 import pandas as pd
 
-from . import loaders
+from . import loaders, xlsxfast
 from .codegen import OpError, lit
 
 XLSX_ROWS, XLSX_COLS = 1_048_576, 16_384  # what an Excel worksheet holds (the header row counts)
 MAX_TEXT = 32_767  # characters in one cell
 BIG = 10 ** 15  # Excel keeps 15 significant digits: whole numbers from here on are written as text
-CHUNK = 20_000
+CHUNK = 20_000  # rows written at once ...
+CELLS = 400_000  # ... and cells: every one is a string in memory until its block is written, so a wide sheet goes in fewer rows
 NATIVE_POINTS = 25_000  # points of one Excel chart: more are left to a picture, which stays readable
 NATIVE_CHARTS = ("bar", "barh", "line", "scatter", "pie")
 PROJECT_URL = "https://github.com/fdiskl/bamboosheet"  # where "Made with BambooSheet" points to
@@ -281,19 +282,22 @@ class Col:
         if not (~blank).any():
             return
         text = pd.Series(arr, dtype=object).where(~blank, "")
-        ctrl = text.str.contains(_ILLEGAL, regex=True).to_numpy()
+        codes, uniques = pd.factorize(text)  # the checks look at each different text once: a column has far fewer than it has rows
+        words = pd.Series(uniques, dtype=object)
+        ctrl = words.str.contains(_ILLEGAL, regex=True).to_numpy()[codes]
         if ctrl.any():
             self.counts["control"] = int(ctrl.sum())
             self._replace(ctrl, [_ILLEGAL.sub("", arr[i])[:MAX_TEXT] for i in np.flatnonzero(ctrl)])
-        if len(text) and int(text.str.len().max()) > MAX_TEXT:
-            long = (text.str.len() > MAX_TEXT).to_numpy()
+        size = words.str.len().to_numpy()
+        if len(text) and int(size.max()) > MAX_TEXT:
+            long = (size > MAX_TEXT)[codes]
             self.counts["long"] = int(long.sum())
             fixed = [_ILLEGAL.sub("", arr[i])[:MAX_TEXT] for i in np.flatnonzero(long)]
             self._replace(long, fixed)
-        q = text.str.startswith(QUOTED).to_numpy()
+        q = words.str.startswith(QUOTED).to_numpy()[codes]
         if q.any():
             self.quote = np.flatnonzero(q)
-            self.counts["formula"] = int(text.str.startswith("=").sum())
+            self.counts["formula"] = int(words.str.startswith("=").to_numpy()[codes].sum())
 
     def _object(self, s: pd.Series):
         kind = pd.api.types.infer_dtype(s, skipna=True)
@@ -1186,7 +1190,8 @@ def _write(plan: Plan, overwrite: bool) -> int:
         raise OpError(f"Could not write in the folder {p.parent}: {e.strerror or e}") from None
     try:
         try:
-            build_workbook(plan).save(tmp)
+            with xlsxfast.faster_cells():
+                build_workbook(plan).save(tmp)
         except OSError as e:
             raise OpError(f"Could not write the file: {e.strerror or e}") from None
         try:
@@ -1292,10 +1297,22 @@ def _write_part(ws, sp: SheetPlan, part: Part):
         cell.number_format = c.numfmt
         shared[j] = cell
     quoted_cols = [j for j, c in enumerate(cols) if len(c.quote)]
-    for a in range(part.r0, part.r1, CHUNK):
-        b = min(a + CHUNK, part.r1)
+    fast = xlsxfast.attach(ws)  # rows as ready-made text (the same file, far quicker); else openpyxl's cells
+    if fast:
+        letters = [L(i) for i in range(1, len(cols) + 1)]
+        styles = {j: shared[j].style_id for j in shared}
+        qstyle = _quoted_cell(ws, "x").style_id if quoted_cols else None
+    step = max(1, min(CHUNK, CELLS // max(1, len(cols))))
+    for a in range(part.r0, part.r1, step):
+        b = min(a + step, part.r1)
         lists = [c.values(a, b) for c in cols]
         quote = {j: cols[j].quoted(a, b) for j in quoted_cols}
+        if fast:
+            numbers = [str(i) for i in range(a - part.r0 + 2, b - part.r0 + 2)]
+            cells = [xlsxfast.column(v, letters[j], numbers, styles.get(j), quote.get(j, ()), qstyle) for j, v in enumerate(lists)]
+            if None not in cells:
+                ws.append(xlsxfast.rows(cells, a - part.r0 + 2))
+                continue
         for i, row in enumerate(zip(*lists)):
             if styled or quoted_cols:
                 row = list(row)

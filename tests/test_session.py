@@ -5384,3 +5384,40 @@ def test_what_was_kept_under_the_old_name_is_taken_over_once(tmp_path, monkeypat
     assert s.state()["sheets"][0]["name"] == "t"
     (state_dir() / "last.py").write_text("new")
     assert (state_dir() / "last.py").read_text() == "new" and "folder" in (old / "last.py").read_text()
+
+
+def test_what_a_move_empties_or_loses_is_found_as_before():
+    """session._lost looks at every column at once now; this is the column-by-column version it replaced."""
+    import numpy as np
+    from bamboosheet import session
+
+    def old(a_all, b_all):
+        gone, empty = [], []
+        for name, a in session._frames(a_all).items():
+            b = b_all.get(name)
+            if not isinstance(b, pd.DataFrame):
+                gone.append(f"{name}")
+            elif len(b) and a.columns.is_unique and b.columns.is_unique:
+                for c in a.columns:
+                    if c not in b.columns:
+                        gone.append(f"{c}")
+                    elif b[c].isna().all() and not a[c].isna().all():
+                        empty.append(f"{c}")
+        return gone, empty
+
+    rnd = np.random.default_rng(3)
+    for _ in range(60):
+        n = int(rnd.integers(0, 5))
+        cols = [f"c{i}" for i in range(6)]
+        a = pd.DataFrame({c: rnd.choice([1.0, np.nan], n) for c in cols})
+        keep = [c for c in rnd.permutation(cols) if rnd.random() < .8]
+        b = pd.DataFrame({c: (np.full(n, np.nan) if rnd.random() < .3 else a[c].to_numpy()) for c in keep})
+        for left, right in [({"s": a}, {"s": b}), ({"s": a, "t": a}, {"s": b}), ({"s": a}, {"s": a})]:
+            gone, empty = old(left, right)
+            text = session._lost(left, right) or ""
+            expect = " ".join(x for x in (
+                f"{', '.join(empty[:3])}{f' and {len(empty) - 3} more' if len(empty) > 3 else ''} {'is' if len(empty) == 1 else 'are'} empty now." if empty else "",
+                f"{', '.join(gone[:3])}{f' and {len(gone) - 3} more' if len(gone) > 3 else ''} {'is' if len(gone) == 1 else 'are'} gone now." if gone else "") if x)
+            if expect:
+                expect += " Undo brings it back." if len(empty) + len(gone) == 1 else " Undo brings them back."
+            assert text == expect
