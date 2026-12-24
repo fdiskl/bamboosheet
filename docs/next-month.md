@@ -11,7 +11,7 @@ You cleaned the January file, added columns, made a summary and a chart. Now Feb
 The window tells you:
 
 - which columns are the same, new or missing;
-- which missing column was probably renamed. Untick it if the guess is wrong;
+- which columns are missing. Choose the new column to use instead. A likely one, such as `qty` for `quantity`, is already filled in;
 - which values your steps mention that are not in the new file.
 
 4. Press the button to run. The tables, formulas and charts now show February. One Undo brings January back.

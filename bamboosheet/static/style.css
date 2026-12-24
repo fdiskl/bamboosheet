@@ -1064,7 +1064,14 @@ button.stat { display: inline-flex; align-items: center; line-height: 1; }
 .nf-line { margin: 2px 0; font-size: 12.5px; }
 .nf-line.ok { color: var(--muted); }
 .nf-line.warn { color: var(--pink-text); font-weight: 500; }
-.nf-rename { display: flex; gap: 6px; align-items: flex-start; }
+.nf-fixes { margin: 4px 0 2px; }
+.nf-fix { display: flex; flex-wrap: wrap; gap: 4px 8px; align-items: center; margin: 3px 0; font-size: 12.5px; }
+.nf-fix[hidden], .nf-line[hidden], .nf-guess[hidden] { display: none; }
+.nf-q { flex: 0 1 auto; }
+.nf-fix select, .nf-fix .find-select { min-width: 150px; max-width: 260px; }
+.nf-guess { font-size: 11px; color: var(--muted); border: 1px solid var(--line); border-radius: 9px; padding: 0 7px; }
+.nf-note { font-size: 12px; color: var(--muted); }
+.nf-more { margin: 2px 0 4px; }
 .xl-report { margin: 8px 0 4px; }
 .xl-report.loading { opacity: 0.55; }
 .xl-sec { margin: 8px 0 2px; font-size: 11.5px; letter-spacing: 0.02em; text-transform: uppercase; color: var(--muted); }
