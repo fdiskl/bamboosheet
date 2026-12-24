@@ -30,8 +30,8 @@ from .codegen import OpError, lit
 XLSX_ROWS, XLSX_COLS = 1_048_576, 16_384  # what an Excel worksheet holds (the header row counts)
 MAX_TEXT = 32_767  # characters in one cell
 BIG = 10 ** 15  # Excel keeps 15 significant digits: whole numbers from here on are written as text
-CHUNK = 20_000
-CELLS = 400_000  # cells made into text at a time: a wide sheet takes fewer rows per block
+CHUNK = 20_000  # rows written at once ...
+CELLS = 400_000  # ... and cells: every one is a string in memory until its block is written, so a wide sheet goes in fewer rows
 NATIVE_POINTS = 25_000  # points of one Excel chart: more are left to a picture, which stays readable
 NATIVE_CHARTS = ("bar", "barh", "line", "scatter", "pie")
 PROJECT_URL = "https://github.com/fdiskl/bamboosheet"  # where "Made with BambooSheet" points to
