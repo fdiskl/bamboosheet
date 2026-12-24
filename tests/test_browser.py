@@ -6939,3 +6939,205 @@ def test_find_and_replace_in_a_chosen_number_column_is_enabled_and_says_it_match
     page.wait_for_selector(".backdrop", state="detached")
     assert app.session["sales"]["price"].iloc[0] == 1
     assert app.errors == []
+
+
+# ---- a big Excel file: first rows only, nothing read from disk -------------------------------------------------------
+
+def excel_page(browser, tmp_path, monkeypatch, scheme="light", rows=4000, size=(1440, 900), counted=True, sheets=None):
+    """An Excel sheet of 4,000 rows of which the first 1,000 are loaded (the limits are lowered so that the file stays small)."""
+    from bamboosheet import xlsxbig
+    from test_xlsxbig import make_book
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "state"))
+    monkeypatch.setattr(xlsxbig, "BIG_BYTES", 150_000)
+    monkeypatch.setattr(xlsxbig, "FIRST_CELLS", 4000)
+    work = tmp_path / "work"
+    work.mkdir(exist_ok=True)
+    make_book(work / "big.xlsx", rows, trail=50, sheets=sheets)
+    if not counted:
+        monkeypatch.setattr(xlsxbig, "last_row", lambda *a, **k: {"row": None, "done": False})
+    session = Session(cwd=work, autosave=False)
+    session.open("big.xlsx")
+    server = make_server(session).start()
+    context = browser.new_context(bypass_csp=True, viewport={"width": size[0], "height": size[1]}, color_scheme=scheme)
+    page = context.new_page()
+    errors = []
+    page.on("pageerror", lambda e: errors.append(str(e)))
+    page.goto(server.url + "?debug")
+    page.wait_for_selector(".cell")
+    page.wait_for_selector("#diskbar:not([hidden])")
+    page.errors = errors
+    return page, session, work
+
+
+@pytest.mark.parametrize("scheme, size", [("light", (1440, 900)), ("dark", (1000, 700)), ("dark", (1440, 900)), ("light", (1000, 700))])
+def test_a_big_excel_sheet_says_how_much_is_loaded_and_does_not_scroll_into_the_rest(browser, tmp_path, monkeypatch, scheme, size):
+    page, session, work = excel_page(browser, tmp_path, monkeypatch, scheme=scheme, size=size)
+    bar = page.locator("#diskbar")
+    page.wait_for_function("document.querySelector('#diskbar').innerText.includes('about 4,000')")
+    assert bar.inner_text().startswith("Only the first 1,000 of about 4,000 rows are loaded.")
+    assert bar.get_by_role("button", name="Choose rows and columns...").is_visible()
+    assert bar.get_by_role("button", name=re.compile(r"^Load all")).is_visible()
+    assert page.evaluate("__grid.rows") == 1000 and page.evaluate("__grid.disk") is None   # the rest is not on the grid
+    page.evaluate("__grid.scroller.scrollTop = 5000 * 26")
+    page.wait_for_timeout(300)
+    assert page.evaluate("__grid.rows") == 1000
+    shots(page, f"excel_big_{size[0]}")
+    assert page.errors == []
+    page.close()
+    session.close()
+
+
+def test_a_big_excel_sheet_whose_rows_are_not_counted_says_more_rows_never_a_number(browser, tmp_path, monkeypatch):
+    page, session, work = excel_page(browser, tmp_path, monkeypatch, counted=False)
+    text = page.locator("#diskbar").inner_text()
+    assert text.startswith("Only the first 1,000 rows are loaded; the file has more rows.") and "about" not in text.split(".")[0]
+    assert "4,000" not in text and "4,050" not in text
+    page.close()
+    session.close()
+
+
+def test_loading_all_rows_of_an_excel_sheet_counts_can_be_stopped_and_leaves_the_page_usable(browser, tmp_path, monkeypatch):
+    page, session, work = excel_page(browser, tmp_path, monkeypatch, scheme="dark")
+    page.wait_for_function("document.querySelector('#diskbar').innerText.includes('about 4,000')")
+    from bamboosheet import xlsxbig
+    real = xlsxbig.LazyStrings.__getitem__
+    slow = {"on": True}
+
+    def delayed(self, i):
+        if slow["on"]:
+            time.sleep(0.003)
+        return real(self, i)
+
+    monkeypatch.setattr(xlsxbig.LazyStrings, "__getitem__", delayed)
+    bar = page.locator("#diskbar")
+    bar.get_by_role("button", name=re.compile(r"^Load all")).click()
+    page.wait_for_function("document.querySelector('#diskbar').innerText.startsWith('Loading all rows')", timeout=15000)
+    page.wait_for_function("/Loading all rows… [1-9]/.test(document.querySelector('#diskbar').innerText)", timeout=8000)
+    shots(page, "excel_loading")
+    page.locator(".cell").first.click()   # the page answers while the file is read
+    bar.get_by_role("button", name="Stop").click()
+    page.locator(".toast", has_text="Stopped").wait_for(timeout=30000)
+    page.wait_for_function("document.querySelector('#diskbar').innerText.startsWith('Only the first 1,000')")
+    assert session.state()["sheets"][0]["rows"] == 1000      # nothing was changed
+    slow["on"] = False
+    bar.get_by_role("button", name=re.compile(r"^Load all")).click()
+    page.wait_for_function("__grid.info.rows === 4000", timeout=60000)
+    page.wait_for_selector("#diskbar", state="hidden")
+    assert page.errors == []
+    page.close()
+    session.close()
+
+
+def test_find_in_a_big_excel_sheet_says_the_rest_cannot_be_searched_and_what_to_do(browser, tmp_path, monkeypatch):
+    page, session, work = excel_page(browser, tmp_path, monkeypatch)
+    page.wait_for_function("document.querySelector('#diskbar').innerText.includes('about 4,000')")
+    page.keyboard.press("Control+f")
+    box = page.get_by_role("textbox", name=re.compile("Find", re.I)).first
+    box.fill("no such text anywhere")
+    box.press("Enter")
+    page.wait_for_function("/to search the rest/.test(document.body.innerText)", timeout=8000)
+    text = page.locator("body").inner_text()
+    assert "Load all" in text
+    shots(page, "excel_find")
+    assert page.errors == []
+    page.close()
+    session.close()
+
+
+def test_saving_part_of_an_excel_sheet_is_said_first_and_its_own_file_is_never_replaced_by_it(browser, tmp_path, monkeypatch):
+    page, session, work = excel_page(browser, tmp_path, monkeypatch, scheme="dark")
+    page.wait_for_function("document.querySelector('#diskbar').innerText.includes('about 4,000')")
+    before = (work / "big.xlsx").read_bytes()
+    page.locator('[title^="Save data"]').click()
+    dialog = page.locator(".modal")
+    name = dialog.get_by_label("File name", exact=True)
+    name.fill("part.csv")
+    dialog.get_by_role("button", name="Save", exact=True).click()
+    err = dialog.locator(".err, .error, [role=alert]").first
+    page.wait_for_function("document.querySelector('.modal').innerText.includes('first 1,000 of about 4,000 rows of big.xlsx')")
+    assert not (work / "part.csv").exists()
+    assert dialog.get_by_role("button", name="Load all rows first").is_visible()
+    shots(page, "excel_save_part")
+    dialog.get_by_role("button", name="Save only these rows").click()
+    page.wait_for_function("!document.querySelector('.modal')")
+    assert (work / "part.csv").exists()
+    page.locator(".toast", has_text="first 1,000 of about 4,000").wait_for()
+    # its own file
+    page.locator('[title^="Save data"]').click()
+    name = page.locator(".modal").get_by_label("File name", exact=True)
+    name.fill("big.xlsx")
+    page.locator(".modal").get_by_role("button", name="Save", exact=True).click()
+    page.wait_for_function("document.querySelector('.modal').innerText.includes('replace big.xlsx itself')")
+    assert (work / "big.xlsx").read_bytes() == before
+    assert page.locator(".modal").get_by_role("button", name="Replace the file with this part").is_visible()
+    shots(page, "excel_save_own_file")
+    # the safe choice is the highlighted one and has the focus; Enter in the name never confirms
+    load_first = page.locator(".modal").get_by_role("button", name="Load all rows first")
+    assert "primary" in load_first.get_attribute("class") and load_first.evaluate("e => e === document.activeElement")
+    assert "primary" not in page.locator(".modal").get_by_role("button", name="Replace the file with this part").get_attribute("class")
+    name.focus()
+    name.press("Enter")
+    name.press("Enter")
+    page.wait_for_timeout(500)
+    assert (work / "big.xlsx").read_bytes() == before and page.locator(".modal").is_visible()
+    page.locator(".modal").get_by_role("button", name="Cancel").click()
+    assert (work / "big.xlsx").read_bytes() == before
+    assert page.errors == []
+    page.close()
+    session.close()
+
+
+def test_excel_load_all_rows_first_in_the_save_window_loads_the_sheet_picked_there(browser, tmp_path, monkeypatch):
+    from test_xlsxbig import make_book
+    page, session, work = excel_page(browser, tmp_path, monkeypatch)
+    make_book(work / "other.xlsx", 4000)
+    session.open("other.xlsx")   # a second file: its sheet is the one shown, the sheet of big.xlsx is picked in the window
+    page.reload()
+    page.wait_for_selector(".cell")
+    page.get_by_role("tab", name="other").click()
+    page.wait_for_function("document.querySelector('#diskbar').innerText.includes('about 4,000')")
+    assert len(session._ns["big"]) == 1000 and len(session._ns["other"]) == 1000
+    page.locator('[title^="Save data"]').click()
+    dialog = page.locator(".modal")
+    dialog.get_by_label("Sheet", exact=True).select_option("big")
+    dialog.get_by_role("button", name="Save", exact=True).click()
+    page.wait_for_function("document.querySelector('.modal').innerText.includes('rows of big.xlsx')")
+    dialog.get_by_role("button", name="Load all rows first").click()
+    page.wait_for_function("!document.querySelector('.modal')")
+    page.locator(".toast", has_text="All rows of big are loaded").wait_for()
+    assert len(session._ns["big"]) == 4000 and len(session._ns["other"]) == 1000
+    assert page.errors == []
+    page.close()
+    session.close()
+
+
+def test_a_chart_of_a_big_excel_sheet_says_it_shows_the_loaded_rows_only(browser, tmp_path, monkeypatch):
+    page, session, work = excel_page(browser, tmp_path, monkeypatch)
+    page.wait_for_function("document.querySelector('#diskbar').innerText.includes('about 4,000')")
+    pick_columns(page, "col0", "col2")
+    page.get_by_role("button", name="Chart").click()
+    partial = page.locator(".modal .partial")
+    partial.wait_for()
+    assert partial.inner_text().startswith("Only the first 1,000 of about 4,000 rows are loaded, and the chart shows these.")
+    assert partial.get_by_role("button", name="Read all rows for this chart").count() == 0
+    shots(page, "excel_chart")
+    assert page.errors == []
+    page.close()
+    session.close()
+
+
+def test_choosing_rows_of_a_big_excel_sheet_offers_only_what_it_can_do(browser, tmp_path, monkeypatch):
+    page, session, work = excel_page(browser, tmp_path, monkeypatch)
+    page.get_by_role("button", name="Choose rows and columns...").click()
+    options = page.locator(".modal").get_by_label("Rows", exact=True).locator("option").all_inner_texts()
+    assert options == ["All rows", "From one row to another"]
+    page.locator(".modal").get_by_label("Rows", exact=True).select_option(label="From one row to another")
+    page.locator(".modal").get_by_label("From row", exact=True).fill("101")
+    page.locator(".modal").get_by_label("To row", exact=True).fill("160")
+    page.locator(".modal").get_by_role("button", name="Load", exact=True).click()
+    page.wait_for_function("__grid.info.rows === 60", timeout=20000)
+    page.wait_for_selector("#diskbar:not([hidden])")
+    assert "Only some rows of the file" in page.locator("#diskbar").inner_text()
+    assert page.errors == []
+    page.close()
+    session.close()

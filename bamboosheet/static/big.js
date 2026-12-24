@@ -9,6 +9,7 @@ import { bigChecks, bigSelect, MANY } from './picker.js';
 let now = null;        // the engine's answer for the shown sheet, with the sheet name: {sheet, loaded, rows, rows_known, done, ...}
 let partial = 0;       // rows the open step loaded when it loaded only the start of a file
 let grid = null, bar = null, timer = 0, seq = 0;
+let loading = null;   // while all rows are being read: {t0, seconds}, the bar counts and offers Stop
 
 export const diskNow = () => now;
 // What the whole file will take in memory: the engine's estimate, else about three times its size as text.
@@ -60,6 +61,7 @@ export function syncBig(onChange) {
   call('disk', { sheet: s.name }).then((d) => {
     if (my !== seq) return;
     const ok = d && d.available !== false && d.loaded != null;
+    if (d?.whole) partial = 0;   // an Excel sheet that holds all of its file
     set(ok ? { ...d, sheet: s.name } : null, onChange);
     if (ok && !d.done) timer = setTimeout(() => syncBig(onChange), 1500);
   }).catch(() => { if (my === seq) set(null, onChange); });
@@ -67,7 +69,8 @@ export function syncBig(onChange) {
 
 function set(d, onChange) {
   now = d;
-  grid.setDisk(d ? { sheet: d.sheet, loaded: d.loaded, total: Math.max(d.loaded, d.rows_known ?? d.rows ?? d.loaded) } : null);
+  // an Excel file cannot be read from disk row by row: the grid shows the loaded rows only
+  grid.setDisk(d && d.kind !== 'excel' ? { sheet: d.sheet, loaded: d.loaded, total: Math.max(d.loaded, d.rows_known ?? d.rows ?? d.loaded) } : null);
   render();
   onChange?.();
 }
@@ -79,7 +82,18 @@ function render() {
   if (bar.hidden) return;
   const d = now;
   let text;
-  if (d) {
+  if (loading) {
+    const secs = Math.round((Date.now() - loading.t0) / 1000);
+    bar.append(h('span', { class: 'disk-text', text: `Loading all rows\u2026 ${secs} s${loading.seconds ? ` (about ${secondsText(loading.seconds)} in all)` : ''}` }), h('span', { class: 'grow' }),
+      h('button', { class: 'btn small', onClick: (e) => { e.currentTarget.disabled = true; call('stop').catch(() => {}); } }, 'Stop'));
+    return;
+  }
+  if (d && d.kind === 'excel') {
+    const about = d.rows ? ` of about ${fmtInt(d.rows)}` : '';
+    text = d.chosen ? `Only some rows of the file are loaded (${fmtInt(d.loaded)} rows).`
+      : d.touched ? `This sheet was made from only the first ${fmtInt(d.first)} rows of the file${d.rows ? `, which has about ${fmtInt(d.rows)}` : '; the file has more rows'}.`
+      : d.rows ? `Only the first ${fmtInt(d.loaded)}${about} rows are loaded.` : `Only the first ${fmtInt(d.loaded)} rows are loaded; the file has more rows.`;
+  } else if (d) {
     const total = Math.max(d.loaded, d.rows ?? d.rows_known ?? d.loaded);
     const of = d.done ? fmtInt(d.rows_known ?? total) : `about ${fmtInt(total)}`;
     const part = d.bytes ? ` (${bytesText(d.bytes * d.loaded / Math.max(total, d.loaded, 1))} of ${bytesText(d.bytes)})` : '';
@@ -92,14 +106,25 @@ function render() {
   else if (d?.error) bar.append(h('span', { class: 'disk-warn', text: d.error }));
   bar.append(h('span', { class: 'grow' }),
     h('button', { class: 'btn small', onClick: () => openLoadDialog() }, 'Choose rows and columns...'));
-  const gb = d ? estimateGb(d) : null, secs = d?.seconds;
+  const gb = d && d.kind !== 'excel' ? estimateGb(d) : null, secs = d?.seconds;
   const detail = [gb != null ? `about ${bytesText(gb * 1e9)}` : null, secs != null ? secondsText(secs) : null].filter(Boolean).join(', ');
-  bar.append(h('button', { class: 'btn small', onClick: () => loadAll() }, detail ? `Load all (${detail})` : 'Load all'));
+  bar.append(h('button', { class: 'btn small', onClick: () => loadAll(),
+    title: d?.kind === 'excel' ? 'An Excel sheet is read whole or not at all. Saved once as Parquet or CSV, the same data opens at once and can be scrolled without loading it.' : null },
+  detail ? `Load all (${detail})` : 'Load all'));
 }
 
-export async function loadAll() {
-  const s = sheetInfo(); if (!s) return null;
-  return mutation('load_more', { sheet: s.name, all: true });
+export async function loadAll(sheet) {
+  const s = sheetInfo(); if (!s || loading) return null;
+  if (sheet && sheet !== s.name) {   // another sheet than the shown one (picked in the save window): loaded, said, and not shown with the bar
+    const r = await mutation('load_more', { sheet, all: true });
+    if (r) toast.info(`All rows of ${sheet} are loaded. Save it again.`, 8000);
+    return r;
+  }
+  loading = { t0: Date.now(), seconds: now?.seconds };
+  const tick = setInterval(render, 1000);
+  render();
+  try { return await mutation('load_more', { sheet: s.name, all: true }); }
+  finally { clearInterval(tick); loading = null; render(); }
 }
 
 // Typing into a row that is only on disk: said, with the button.
@@ -164,7 +189,7 @@ export function openLoadDialog() {
 
   function draw() {
     clear(body);
-    const rowsSel = sel([['all', 'All rows'], ['range', 'From one row to another'], ['every', 'Every few rows'], ['where', 'Rows where a column has a value']], st.rows,
+    const rowsSel = sel([['all', 'All rows'], ['range', 'From one row to another'], ...(d.kind === 'excel' ? [] : [['every', 'Every few rows'], ['where', 'Rows where a column has a value']])], st.rows,
       (v) => { st.rows = v; draw(); }, 'Rows');
     body.append(field('Rows', rowsSel));
     if (st.rows === 'range') {
@@ -213,7 +238,7 @@ export function openLoadDialog() {
     else if (st.rows === 'where' && st.value.trim() !== '') rows.where = { col: cols[st.col].label, op: st.op, value: st.value.trim() };
     if (Object.keys(rows).length) out.rows = rows;
     if (st.cols === 'some') out.columns = [...st.chosen].sort((x, y) => x - y).map((i) => cols[i].label);
-    if (!out.rows && !out.columns) out.all = true;
+    if (!out.rows) out.all = true;   // no rows chosen: all of them, whichever columns
     return out;
   }
   // What the rows and columns chosen will take in memory: the engine's estimate for exactly this choice.

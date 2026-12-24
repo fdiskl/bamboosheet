@@ -4,15 +4,19 @@ Excel stops at 1,048,576 rows. BambooSheet has no such limit.
 
 ## What happens when you open one
 
-A large file is not loaded whole. You see the first rows at once, and the rest is read from the disk as you scroll. The window tells you when you are working with a part.
+A large text file (CSV and the like) is not loaded whole. You see the first rows at once, and the rest is read from the disk as you scroll. The window tells you when you are working with a part.
 
-Some things work on the whole file without loading it:
+For these files, some things work on the whole file without loading it:
 
 - scrolling, and going to any row with Ctrl+G
 - **Find** (Ctrl+F), with a button to stop
 - charts, when you choose to read all rows
 
 Everything else works on the rows you loaded. BambooSheet says so, and you can load more.
+
+## Big Excel files
+
+Only the first rows are loaded. The bar above the table says so. Use **Load all** or **Choose rows and columns** for more. **Find** sees only the loaded rows. For frequent use, save the data as Parquet or CSV. Saving a part of a file asks first.
 
 ## Load what you need
 

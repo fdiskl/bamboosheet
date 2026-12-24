@@ -1064,14 +1064,14 @@ export function saveDialog(kind, { reveal } = {}) {
   const sheetSel = isData && sheets.length > 1 ? h('select', { 'aria-label': 'Sheet' }, ...sheets.map((s) => h('option', { value: s.name, text: s.name, selected: s.name === ctx.sheetName }))) : null;
   const name = h('input', { class: 'path', spellcheck: false, 'aria-label': 'File name', value: isData ? (ctx.sheetName || 'data') + '.csv' : 'analysis.py' });
   const err = errorBox();
-  let overwrite = false;
+  let overwrite = false, confirmPart = false, loadFirst = null;   // confirmPart: it was said that only a part of the file is in the sheet
   const withData = h('input', { type: 'checkbox' });
   const dataOpt = !isData && ctx.state?.has_inputs ? h('div', { class: 'field' }, h('label', { class: 'check' }, withData, h('span', { text: 'Include the data' })),
     h('div', { class: 'fhelp', text: 'Some data was passed in from Python, so the script cannot rebuild it. The data is saved next to the script and the script loads it.' })) : null;
   const br = browser({ mode: 'save', onFile: (e) => { name.value = e.name; reset(); }, onDrives: (d) => { ok.disabled = d; } });
   const ok = h('button', { class: 'btn primary', onClick: () => go() }, 'Save');
   let csvShow = () => {};
-  const reset = () => { overwrite = false; ok.textContent = 'Save'; err.textContent = ''; csvShow(); };
+  const reset = () => { overwrite = false; confirmPart = false; loadFirst?.remove(); loadFirst = null; ok.classList.add('primary'); ok.textContent = 'Save'; err.textContent = ''; csvShow(); };
   name.addEventListener('input', reset);
   if (sheetSel) sheetSel.addEventListener('change', () => { name.value = sheetSel.value + (name.value.match(/\.\w+$/)?.[0] || '.csv'); reset(); showCsv(); });
   // CSV only: separator, decimal sign and encoding. "Excel in Europe" is the quick choice for the usual case.
@@ -1099,22 +1099,33 @@ export function saveDialog(kind, { reveal } = {}) {
       h('div', { class: 'fhelp', text: isData ? 'The format follows the extension: .csv, .xlsx, .parquet or .json.' : 'A .py file with # %% cells. Use .ipynb from Export code for a notebook.' })), isData ? csvBox.el : null, err]);
   showCsv();
   m.foot.append(h('button', { class: 'btn', onClick: () => m.close() }, 'Cancel'), ok);
-  name.addEventListener('keydown', (e) => { if (e.key === 'Enter') { e.preventDefault(); go(); } });
+  name.addEventListener('keydown', (e) => { if (e.key === 'Enter') { e.preventDefault(); if (!confirmPart) go(); } });   // once a part was asked about, only a click on the button confirms
   async function go() {
     if (br.drives) { err.textContent = 'Open a drive and a folder first. Files cannot be saved in This PC.'; return; }
     if (!name.value.trim()) { err.textContent = 'Type a file name.'; return; }
     const path = joinPath(br.cur, name.value.trim());
     ok.disabled = true;
     const onError = (e) => {
+      if (e.body?.part) {   // the sheet holds only a part of its file: said before anything is written, and asked again
+        confirmPart = true; err.textContent = e.message;
+        ok.textContent = e.body.replace_source ? 'Replace the file with this part' : 'Save only these rows';
+        ok.classList.remove('primary');   // the safe choice is the highlighted one and has the focus
+        if (!loadFirst) {
+          loadFirst = h('button', { class: 'btn primary', onClick: async () => { m.close(); const { loadAll } = await import('./big.js'); loadAll(sheetSel ? sheetSel.value : ctx.sheetName); } }, 'Load all rows first');
+          ok.before(loadFirst);
+          loadFirst.focus();
+        }
+        return;
+      }
       if (e.status === 409 || e.exists) { overwrite = true; ok.textContent = 'Replace'; err.textContent = 'A file with this name already exists. Press Replace to overwrite it.'; }
       else err.textContent = e.message;
     };
     let r;
     try {
-      if (isData) r = await mutation('save_data', { sheet: sheetSel ? sheetSel.value : ctx.sheetName, path, overwrite, ...(csvNow() ? { options: { sep: sepSel.value, decimal: decSel.value, encoding: encSel.value } } : {}) }, { onError });
+      if (isData) r = await mutation('save_data', { sheet: sheetSel ? sheetSel.value : ctx.sheetName, path, overwrite, ...(confirmPart ? { confirm_part: true } : {}), ...(csvNow() ? { options: { sep: sepSel.value, decimal: decSel.value, encoding: encSel.value } } : {}) }, { onError });
       else r = await mutation('save_script', { path, overwrite, ...(dataOpt && withData.checked ? { with_data: true } : {}) }, { onError });
     } finally { ok.disabled = false; }
-    if (r) { m.close(); const t = await import('./toast.js'); t.info('Saved ' + path + (r.data?.length ? ` and ${r.data.length} data file${r.data.length === 1 ? '' : 's'}` : '')); }
+    if (r) { m.close(); const t = await import('./toast.js'); t.info('Saved ' + path + (r.data?.length ? ` and ${r.data.length} data file${r.data.length === 1 ? '' : 's'}` : '') + '.' + (r.notice ? ' ' + r.notice : ''), r.notice ? 14000 : undefined); }   // the notice stays with the toast: a later toast would hide it
   }
   name.focus(); name.select();
   if (reveal) revealSetting(csvBox, m.el, reveal, { separator: 'Separator', decimal: 'Decimal sign', encoding: 'Encoding', preset: 'Ready-made settings' }[reveal] || reveal);
