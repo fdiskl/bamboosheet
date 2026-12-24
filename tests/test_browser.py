@@ -1308,6 +1308,19 @@ def test_continue_in_code_editor_saves_the_script_and_says_where(app, tmp_path, 
     page.locator(".toast.error", has_text="No code editor was found").wait_for()
 
 
+def test_an_opened_script_is_watched_right_away(app, tmp_path):
+    (tmp_path / "mine.py").write_text("import pandas as pd\n\nsales = pd.read_csv('sales.csv')\n")
+    page = app.page
+    page.get_by_role("button", name="Open", exact=True).first.click()
+    page.wait_for_selector(".file")
+    page.get_by_label("File", exact=True).fill("mine.py")
+    page.get_by_label("File", exact=True).press("Enter")
+    page.wait_for_function("document.title.includes('mine.py')")
+    (tmp_path / "mine.py").write_text("import pandas as pd\n\nsales = pd.read_csv('sales.csv')\nsales['twice'] = sales['price'] * 2\n")
+    page.locator("#editorbar").get_by_role("button", name="Load changes").click()
+    page.wait_for_function("__grid.info.columns.some((c) => c.label === 'twice')")
+
+
 def test_save_script_has_no_data_option_for_plain_files(app):
     page = app.page
     page.get_by_role("button", name="Export code").click()
