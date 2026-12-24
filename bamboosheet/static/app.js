@@ -571,6 +571,7 @@ on('state', ({ state, sheetChanged, fromMutation }) => {
   if (!any) renderEmpty();
   closePopover();
   cancelExample();
+  if (!editorTimer) checkEditor();  // what was just opened may be a script
   if (!hintBar.hidden && hintBar.dataset.sheet !== sheetInfo()?.name) hideHint();
   grid.setSheet(s, state.rev);
   syncRowNums();
