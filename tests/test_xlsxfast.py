@@ -114,3 +114,20 @@ def test_to_excel_writes_the_same_file_with_the_quick_cells(tmp_path):
     for name in old.namelist():
         if name != "docProps/core.xml":  # has the time it was written
             assert old.read(name) == new.read(name), name
+
+
+def test_a_wide_sheet_is_written_in_blocks_of_a_limited_number_of_cells(tmp_path, monkeypatch):
+    """Every cell of a block is a string in memory: 20,000 rows of 15,000 columns at once would need tens of gigabytes."""
+    df = pd.DataFrame(np.arange(60 * 50).reshape(60, 50), columns=[f"c{i}" for i in range(50)])
+    df["c3"] = "a & b"
+    old = written(tmp_path, df, "old.xlsx", False, None, monkeypatch)
+    blocks, real = [], xlsxfast.rows
+    monkeypatch.setattr(xlsxfast, "rows", lambda cells, first: blocks.append((len(cells[0]), len(cells))) or real(cells, first))
+    monkeypatch.setattr(report, "CELLS", 400)
+    new = written(tmp_path, df, "new.xlsx", True, None, monkeypatch)
+    assert len(blocks) == 8 and sum(r for r, _ in blocks) == 60 and max(r * c for r, c in blocks) <= 400
+    assert zipfile.ZipFile(new).read("xl/worksheets/sheet1.xml") == zipfile.ZipFile(old).read("xl/worksheets/sheet1.xml")
+    blocks.clear()
+    monkeypatch.setattr(report, "CELLS", 10)  # fewer than one row has: still a row at a time
+    written(tmp_path, df, "rows.xlsx", True, None, monkeypatch)
+    assert [r for r, _ in blocks] == [1] * 60

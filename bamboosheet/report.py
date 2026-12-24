@@ -30,7 +30,8 @@ from .codegen import OpError, lit
 XLSX_ROWS, XLSX_COLS = 1_048_576, 16_384  # what an Excel worksheet holds (the header row counts)
 MAX_TEXT = 32_767  # characters in one cell
 BIG = 10 ** 15  # Excel keeps 15 significant digits: whole numbers from here on are written as text
-CHUNK = 20_000
+CHUNK = 20_000  # rows written at once ...
+CELLS = 400_000  # ... and cells: every one is a string in memory until its block is written, so a wide sheet goes in fewer rows
 NATIVE_POINTS = 25_000  # points of one Excel chart: more are left to a picture, which stays readable
 NATIVE_CHARTS = ("bar", "barh", "line", "scatter", "pie")
 PROJECT_URL = "https://github.com/fdiskl/bamboosheet"  # where "Made with BambooSheet" points to
@@ -1301,8 +1302,9 @@ def _write_part(ws, sp: SheetPlan, part: Part):
         letters = [L(i) for i in range(1, len(cols) + 1)]
         styles = {j: shared[j].style_id for j in shared}
         qstyle = _quoted_cell(ws, "x").style_id if quoted_cols else None
-    for a in range(part.r0, part.r1, CHUNK):
-        b = min(a + CHUNK, part.r1)
+    step = max(1, min(CHUNK, CELLS // max(1, len(cols))))
+    for a in range(part.r0, part.r1, step):
+        b = min(a + step, part.r1)
         lists = [c.values(a, b) for c in cols]
         quote = {j: cols[j].quoted(a, b) for j in quoted_cols}
         if fast:
