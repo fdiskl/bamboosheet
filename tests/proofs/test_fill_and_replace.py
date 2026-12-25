@@ -14,7 +14,7 @@ from bamboosheet.codegen import OpError
 from small import run
 from test_typing_into_cells import CASES, NUMBERS, TYPED, alike, column
 
-CASES = [*CASES, ("Int64", [3, None, 2**53 + 1, 2]), ("object", [1, True, None]), ("object", [0, False, "1"])]
+CASES = [*CASES, ("Int64", [4, None, 2**53 + 3, 0]), ("object", [1, True, None]), ("object", [0, False, "1"])]
 IDS = [f"{d}-{i}" for i, (d, _) in enumerate(CASES)]
 
 
