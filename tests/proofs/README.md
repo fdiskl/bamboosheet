@@ -33,6 +33,9 @@ ordinary tests stay the right tool for them.
 | `test_shortcuts.py` | results taken over from an earlier run, or worked out for the changed rows only, are those of a full run | every two changes to 7 steps, formulas of two functions |
 | `test_typed_numbers.py` | a typed number or date is read as what it says or not at all | texts of up to 5 characters, every day of two years |
 | `test_opening_files.py` | opening a CSV loses no digit, zero, blank or word | columns of up to 3 cells |
+| `test_opening_excel.py` | opening an Excel file gives the cells in it | columns of up to 3 cells |
+| `test_big_files.py` | a file looked at from disk shows the cells of a normal load | files of 2 rows with 2 cells |
+| `test_typing_into_cells.py` | typing or pasting changes those cells to what was typed, and no other cell | every type of column, one or two cells |
 | `test_excel_writer.py` | the quick Excel writers give the file of openpyxl and pandas | columns of up to 3 cells, every type, every character up to U+3000 |
 | `test_chart_numbers.py` | bars, lines and pies get the numbers of plain Python | up to a size |
 | `test_access.py` | only the page opened with the secret link can read or change anything | every combination of host, origin and secret, every call |
@@ -63,10 +66,9 @@ Helpers: `prover.py` (Z3 on ordinary Python code), `small.py` (all small tables)
 ## What could come next
 
 - Opening a CSV: dates, decimal commas and quoted cells the way `test_opening_files.py` does numbers.
-- Opening an Excel file: text, numbers, dates and blanks of every small column.
-- Charts: stacked percent, error bars, `top` and `sort`, dates by month or quarter in `test_chart_numbers.py`.
-- Texts typed into a cell (`infer_cell`, `edit_kind`): what a column becomes after one edit of every kind.
-- `disk.py`: sorting and filtering a file too big for memory against pandas, for all small files and block sizes.
+- Charts: stacked percent, error bars, dates by month or quarter in `test_chart_numbers.py`.
+- Searching a big file from disk (`hits`, `row_at`, `row_pos` in `disk.py`) against a plain search of the loaded sheet.
+- `fill_missing` and `replace` with values of every sort, the way `test_typing_into_cells.py` does typing.
 - `rowaxis.py` and `messy.py` guess what a person means. There is no definition to prove: leave them to examples.
 
 Run them with `.venv/bin/pytest tests/proofs`.
