@@ -1,7 +1,8 @@
 """EVERY CASE up to a size: dates and decimal commas in a CSV file are read as what they say, all cells of a column by one rule.
 
 All columns of up to 3 cells out of the ones below. A column may be left as text; if it is read, there must be one way of writing
-(day first or month first; a comma or a point for decimals) that gives every value in it, and a blank stays blank.
+(day first or month first; a comma or a point for decimals) that gives every value in it, and a blank stays blank. In quotes: up to 2
+cells, 3 with --full.
 """
 
 import pandas as pd
@@ -9,7 +10,7 @@ import pytest
 
 from bamboosheet.session import Session
 
-from small import lists_of
+from small import FULL, lists_of
 
 DATES = {"": None, "2024-02-29": [(2024, 2, 29)] * 2, "01/02/2024": [(2024, 2, 1), (2024, 1, 2)], "13/02/2024": [(2024, 2, 13), None], "02/13/2024": [None, (2024, 2, 13)],
          "2.1.2024": [(2024, 1, 2), (2024, 2, 1)], "2024-02-30": [None] * 2, "2024-02-29 12:30": [(2024, 2, 29, 12, 30)] * 2, "x": [None] * 2}
@@ -45,7 +46,7 @@ def same(v, want):
 def test_every_small_column(rules, first, quote, tmp_path, monkeypatch):
     monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "state"))
     table, wrong, read = {"dates": DATES, "commas": COMMAS}[rules], [], 0
-    for rest in lists_of(list(table), 2):
+    for rest in lists_of(list(table), 1 if quote and not FULL else 2):
         cells = (first, *rest)
         got = opened(tmp_path, cells, quote)
         read += any(not isinstance(v, str) for v in got)

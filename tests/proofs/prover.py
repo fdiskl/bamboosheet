@@ -64,8 +64,8 @@ class Path:
         self.solver.add(*[_z(f) for f in facts])
 
     def ask(self, question) -> bool:
-        if self.asked == len(self.answers):
-            self.answers.append(True)
+        if self.asked == len(self.answers):  # a new question: a "yes" that cannot be is not followed ("unknown" is)
+            self.answers.append(self.solver.check(question) != z3.unsat)
         answer = self.answers[self.asked]
         self.asked += 1
         self.solver.add(question if answer else z3.Not(question))

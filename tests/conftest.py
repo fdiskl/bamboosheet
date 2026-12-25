@@ -26,6 +26,10 @@ def pytest_addoption(parser):
     parser.addoption("--full", action="store_true", help="run the full suite, not only the main one")
 
 
+def pytest_configure(config):
+    os.environ["PROOFS_FULL"] = "1" if config.getoption("--full") else "0"  # read by tests/proofs/small.py, in the workers too
+
+
 def pytest_xdist_auto_num_workers(config):
     if os.environ.get("PYTEST_XDIST_AUTO_NUM_WORKERS"):
         return None

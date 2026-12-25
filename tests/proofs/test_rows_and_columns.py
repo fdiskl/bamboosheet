@@ -1,7 +1,8 @@
 """EVERY CASE up to a size: operations that go down the rows or move cells do what their name says, to each cell.
 
 All tables of up to 3 or 4 rows with a key that is blank, a or b and a number that is blank, 1 or 2. The rows have labels that
-are not their numbers, as after a sort or a filter.
+are not their numbers, as after a sort or a filter. Of the 3-row tables, those where the key b comes before a are run only with --full
+(small.named_first).
 """
 
 import itertools

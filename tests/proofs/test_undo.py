@@ -1,12 +1,14 @@
 """EVERY CASE up to a length: undo and redo always bring back exactly what was there, and the script always makes the sheet shown.
 
-All sequences of 5 actions out of: a change, another change, editing the first change, deleting the last one, undo, redo. The
+All sequences of 4 actions (5 with --full) out of: a change, another change, editing the first change, deleting the last one, undo, redo. The
 expected state is kept by the simplest history there is, a list of sheets and a position in it.
 """
 
 import itertools
 
 import pytest
+
+from small import FULL
 
 from bamboosheet.codegen import OpError
 from bamboosheet.session import Session
@@ -40,7 +42,7 @@ def check(s, steps, history, at):
 @pytest.mark.parametrize("second", ACTIONS)
 def test_every_sequence_of_changes_undos_and_redos(first, second, tmp_path, monkeypatch):
     monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path))
-    for rest in itertools.product(ACTIONS, repeat=3):
+    for rest in itertools.product(ACTIONS, repeat=3 if FULL else 2):
         s = Session(autosave=False)
         s.add_code("t = pd.DataFrame({'a': [3, 1, 2]})")
         s._hist, s._pos = s._hist[-1:], 0  # the sheet is there from the start

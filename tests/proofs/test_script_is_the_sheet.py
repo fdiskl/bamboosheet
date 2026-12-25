@@ -3,7 +3,7 @@
 A sheet with formulas that read each other, a running total, a share of the total and a lookup in a second sheet. All
 sequences of 3 changes out of the ones below, which are the sorts there are: a cell a formula reads, the other sheet, rows that
 move, go or come, a column that gets another name. After every change the script is run from nothing and must give the same
-sheets; then undo must give every state again, from the last to the first, and redo forward.
+sheets; undo must give the state before and redo the one after.
 """
 
 import itertools
@@ -60,29 +60,37 @@ def formulas_hold(s):
 
 @pytest.mark.parametrize("first", CHANGES)
 def test_every_sequence_of_changes(first, tmp_path, monkeypatch):
+    """The sequences are walked like a tree: make a change, check, undo, redo, go on from there, and undo to make the next one. A sequence
+    is not built from nothing each time, and every undo and redo happens with every history before it."""
     monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path))
-    for rest in itertools.product(CHANGES, repeat=2):
-        s = Session(autosave=False)
-        s.add_code(START)
-        for name, text in FORMULAS.items():
-            s.add_op("add_column", "t", {"name": name, "formula": text})
-        states, done = [shown(s)], (first, *rest)
-        for change in done:
-            op, sheet, params = CHANGES[change]
-            try:
-                s.add_op(op, sheet, params)
-            except OpError:  # refused (a second rename to the same name): nothing may have changed
-                assert same(shown(s), states[-1]), done
-                continue
-            states.append(shown(s))
-            assert same(from_script(s), states[-1]), (done, change)
-            formulas_hold(s)
-        for back in reversed(states[:-1]):
-            s.undo()
-            assert same(shown(s), back), done
-        for on in states[1:]:
-            s.redo()
-            assert same(shown(s), on), done
+    s = Session(autosave=False)
+    s.add_code(START)
+    for name, text in FORMULAS.items():
+        s.add_op("add_column", "t", {"name": name, "formula": text})
+    seen = []
+
+    def walk(done, before):
+        try:
+            s.add_op(*CHANGES[done[-1]])
+        except OpError:  # refused (a second rename to the same name): nothing may have changed, and what follows is a shorter sequence
+            assert same(shown(s), before), done
+            return
+        after = shown(s)
+        assert same(from_script(s), after), done
+        formulas_hold(s)
+        s.undo()
+        assert same(shown(s), before), done
+        s.redo()
+        assert same(shown(s), after), done
+        seen.append(done)
+        if len(done) < 3:
+            for change in CHANGES:
+                walk((*done, change), after)
+        s.undo()
+        assert same(shown(s), before), done
+
+    walk((first,), shown(s))
+    assert len(seen) > 60
 
 
 @pytest.mark.full
