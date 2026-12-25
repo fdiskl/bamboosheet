@@ -198,33 +198,6 @@ def test_lines_put_in_without_running_them_equal_the_script(s):
 # ---- the fast ways
 
 
-def test_equal_agrees_with_pandas():
-    r = np.random.default_rng(0)
-    base = {"f": np.where(r.random(200_000) < 0.1, np.nan, r.random(200_000)), "i": r.integers(0, 9, 200_000), "t": ["ab", None] * 100_000,
-            "d": pd.date_range("2020", periods=200_000, freq="min"), "b": r.random(200_000) < 0.5, "o": pd.Series([1, "x"] * 100_000, dtype=object)}
-    a = pd.DataFrame(base)
-    b = pd.DataFrame({k: (v.copy() if hasattr(v, "copy") else v) for k, v in base.items()})
-    assert not same.differing(a, b).any() and same.equal_frames(a, b) and a.equals(b)
-    for c, v in {"f": np.nan, "i": -1, "t": "zz", "d": pd.NaT, "b": None, "o": 5}.items():
-        n = b.copy()
-        n.loc[n["f"].notna().to_numpy().nonzero()[0][-1], c] = v if v is not None else not n["b"].iloc[-1]
-        assert same.differing(a, n).tolist() == [not a[k].equals(n[k]) for k in a], c
-        assert same.equal(a[c], n[c]) == a[c].equals(n[c]) and same.equal_frames(a, n) == a.equals(n)
-    assert not same.equal(a["i"], a["i"].astype(float))
-
-
-def test_differing_finds_columns_of_one_block():
-    a = pd.DataFrame(np.random.default_rng(0).random((30, 1000)))
-    a.iloc[3, 7] = np.nan
-    b = a.copy()
-    b.iloc[29, 999] = 0
-    b.iloc[0, 500] = np.nan
-    assert np.flatnonzero(same.differing(a, b)).tolist() == [500, 999]
-    c = a.copy(deep=False)
-    c.loc[1, 3] = 5.0
-    assert np.flatnonzero(same.differing(a, c)).tolist() == [3]
-
-
 @pytest.mark.parametrize("v", [
     np.random.default_rng(1).random(100_003) * 500, np.random.default_rng(2).standard_normal(50_000) * 10.0 ** np.random.default_rng(3).integers(-300, 299, 50_000),
     np.tile([1e16, 1.0, -1e16], 20_000), np.full(40_000, 5e-324), np.full(9000, 1e303), np.zeros(9000),

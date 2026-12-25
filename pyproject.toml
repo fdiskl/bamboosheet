@@ -31,7 +31,7 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-dev = ["pytest", "pytest-xdist", "playwright"]
+dev = ["pytest", "pytest-xdist", "playwright", "z3-solver"]
 
 [project.urls]
 Homepage = "https://github.com/fdiskl/bamboosheet"
@@ -48,5 +48,6 @@ bamboosheet = ["static/*", "static/**/*", "data/*"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+pythonpath = [".", "tests/proofs"]
 addopts = "-n auto --dist=worksteal"
 markers = ["full: only in the full suite (pytest --full)"]
