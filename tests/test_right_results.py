@@ -683,3 +683,45 @@ def test_excel_text_code_beside_numbers(tmp_path, cells, code):
     exec("\n".join(x.code for x in g), ns)
     got = ns["c"]["h"].tolist()
     assert code in got and [v for v in got if not isinstance(v, str) and not pd.isna(v)] == [v for v in cells if v is not None and not isinstance(v, str)]
+
+
+# ---- replace of a whole cell in a mixed column, mean of a big Int64, search of letters that are one letter in lower case
+
+@pytest.mark.parametrize("cells, find, want", [
+    ([True, 1, "1", 2, 1.0], "1", [True, 5, 5, 2, 5]),
+    ([True, 1, 2], "true", [5, 1, 2]),
+    ([True, 1.0, "true"], "true", [5, 1.0, 5]),
+    ([True, "1", 2], "1", [True, 5, 2]),
+    ([1, "1.5", 1.5, "a"], "1.5", [1, 5, 5, "a"]),
+])
+def test_whole_cell_replace_in_a_mixed_column_keeps_truth_and_number_apart(cells, find, want):
+    t = pd.DataFrame({"a": pd.Series(cells, dtype=object)})
+    got = run("replace", "t", dict(cols=[0], find=find, replace="5", whole_cell=True), {"t": t})[1]["t"]["a"].tolist()
+    assert got == want and [type(x) is bool for x in got] == [type(x) is bool for x in want]
+
+
+def test_whole_cell_replace_stays_short_without_a_mixed_cell():
+    t = pd.DataFrame({"a": pd.Series([1, 2, "x"], dtype=object)})
+    assert run("replace", "t", dict(cols=[0], find="1", replace="5", whole_cell=True), {"t": t})[0].code.endswith("replace(1, 5)")
+
+
+def test_mean_of_a_big_int_column_keeps_the_number_that_is_not_blank():
+    t = pd.DataFrame({"a": pd.array([1, None, 2**53 + 1, 2], dtype="Int64")})
+    got = run("fill_missing", "t", dict(cols=[0], method="mean"), {"t": t})[1]["t"]["a"].tolist()
+    assert got[2] == 2**53 + 1
+    t["g"] = ["x", "x", "x", "x"]
+    got = run("fill_missing", "t", dict(cols=[0], method="mean", by=[1]), {"t": t})[1]["t"]["a"].tolist()
+    assert got[2] == 2**53 + 1
+
+
+def test_search_in_a_file_finds_letters_equal_in_lower_case_and_a_long_text_over_a_block_end(tmp_path):
+    from bamboosheet import disk
+    p = tmp_path / "f.csv"
+    long = "ж" * 33
+    p.write_text("h\n" + "x\n" * 10 + long + "\n", encoding="utf-8")
+    d = disk.TextDisk(p, dict(sep=",", encoding="utf-8", header=True, skip=0, args={}, after=0, columns=["h"]), ["h"], [object], autostart=False)
+    at = p.read_bytes().index(long.encode())
+    assert at in list(d.hits(long, 0, at + 1, block=at - 3))
+    for typed, other in [("ß", "ẞ"), ("å", "Å"), ("ω", "Ω"), ("K", "k"), ("K", "K")]:
+        raw, pattern = d._anchor(typed)
+        assert pattern.search(other.encode()), (typed, other)

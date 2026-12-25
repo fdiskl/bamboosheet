@@ -22,11 +22,16 @@ SUMMARIES = {"sum": sum, "mean": statistics.mean, "median": statistics.median, "
 
 def numbers(df, **params):
     """`data` of the chart: the numbers it draws."""
+    return drawn(df, **params)["data"]
+
+
+def drawn(df, **params):
+    """All tables that the lines before the drawing make: `data`, and `err` or `lo` and `hi` for error bars."""
     tree = ast.parse(charts.generate({"sheet": "t", **params}, {"t": df}, False)[0])
-    tree.body = [n for n in tree.body if isinstance(n, ast.Assign) and isinstance(n.targets[0], ast.Name) and n.targets[0].id in ("data", "keep")]
+    tree.body = [n for n in tree.body if isinstance(n, ast.Assign) and isinstance(n.targets[0], ast.Name) and n.targets[0].id in ("data", "keep", "err", "lo", "hi")]
     ns = {"pd": pd, "np": np, "t": df.copy()}
     exec(compile(tree, "<chart>", "exec"), ns)
-    return ns["data"]
+    return ns
 
 
 def summary(how, values):
@@ -98,3 +103,63 @@ def test_top_and_sort_only_choose_and_order_the_bars(sort, top):
             assert list(got) == sorted(got), cells
         elif sort:
             assert there == sorted(there, reverse=sort == "value_desc"), (cells, got)
+
+
+@pytest.mark.parametrize("errors", ["std", "sem", "ci95", "minmax", "percent"])
+def test_error_bars_are_those_of_the_rows_behind_each_bar(errors):
+    """Rows of two categories in every order, with blanks. A spread needs two numbers: with one there is no error bar."""
+    for cells, t in key_number_tables(4 if errors in ("std", "minmax") else 3, (None, 1.0, 4.0)):
+        groups = {}
+        for k, v in cells:
+            if k is None:
+                break  # a blank category is proved above
+            groups.setdefault(k, []).extend([] if v is None else [v])
+        else:
+            if not any(groups.values()):
+                continue
+            ns = drawn(t, kind="bar", x=0, y=[1], agg="mean", errors=errors, **({"error_value": 10} if errors == "percent" else {}))
+            for k, v in groups.items():
+                std = statistics.stdev(v) if len(v) > 1 else None
+                mean = statistics.mean(v) if v else None
+                if errors == "minmax":
+                    want, got = (mean - min(v), max(v) - mean) if v else (None, None), (plain(ns["lo"][k]), plain(ns["hi"][k]))
+                    assert got == pytest.approx(want), cells
+                    continue
+                want = {"std": std, "sem": std and std / len(v) ** 0.5, "ci95": std and 1.96 * std / len(v) ** 0.5, "percent": mean and mean * 0.1}[errors]
+                want = 0.0 if std == 0 and errors != "percent" else want
+                assert plain(ns["err"][k]) == (pytest.approx(want) if want is not None else None), (cells, k)
+
+
+@pytest.mark.parametrize("by", ["month", "quarter", "year"])
+def test_dates_by_period(by):
+    """Every table of up to 2 rows of dates around the ends of periods: each row is counted in the period of its date, once."""
+    days = [None, "2023-12-31", "2024-01-01", "2024-03-31", "2024-04-01"]
+    name = {"month": lambda d: d[:7], "quarter": lambda d: f"{d[:4]}Q{(int(d[5:7]) + 2) // 3}", "year": lambda d: d[:4]}[by]
+    for cells in lists_of(list(itertools.product(days, (None, 1.0, 2.0))), 2, 1):
+        want = {}
+        for d, v in cells:
+            if d is not None:
+                want.setdefault(name(d), []).append(v)
+        if not any(v is not None for vs in want.values() for v in vs):
+            continue
+        t = pd.DataFrame({"d": pd.to_datetime(pd.Series([d for d, _ in cells])), "v": pd.Series([v for _, v in cells], dtype="float64")})
+        got = {str(k): plain(v) for k, v in numbers(t, kind="bar", x=0, y=[1], agg="sum", x_by=by).items()}
+        assert {k: v for k, v in got.items() if v is not None} == {k: summary("sum", v) for k, v in want.items() if summary("sum", v) is not None}, (cells, got)
+        assert list(got) == sorted(got) and set(want) <= set(got), cells
+
+
+def test_stacked_shares():
+    """Every table of 2 categories by 2 groups: each part is its share of the bar, and the parts of a bar make 100 %.
+    Negative numbers are left out: what a share of them should be is not decided."""
+    for values in itertools.product((None, 0.0, 1.0, 3.0), repeat=4):
+        t = pd.DataFrame({"k": ["a", "a", "b", "b"], "g": ["u", "v", "u", "v"], "v": pd.Series(values, dtype="float64")})
+        try:
+            data = numbers(t, kind="bar", x=0, y=[2], group=1, agg="sum", stacked="percent")
+        except OpError:
+            assert not any(values)
+            continue
+        for k, parts in (("a", values[:2]), ("b", values[2:])):
+            total = sum(v or 0 for v in parts)
+            for g, v in zip("uv", parts):
+                got = plain(data.loc[k, g]) if k in data.index and g in data.columns else None
+                assert (got or 0) == (pytest.approx(100 * (v or 0) / total) if total else 0), (values, k, g, got)

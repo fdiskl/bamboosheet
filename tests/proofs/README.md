@@ -34,10 +34,13 @@ ordinary tests stay the right tool for them.
 | `test_typed_numbers.py` | a typed number or date is read as what it says or not at all | texts of up to 5 characters, every day of two years |
 | `test_opening_files.py` | opening a CSV loses no digit, zero, blank or word | columns of up to 3 cells |
 | `test_opening_excel.py` | opening an Excel file gives the cells in it | columns of up to 3 cells |
+| `test_opening_dates_and_commas.py` | dates and decimal commas of a CSV are read as what they say, a whole column by one rule | columns of up to 3 cells |
+| `test_search_big_files.py` | searching a file on disk finds what a look at every cell finds | files of 3 rows, blocks of 3 bytes, every letter in its forms |
 | `test_big_files.py` | a file looked at from disk shows the cells of a normal load | files of 2 rows with 2 cells |
 | `test_typing_into_cells.py` | typing or pasting changes those cells to what was typed, and no other cell | every type of column, one or two cells |
+| `test_fill_and_replace.py` | filling changes the blanks only, replacing the cells that hold the value only | every type of column, 20 texts |
 | `test_excel_writer.py` | the quick Excel writers give the file of openpyxl and pandas | columns of up to 3 cells, every type, every character up to U+3000 |
-| `test_chart_numbers.py` | bars, lines and pies get the numbers of plain Python | up to a size |
+| `test_chart_numbers.py` | bars, lines and pies, their error bars and their months get the numbers of plain Python | up to a size |
 | `test_access.py` | only the page opened with the secret link can read or change anything | every combination of host, origin and secret, every call |
 
 Helpers: `prover.py` (Z3 on ordinary Python code), `small.py` (all small tables).
@@ -65,10 +68,10 @@ Helpers: `prover.py` (Z3 on ordinary Python code), `small.py` (all small tables)
 
 ## What could come next
 
-- Opening a CSV: dates, decimal commas and quoted cells the way `test_opening_files.py` does numbers.
-- Charts: stacked percent, error bars, dates by month or quarter in `test_chart_numbers.py`.
-- Searching a big file from disk (`hits`, `row_at`, `row_pos` in `disk.py`) against a plain search of the loaded sheet.
-- `fill_missing` and `replace` with values of every sort, the way `test_typing_into_cells.py` does typing.
+- Charts: several value columns and lines split by a group in `test_chart_numbers.py`.
+- `change_type` in `ops.py`: every text to a number, date, truth value and back.
+- `fill_extended` in `prep.py`: filling per group and interpolating against the definition.
+- Filters (`filter` with every comparison) on every type of column, the way `test_fill_and_replace.py` does replacing.
 - `rowaxis.py` and `messy.py` guess what a person means. There is no definition to prove: leave them to examples.
 
 Run them with `.venv/bin/pytest tests/proofs`.

@@ -1676,6 +1676,8 @@ def fill_missing(ctx: Ctx) -> Generated:
             if pd.isna(stat):
                 continue
             cast = 'astype("Float64")' if kind_of(series.dtype) == "int" and is_nullable(series.dtype) and stat != int(stat) else None
+            if cast and _inexact(series, None):  # float would change a number that is not blank: the column becomes general
+                cast = "astype(object)"
             items.append((i, cast, f"fillna({ctx.ref(i)}.{method}())"))
         if not items:
             raise OpError(f"There are no numbers to take the {method} of.")
@@ -2048,6 +2050,26 @@ def text_clean(ctx: Ctx) -> Generated:
     return Generated(f"{verb} {names(ctx, cols)}", code)
 
 
+def _object_match(series: pd.Series, find: str, found) -> str | None:
+    """Test of one cell (v) for a mixed column when pandas' own equality is not enough: a truth value is never a number, and a
+    text that reads as `found` is the same thing to the reader. None when the column holds no such cell (plain replace is right)."""
+    is_bool = lambda v: isinstance(v, (bool, np.bool_))  # noqa: E731
+    cells = series.dropna().tolist()
+    flag = "isinstance(v, (bool, np.bool_))"
+    if is_bool(found):
+        mixed = any(not is_bool(v) and isinstance(v, (int, float, np.number)) and v == found for v in cells)
+        typed = f"{flag} and v == {value_lit(found)}" if mixed else f"v == {value_lit(found)}"
+    elif isinstance(found, (int, float, np.number)):
+        mixed = any(is_bool(v) and v == found for v in cells)
+        typed = f"v == {value_lit(found)} and not {flag}" if mixed else f"v == {value_lit(found)}"
+    else:
+        mixed, typed = False, f"v == {value_lit(found)}"
+    text = not isinstance(found, str) and any(isinstance(v, str) and v == find for v in cells)
+    if not mixed and not text:
+        return None
+    return f"v is not pd.NA and (({typed})" + (f" or v == {lit(find)})" if text else ")")
+
+
 def _whole_cell_items(ctx: Ctx, cols: list[int], find: str, new: str, explicit: bool) -> list:
     """[(column, cast, call)] that change the cells equal to `find` (read as the column's own kind of value) to `new`."""
     items = []
@@ -2080,6 +2102,10 @@ def _whole_cell_items(ctx: Ctx, cols: list[int], find: str, new: str, explicit: 
         replacement = MISSING if new == "" else read(series, new, _locale(ctx))
         cast, na = fit(series.dtype, [replacement], series)
         code_new = na if replacement is MISSING else value_lit(replacement)
+        test = _object_match(series, find, found) if ctx.kind(i) == "object" and vk == "infer" else None
+        if test:
+            items.append((i, cast, f"mask({ctx.col_expr(i)}.map(lambda v: {test}), {code_new})"))
+            continue
         items.append((i, cast, f"replace({value_lit(found)}, {code_new})"))
         if memo:
             shared[series.dtype] = (cast, f"replace({value_lit(found)}, {code_new})")
