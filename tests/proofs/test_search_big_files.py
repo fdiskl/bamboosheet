@@ -2,7 +2,8 @@
 
 All files of 2 rows (3 rows with fewer sorts of cells) of 2 cells: capitals, quotes, line breaks, separators inside cells, letters of more
 than one byte. From every cell, forwards and backwards, with and without rows that are loaded already. The file is read 3 bytes at a time,
-so every place where a block can end is met (these files only with --full); a quarter of the files is in an older encoding (cp1257). A plain look: the text of the cell, capitals ignored, holds the text looked for.
+so every place where a block can end is met. Without --full only every 8th of these files is searched; with it all, a quarter of them in an older
+encoding (cp1257). A plain look: the text of the cell, capitals ignored, holds the text looked for.
 """
 
 import csv
@@ -64,8 +65,8 @@ def session(tmp_path, monkeypatch):
 FILES = [list(rows) for rows in itertools.product(itertools.product(CELLS, repeat=2), repeat=2)] + [list(rows) for rows in itertools.product(itertools.product(FEW, repeat=2), repeat=3)]
 
 
-@pytest.mark.full
-@pytest.mark.parametrize("part", range(8))
+# one eighth of the files in the ordinary run (every 8th, so of 2 and of 3 rows, both line ends), all of them with --full
+@pytest.mark.parametrize("part", [p if p == 2 else pytest.param(p, marks=pytest.mark.full) for p in range(8)])
 def test_every_small_file(part, session, tmp_path):
     p, wrong, enc = tmp_path / "f.csv", [], "cp1257" if part % 4 == 3 else "utf-8"
     for i, rows in enumerate(FILES[part::8]):

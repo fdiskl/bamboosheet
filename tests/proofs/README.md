@@ -35,7 +35,7 @@ ordinary tests stay the right tool for them.
 | `test_opening_files.py` | opening a CSV loses no digit, zero, blank or word | columns of up to 3 cells |
 | `test_opening_excel.py` | opening an Excel file gives the cells in it | columns of up to 3 cells |
 | `test_opening_dates_and_commas.py` | dates and decimal commas of a CSV are read as what they say, a whole column by one rule | columns of up to 3 cells, in quotes 2; `--full`: 3 in quotes too |
-| `test_search_big_files.py` | searching a file on disk finds what a look at every cell finds | every letter in its forms, long texts across blocks; `--full`: also every file of 3 rows, read in blocks of 3 bytes |
+| `test_search_big_files.py` | searching a file on disk finds what a look at every cell finds | every letter in its forms, long texts across blocks; every 8th file of 2 and 3 rows, read in blocks of 3 bytes; `--full`: all of them |
 | `test_big_files.py` | a file looked at from disk shows the cells of a normal load | every two rows after each other, files of one row; `--full`: files of 2 rows |
 | `test_typing_into_cells.py` | typing or pasting changes those cells to what was typed, and no other cell | every type of column, one or two cells |
 | `test_fill_and_replace.py` | filling changes the blanks only, replacing the cells that hold the value only | every type of column, 20 texts |
@@ -49,7 +49,8 @@ Helpers: `prover.py` (Z3 on ordinary Python code), `small.py` (all small tables)
 
 The ordinary run keeps what guards the cells of a sheet, the numbers of charts and access to the page. `pytest --full` adds:
 
-- **Searching every small file** (`test_search_big_files.py`): a mistake here misses a hit; no cell changes.
+- **Searching the other 7/8 of the small files** (`test_search_big_files.py`): a mistake here misses a hit; no cell changes. The ordinary
+  run searches every 8th, without the older encoding.
 - **Top and sort, and error bars, of charts** (`test_chart_numbers.py`): which bars are shown and in what order, and the whiskers. The
   error bars of std and min/max also go up to 4 rows there.
 - **Larger sizes**: undo sequences of 5; quoted cells up to 3; files of two rows; every first change of `test_shortcuts.py`, each pair
@@ -94,3 +95,4 @@ The ordinary run keeps what guards the cells of a sheet, the numbers of charts a
 - `rowaxis.py` and `messy.py` guess what a person means. There is no definition to prove: leave them to examples.
 
 Run them with `.venv/bin/pytest tests/proofs`, all sizes with `--full`.
+A test that runs longer than 60 s fails (`pyproject.toml`), and `mistakes.py` stops after 120 s per mistake and prints `HANGS`.

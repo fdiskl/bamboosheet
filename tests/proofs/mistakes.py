@@ -3,11 +3,12 @@
     .venv/bin/python tests/proofs/mistakes.py [part of a proof's name]
 
 Run it after a proof was changed or made faster. "MISSED" means that the proof does not see the mistake any more; "NOT PLANTED"
-that the code has changed and the mistake needs another place.
+that the code has changed and the mistake needs another place, "HANGS" that with it a test did not come to an end in time.
 """
 
 import os
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -49,8 +50,8 @@ MISTAKES = [
     ("disk.py", "closes = edge[before], edge[after]", "closes = edge[before], edge[before]", "big_files"),
     ("disk.py", "            if j < 0 or j > cuts:", "            if j < 0 or j >= cuts:", "big_files"),
     ("disk.py", "else 4 * len(text))", "else 64)", "search_big_files"),
-    ("disk.py", "k * self.stride + rows", "k * self.stride + rows + (k > 1)", "search_big_files", "full"),
-    ("session.py", "if (j > after if step == 1 else j < after)", "if (j >= after if step == 1 else j < after)", "search_big_files", "full"),
+    ("disk.py", "k * self.stride + rows", "k * self.stride + rows + (k > 1)", "search_big_files"),
+    ("session.py", "if (j > after if step == 1 else j < after)", "if (j >= after if step == 1 else j < after)", "search_big_files"),
     ("ops.py", "or _inexact(series, skip):", ":", "typing_into_cells"),
     ("ops.py", "if n > 1 and small:", "if False:", "typing_into_cells"),
     ("ops.py", r'if re.fullmatch(r"[+-]?0\d+", t) or', "if", "typing_into_cells"),
@@ -58,6 +59,30 @@ MISTAKES = [
     ("ops.py", '{lit(find)}, {lit(new)}, regex=False)"', '{lit(find)}, {lit(new)}, regex=True)"', "fill_and_replace"),
     ("ops.py", "if cast and _inexact(series, None):", "if False:", "fill_and_replace"),
 ]
+
+
+LIMIT = 120  # seconds for the proof of one mistake
+
+
+def run(args, folder):
+    """What pytest wrote, or None when it was stopped after LIMIT seconds, together with every process it started."""
+    p = subprocess.Popen(args, cwd=folder, env={**os.environ, "PYTHONDONTWRITEBYTECODE": "1"}, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                         start_new_session=True)
+    try:
+        return p.communicate(timeout=LIMIT)
+    except subprocess.TimeoutExpired:
+        return None
+    finally:
+        if p.poll() is None:  # out of time, or Ctrl+C: the group of its own would else go on
+            os.killpg(p.pid, signal.SIGKILL)
+            p.communicate()
+
+
+def verdict(output):
+    if output is None or "Timeout (0:" in output[0] + output[1]:  # stopped here, or one test by faulthandler_timeout (pyproject.toml)
+        return "HANGS"
+    out = output[0]
+    return "caught" if " failed" in out and " error" not in out.splitlines()[-1] else "MISSED"  # an import error is no proof
 
 
 def main(only=""):
@@ -73,8 +98,7 @@ def main(only=""):
             if text.count(code) == 1:
                 p.write_text(text.replace(code, wrong), encoding="utf-8")
                 args = [sys.executable, "-m", "pytest", "-q", "-x", "-p", "no:cacheprovider", *(["--full"] if full else []), f"tests/proofs/test_{proof}.py"]
-                r = subprocess.run(args, cwd=folder, env={**os.environ, "PYTHONDONTWRITEBYTECODE": "1"}, capture_output=True, text=True)
-                began = "caught" if " failed" in r.stdout and " error" not in r.stdout.splitlines()[-1] else "MISSED"  # an import error is no proof
+                began = verdict(run(args, folder))
                 p.write_text(text, encoding="utf-8")
             bad += began != "caught"
             print(f"{began:11} {proof:18} {file}: {wrong.strip()[:80] or 'taken out: ' + code[:60]}", flush=True)

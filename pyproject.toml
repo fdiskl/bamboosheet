@@ -50,4 +50,7 @@ bamboosheet = ["static/*", "static/**/*", "data/*"]
 testpaths = ["tests"]
 pythonpath = [".", "tests/proofs"]
 addopts = "-n auto --dist=worksteal"
+# a test that hangs fails after a minute instead of holding up the run (per test; the slowest one takes about 15 s)
+faulthandler_timeout = 60
+faulthandler_exit_on_timeout = true
 markers = ["full: only in the full suite (pytest --full)"]
