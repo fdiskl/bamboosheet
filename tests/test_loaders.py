@@ -481,15 +481,3 @@ def test_xlsx_import_preview_names_the_other_sheets_that_are_not_plain_tables(tm
     assert out["unusual_sheets"] == ["notes"] and not out["unusual"]  # the first sheet is a plain table
     one = loaders.import_preview("book.xlsx", tmp_path, {"sheet": "notes"})
     assert one["unusual"] and "notes" not in one.get("unusual_sheets", [])  # it is the one shown, not an other
-
-
-def test_the_quick_look_for_codes_agrees_with_looking_at_each_value():
-    import random
-    rnd = random.Random(7)
-    pieces = ["0", "1", "007", "1.50", "01234", "+358401234567", "+12", "12345678901234567890", "9223372036854775808", "1234567890123456",
-              "-5", "1e5", " 1", "1 ", "12\n", "١٢", "", "x", "00", "0.5", "+0", "1.", ".5", "99999999999999999999", "123456789012345678"]
-    for _ in range(400):
-        vals = [rnd.choice(pieces) for _ in range(rnd.randint(0, 6))] + ([None] * rnd.randint(0, 2))
-        for dtype in ("str", "string[python]"):
-            col = pd.Series(vals, dtype=dtype)
-            assert loaders._is_code(col) == loaders._is_code_each(col.dropna(), len(col)), vals

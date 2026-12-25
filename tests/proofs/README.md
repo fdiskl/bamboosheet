@@ -27,9 +27,15 @@ ordinary tests stay the right tool for them.
 | `test_rows_and_columns.py` | running, fill, scale, encode, unpivot, stack, compare, move, insert, delete | up to a size |
 | `test_lookups.py` | XLOOKUP, VLOOKUP, INDEX/MATCH, the lookup window, SUMIFS and its family | up to a size |
 | `test_same_values.py` | a changed column is always noticed | up to a size |
-| `test_files_keep_text.py` | texts survive saving and opening | up to a size, and every character up to U+3000 |
+| `test_files_keep_text.py` | texts survive saving and opening | up to a size, and every character up to U+1FFFF |
 | `test_undo.py` | undo and redo | sequences of 5 |
 | `test_script_is_the_sheet.py` | the script always makes the sheet shown, and columns shown as formulas are right | sequences of 3 |
+| `test_shortcuts.py` | results taken over from an earlier run, or worked out for the changed rows only, are those of a full run | every two changes to 7 steps, formulas of two functions |
+| `test_typed_numbers.py` | a typed number or date is read as what it says or not at all | texts of up to 5 characters, every day of two years |
+| `test_opening_files.py` | opening a CSV loses no digit, zero, blank or word | columns of up to 3 cells |
+| `test_excel_writer.py` | the quick Excel writers give the file of openpyxl and pandas | columns of up to 3 cells, every type, every character up to U+3000 |
+| `test_chart_numbers.py` | bars, lines and pies get the numbers of plain Python | up to a size |
+| `test_access.py` | only the page opened with the secret link can read or change anything | every combination of host, origin and secret, every call |
 
 Helpers: `prover.py` (Z3 on ordinary Python code), `small.py` (all small tables).
 
@@ -49,19 +55,18 @@ Helpers: `prover.py` (Z3 on ordinary Python code), `small.py` (all small tables)
    bug. Behaviour the app tells the user about is a decision, not a bug. Never make a claim weaker only to get it through: if it
    has to be weaker, say so in its text.
 7. **Plant a mistake** in a copy of the code and see the proof fail (turn a `<` around, drop a bracket, forget the blanks). A proof that
-   cannot fail is worth nothing.
+   cannot fail is worth nothing. Where the code has a quick way and a careful way, also count that the quick way was really taken: one odd
+   cell can send everything the careful way, and the proof then compares a thing with itself.
 8. **Then remove the tests it stands for**: random and example tests of the same claim. Keep tests of messages, of the exact code that is written, of
    speed, and the examples that say what Excel does: those tie the claims to the real world.
 
 ## What could come next
 
-- Typed values: `parse_number`, `parse_date` and `comma_number` in `ops.py` over all short texts of digits, signs and separators.
-- Reading a CSV: `_number_kind` and `_is_code` in `loaders.py` (numbers against codes with leading zeros) the same way.
-- The quick Excel writer (`xlsxfast.py`, `xlsxsave.py`) against openpyxl for every kind of cell and every character.
-- `reuse.py`: what it says can be kept, against running the code again, for all small steps.
-- `server.py`: every combination of host, origin and token.
-- Editing, switching off and deleting steps in the middle (`update_step`, `delete_step`) in `test_script_is_the_sheet.py`.
+- Opening a CSV: dates, decimal commas and quoted cells the way `test_opening_files.py` does numbers.
+- Opening an Excel file: text, numbers, dates and blanks of every small column.
+- Charts: stacked percent, error bars, `top` and `sort`, dates by month or quarter in `test_chart_numbers.py`.
+- Texts typed into a cell (`infer_cell`, `edit_kind`): what a column becomes after one edit of every kind.
+- `disk.py`: sorting and filtering a file too big for memory against pandas, for all small files and block sizes.
 - `rowaxis.py` and `messy.py` guess what a person means. There is no definition to prove: leave them to examples.
-- Numbers of charts: `tabulate` in `charts.py` against plain sums. The drawing itself stays with ordinary tests.
 
 Run them with `.venv/bin/pytest tests/proofs`.

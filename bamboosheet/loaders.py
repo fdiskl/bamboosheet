@@ -841,32 +841,42 @@ def _is_code(col: pd.Series) -> bool:
 
 def _is_code_text(vals: pd.Series, total: int) -> bool:
     """`_is_code_each` on a column of text, with the string methods of pandas. [0-9] and not \\d: only ASCII digits count."""
-    if not len(vals) or not vals.str.fullmatch(r"\+?[0-9]+(\.[0-9]+)?").all():
+    if not len(vals) or not vals.str.fullmatch(r"[+-]?[0-9]+(\.[0-9]+)?").all():
         return False
-    if not vals.str.fullmatch(r"\+?[0-9]+").all():  # with decimals among them: only a leading zero (007 above 1.50) makes it a code
-        return bool(vals.str.match(r"\+?0[0-9]").any())
-    size = vals.str.len()
-    if (vals.str.startswith("+") & (size > 7)).any():  # phone numbers
+    minus = vals.str.startswith("-")
+    zero = vals.str.match(r"[+-]?0[0-9]")
+    if (zero & ~minus).any() and not (zero & minus).any():  # 007 is a code, unless -007 shows that zeros are only padding
         return True
+    point = vals.str.contains(".", regex=False)
+    size = vals.str.len()
+    if (vals.str.startswith("+") & (size > 7)).any() and not minus.any() and not point.any():  # phone numbers
+        return True
+    whole = vals[(size >= 16) & ~point]
+    if point.any():  # a decimal number is a float: whole numbers beside it must be exact as one
+        return any(float(v) != int(v) for v in whole)
     longest = int(size.max())
-    too_big = longest >= 19 and any(not -(2**63) <= int(v) < 2**63 for v in vals)  # what int64 holds is read as a number
-    return bool((vals.str.startswith("0") & (size > 1)).any()) or too_big or (longest >= 16 and len(vals) < total)
+    too_big = longest >= 19 and any(not -(2**63) <= int(v) < 2**63 for v in whole)  # what int64 holds is read as a number
+    return too_big or (longest >= 16 and len(vals) < total and not minus.any())  # with minus and blanks: `_big_whole_numbers_with_blanks`
 
 
 def _is_code_each(vals: pd.Series, total: int) -> bool:
     """The same, value by value: for values of any kind (and what the tests compare the quick one with)."""
-    if not len(vals) or not all(isinstance(v, str) and v.isascii() and re.fullmatch(r"\+?\d+(\.\d+)?", v) for v in vals):
+    if not len(vals) or not all(isinstance(v, str) and v.isascii() and re.fullmatch(r"[+-]?\d+(\.\d+)?", v) for v in vals):
         return False
-    if not all(v.removeprefix("+").isdigit() for v in vals):  # with decimals among them: only a leading zero (007 above 1.50) makes it a code
-        return any(re.match(r"0\d", v.removeprefix("+")) for v in vals)
-    if any(len(v) > 7 and v[0] == "+" for v in vals):  # phone numbers
+    zero = [bool(re.match(r"[+-]?0\d", v)) for v in vals]
+    if any(z and v[0] != "-" for z, v in zip(zero, vals)) and not any(z and v[0] == "-" for z, v in zip(zero, vals)):
         return True
-    longest = int(vals.str.len().max())
-    too_big = longest >= 19 and any(not -(2**63) <= int(v) < 2**63 for v in vals)  # what int64 holds is read as a number
-    return any(len(v) > 1 and v[0] == "0" for v in vals) or too_big or (longest >= 16 and len(vals) < total)
+    minus = any(v[0] == "-" for v in vals)
+    if "." in "".join(vals):  # a decimal number is a float: whole numbers beside it must be exact as one
+        return any(float(v) != int(v) for v in vals if "." not in v)
+    if any(len(v) > 7 and v[0] == "+" for v in vals) and not minus:  # phone numbers
+        return True
+    longest = max(len(v) for v in vals)
+    too_big = longest >= 19 and any(not -(2**63) <= int(v) < 2**63 for v in vals)
+    return too_big or (longest >= 16 and len(vals) < total and not minus)
 
 
-_MARKED = r'[%s\n]"?(?:0\d+|N/?A|n/a|None|\+\d{7,})"?(?=[%s\r\n]|\Z)'
+_MARKED = r'[%s\n]"?(?:[+-]?0\d+|N/?A|n/a|None|\+\d{7,})"?(?=[%s\r\n]|\Z)'
 
 
 def _with_later_rows(p: Path, enc: str, sep: str, skip, sample: pd.DataFrame, use, trailing: bool = False) -> pd.DataFrame:

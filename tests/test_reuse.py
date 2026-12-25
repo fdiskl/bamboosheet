@@ -272,66 +272,6 @@ def test_only_plain_columns_are_trusted_to_change_nothing_else(code, fine):
     assert not reuse.harmless({**ns, "np": object()}, 'd["b"] = np.sqrt(d["a"])')
 
 
-def a_formula(rnd, kind, deep=0):
-    """A random formula over x, y (float), n (int), t, u (text), b (yes/no)."""
-    def f(k):
-        return a_formula(rnd, k, deep + 1)
-
-    leaf = deep > 2 or rnd.random() < 0.25
-    if kind == "number":
-        if leaf:
-            return rnd.choice(["x", "y", "n", "x", "n", "0", "2", "1.5", "-3"])
-        return rnd.choice([lambda: f"({f('number')}{rnd.choice('+-*/')}{f('number')})", lambda: f"IF({f('bool')}, {f('number')}, {f('number')})", lambda: f"ROUND({f('number')}, 1)",
-                           lambda: f"LEN({f('text')})", lambda: f"IFERROR({f('number')}, 0)", lambda: f"ABS({f('number')})", lambda: f"SQRT({f('number')})", lambda: "PREV(x)", lambda: "n%3",
-                           lambda: "x[i-1]", lambda: "NEXT(n)", lambda: "SUM(x)", lambda: f"MAX({f('number')}, y)"])()
-    if kind == "bool":
-        return rnd.choice([lambda: f"{f('number')}{rnd.choice(['>', '<=', '=', '<>'])}{f('number')}", lambda: f"{f('text')}=\"a\"", lambda: "ISBLANK(x)", lambda: "ISBLANK(t)", lambda: "b",
-                           lambda: f"AND({f('number')}>1, {f('number')}<5)", lambda: "NOT(b)", lambda: 'CONTAINS(t, "a")'])()
-    if leaf:
-        return rnd.choice(["t", "u", '"a"', '"zz"', '""'])
-    return rnd.choice([lambda: f"IF({f('bool')}, {f('text')}, {f('text')})", lambda: f"UPPER({f('text')})", lambda: f"({f('text')}&{f('text')})", lambda: f"({f('text')}&{f('number')})",
-                       lambda: f"LEFT({f('text')}, 1)", lambda: f"TRIM({f('text')})", lambda: f'TEXT({f("number")}, "0.00")', lambda: f"IF({f('bool')}, {f('text')}, {f('number')})"])()
-
-
-@pytest.mark.parametrize("part", [0] + [pytest.param(i, marks=pytest.mark.full) for i in range(1, 4)])
-def test_a_formula_worked_out_for_the_changed_rows_equals_the_whole_column(part, monkeypatch):
-    monkeypatch.setattr(live, "PART_ROWS", 0)
-    monkeypatch.setattr(live, "_SLOW_TEXT", live.re.compile(""))
-    rnd, taken = random.Random(part), 0
-    floats, ints, texts = [0.0, -0.0, 1.0, 2.5, -3.1, 1e17, np.inf, np.nan, np.nan, 7.25], [0, 1, 2, -5, 2**53 + 1, 7], ["a", "A b", " a  b ", "", None, "\u00fc", "zz"]
-    make = {"x": lambda: rnd.choice(floats), "y": lambda: rnd.choice(floats[:5]), "n": lambda: rnd.choice(ints), "t": lambda: rnd.choice(texts), "u": lambda: rnd.choice(["a", "c"]),
-            "b": lambda: rnd.random() < 0.5}
-    types = {"x": "float64", "y": "float64", "n": "int64", "t": "str", "u": "str", "b": "bool"}
-    for _ in range(int(os.environ.get("REUSE_FORMULAS", 1500)) // 4):
-        text = "=" + a_formula(rnd, rnd.choice(["number", "text", "bool"]))
-        size = rnd.choice([16, 40])
-        old = pd.DataFrame({c: pd.Series([make[c]() for _ in range(size)], dtype=types[c]) for c in make})
-        with np.errstate(all="ignore"):
-            try:
-                expr, reads, _ = live._translated({"d": old}, "d", text)
-                old["f"] = live._value({"d": old}, "d", expr)[0]
-            except Exception:
-                continue
-            for _ in range(4):
-                new = old.copy(deep=False)
-                for _ in range(rnd.randint(1, 2)):
-                    c = rnd.choice(sorted({c for _, c in reads}) or ["x"])
-                    values = new[c].tolist()
-                    values[rnd.randrange(size)] = make[c]()
-                    new[c] = pd.Series(values, dtype=types[c])
-                got = live._in_part(old, new, "d", "f", expr, reads)
-                if got is None:
-                    continue
-                taken += 1
-                whole = new.copy(deep=False)
-                try:
-                    whole["f"] = live._value({"d": new}, "d", expr)[0]
-                except Exception as e:
-                    raise AssertionError((text, expr)) from e
-                exactly(pd.DataFrame({"f": got}), whole[["f"]], (text, expr))
-    assert taken > 100
-
-
 def test_moving_a_column_step_earlier_gives_the_same_sheet_as_running_everything():
     code = "w = pd.DataFrame(np.random.default_rng(0).normal(size=(300, 40)), columns=[f'g{i}' for i in range(40)])"
 

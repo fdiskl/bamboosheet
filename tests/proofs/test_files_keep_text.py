@@ -1,7 +1,7 @@
 """EVERY CASE up to a size: a text saved to a file and opened again is the same text.
 
 All texts of up to 3 of the characters that mean something to a file format (quotes, separators, line ends, spaces, signs of
-numbers), and every character up to U+3000 alone.
+numbers), and every character up to U+1FFFF alone (the letters, signs and emoji in use).
 """
 
 import itertools
@@ -12,12 +12,12 @@ import pytest
 from bamboosheet.session import Session
 
 SPECIAL = ['"', "'", ",", ";", "\t", "\n", "\r", " ", "a", "0", "=", "é", "|", "\\", "#", "-", "&", "<", "_"]
-TEXTS = ["".join(t) for n in (1, 2, 3) for t in itertools.product(SPECIAL, repeat=n)] + [chr(i) for i in range(1, 0x3000)]
+TEXTS = ["".join(t) for n in (1, 2, 3) for t in itertools.product(SPECIAL, repeat=n)] + [chr(i) for i in range(1, 0x20000) if not 0xD800 <= i < 0xE000]
 
 
 def in_excel(text):
     """Excel's own format has no place for these characters, and saving says so."""
-    return not any(c < " " and c not in "\t\n\r" for c in text)
+    return not any(c < " " and c not in "\t\n\r" or c in "\ufffe\uffff" for c in text)
 
 
 @pytest.mark.parametrize("ext", ["csv", "json", "parquet", "xlsx"])

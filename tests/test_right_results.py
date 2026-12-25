@@ -601,3 +601,35 @@ def test_closest_text_match_with_a_blank_key(mode):
     _, out = run("lookup", "t", dict(other="ref", key=0, other_key=0, cols=[1], match="next_smaller" if mode < 0 else "next_larger"), {"t": t, "ref": ref})
     got = out["t"].iloc[:, 1].tolist()
     assert math.isnan(got[1]) and [got[0], got[2]] == want[::2]
+
+
+# ---- opening a CSV keeps the digits of codes and long numbers
+
+@pytest.mark.parametrize("text, want", [
+    ("c\n007\n-3\n", ["007", "-3"]),  # a minus sign (-1 for unknown) does not switch the zero check off
+    ("c\n-007\n007\n", [-7, 7]),  # zeros that pad negative numbers too are only padding
+    ("c\n1.5\n12345678901234567\n", ["1.5", "12345678901234567"]),  # a float would round the long number
+    ("c\n+35840123456\n-1\n", [35840123456, -1]),  # a plus is a sign when a minus is there
+    ("c,d\n-3,1\n,2\n9223372036854775808,3\n", ["-3", None, "9223372036854775808"]),  # blank is missing, not ''
+    ("c,d\n-3,1\n,2\n9007199254740993,3\n", [-3, None, 9007199254740993]),  # whole numbers with blanks stay numbers
+    ("c\n-3\n1.5\n12\n", [-3.0, 1.5, 12.0]),
+])
+def test_codes_with_minus_signs_and_long_numbers(tmp_path, text, want):
+    _, df = opened(tmp_path, "c.csv", text)
+    got = df["c"].tolist()
+    assert [None if pd.isna(v) else v for v in got] == want
+
+
+# ---- a pie of a mean, median, min or max has no slice for a group of blanks
+
+@pytest.mark.parametrize("agg", ["sum", "mean", "median", "min", "max"])
+@pytest.mark.parametrize("extra", [{}, {"top": 1}, {"sort": "value_desc"}, {"top": 2, "sort": "value_asc"}, {"order": ["a", "b"]}])
+def test_a_pie_group_of_blanks_is_no_slice(agg, extra):
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+    from bamboosheet import charts
+    t = pd.DataFrame({"k": ["b", "a", "c"], "v": [None, 1.0, 2.0]})
+    g = charts.build({"sheet": "t", "kind": "pie", "x": 0, "y": [1], "agg": agg, **extra}, {"t": t})
+    exec(compile(g.code, "<chart>", "exec"), {"t": t, "pd": pd, "np": np, "plt": plt})
+    plt.close("all")

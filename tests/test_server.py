@@ -164,41 +164,14 @@ def test_missing_index(cl, static):
 # ------------------------------------------------------------------ host and token
 
 
-@pytest.mark.parametrize("host", ["evil.com", "evil.com:1", "127.0.0.1", "localhost", "127.0.0.1:1", "0.0.0.0:{port}", "[::1]:{port}",
-                                  "127.0.0.1:{port}.evil.com", "localhost:{port}@evil.com", "evil.com:{port}", "", None])
-def test_wrong_host_is_refused_everywhere(cl, host):
-    host = host.format(port=cl.port) if host else host
-    assert cl.raw("GET", f"/open/{cl.token}", host=host)[0] == 403
-    assert cl.raw("GET", "/static/app.js", host=host)[0] == 403
-    status, out, _ = cl.api("state", host=host)
-    assert status == 403 and "error" in out
-    cl.conn.close()  # refusals close the connection; start fresh
+# every combination of host, origin and token: tests/proofs/test_access.py
 
 
-@pytest.mark.parametrize("host", ["127.0.0.1:{port}", "localhost:{port}", "LOCALHOST:{port}"])
-def test_good_hosts(cl, host):
-    h = host.format(port=cl.port)
-    assert cl.raw("GET", f"/open/{cl.token}", host=h)[0] == 200
-    assert cl.api("state", host=h)[0] == 200
-
-
-def test_foreign_origin_is_refused(cl):
-    assert cl.api("state", headers={"Origin": "http://evil.com"})[0] == 403
-    cl.conn.close()
-    assert cl.api("state", headers={"Origin": "null"})[0] == 403
-    cl.conn.close()
-    assert cl.api("state", headers={"Origin": f"http://localhost:{cl.port}"})[0] == 200
-    assert cl.api("state", headers={"Origin": f"http://127.0.0.1:{cl.port}"})[0] == 200
-
-
-@pytest.mark.parametrize("token", [None, "", "wrong", "x" * 500, "é", "%s " ])
-def test_token_is_required(cl, token):
-    if token == "%s ":
-        token = cl.token + " "
-    status, out, _ = cl.api("state", token=token)
+def test_a_refusal_speaks_of_the_token_and_runs_nothing(cl):
+    status, out, _ = cl.api("state", token="wrong")
     assert status == 403 and "token" in out["error"].lower()
     cl.conn.close()
-    assert cl.api("op", {"op": "sort", "sheet": "sales"}, token=token)[0] == 403
+    assert cl.api("op", {"op": "sort", "sheet": "sales"}, token="wrong")[0] == 403
     cl.conn.close()
     assert len(cl.server.session.state()["steps"]) == 1  # nothing ran
 
