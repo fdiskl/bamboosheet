@@ -2,6 +2,7 @@
 
 All tables of up to 3 rows (2 for lines, pies and groups) with blanks and repeats, and every summary. Only the lines that work out `data` are run;
 that the picture shows `data` is for the ordinary tests (tests/test_charts.py and tests/full/test_charts_fuzz.py).
+Only with --full: what `top` and `sort` do, the error bars, and the 3-row tables where the key b comes before a.
 """
 
 import ast
@@ -15,7 +16,7 @@ import pytest
 from bamboosheet import charts
 from bamboosheet.codegen import OpError
 
-from small import key_number_tables, lists_of, plain
+from small import FULL, key_number_tables, lists_of, plain
 
 SUMMARIES = {"sum": sum, "mean": statistics.mean, "median": statistics.median, "min": min, "max": max, "count": len}
 
@@ -58,7 +59,7 @@ def test_one_number_per_category(kind, how):
         assert got == pytest.approx(want), cells
         assert list(got) == list(want), cells  # in the order of the sheet
         drawn += 1
-    assert drawn > (600 if kind == "bar" else 50)
+    assert drawn > (300 if kind == "bar" else 50)
 
 
 @pytest.mark.parametrize("how", SUMMARIES)
@@ -76,11 +77,14 @@ def test_one_number_per_category_and_group(how):
         except OpError:
             continue
         got = {(k, g): plain(data.loc[k, g]) for k in data.index for g in data.columns}
-        assert {p: v for p, v in got.items() if v} == pytest.approx({p: v for p, v in want.items() if v}), cells
+        nothing = 0 if how == "count" else None  # a place of only blanks, or without rows: no bar, which is not a bar of 0
+        assert got == {p: pytest.approx(want[p]) if want.get(p) is not None else nothing for p in got}, cells
+        assert all(p in got or v is None for p, v in want.items()), cells
         drawn += 1
     assert drawn > 400
 
 
+@pytest.mark.full
 @pytest.mark.parametrize("sort", [None, "value_desc", "value_asc", "label"])
 @pytest.mark.parametrize("top", [None, 1, 2])
 def test_top_and_sort_only_choose_and_order_the_bars(sort, top):
@@ -105,10 +109,11 @@ def test_top_and_sort_only_choose_and_order_the_bars(sort, top):
             assert there == sorted(there, reverse=sort == "value_desc"), (cells, got)
 
 
+@pytest.mark.full
 @pytest.mark.parametrize("errors", ["std", "sem", "ci95", "minmax", "percent"])
 def test_error_bars_are_those_of_the_rows_behind_each_bar(errors):
     """Rows of two categories in every order, with blanks. A spread needs two numbers: with one there is no error bar."""
-    for cells, t in key_number_tables(4 if errors in ("std", "minmax") else 3, (None, 1.0, 4.0)):
+    for cells, t in key_number_tables(4 if FULL and errors in ("std", "minmax") else 3, (None, 1.0, 4.0)):
         groups = {}
         for k, v in cells:
             if k is None:

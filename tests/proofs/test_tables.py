@@ -2,7 +2,8 @@
 
 These run in pandas, which cannot be proved from here. Instead of a few examples these are all tables up to 3 to 5 rows made of
 a blank and two values: every way in which keys can be missing, repeated, alone on one side or out of order is among them. The
-expected answers are the definitions themselves, written in plain Python.
+expected answers are the definitions themselves, written in plain Python. Of the 3-row tables with a key and a number, those where
+the key b comes before a are run only with --full (small.named_first).
 """
 
 import itertools

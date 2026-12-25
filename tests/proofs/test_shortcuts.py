@@ -2,7 +2,10 @@
 
 When a step in the middle changes, results of later steps are taken over from the earlier run where possible. A mistake there would show
 old numbers without a word. Seven steps after the first that read each other in the ways there are (same column, another column, all rows, another
-sheet, nothing in common, a total that a later sort and edit change), and every pair of changes to them, one after the other.
+sheet, nothing in common, a total that a later sort and edit change), and pairs of changes to them, one after the other: every single
+change, and every second change after a first one to step 1 or 5. With --full every pair.
+
+The formulas of two functions use the column x as second input; with --full x and n.
 """
 
 import itertools
@@ -14,6 +17,8 @@ import pytest
 from bamboosheet import live, reuse, same
 from bamboosheet.codegen import OpError
 from bamboosheet.session import Session
+
+from small import FULL
 
 START = """t = pd.DataFrame({"n": [3.0, None, 2.0, 5.0], "k": ["a", "b", None, "a"], "m": [1, 2, 3, 4]})
 ref = pd.DataFrame({"k": ["a", "b"], "price": [10.0, 20.0]})"""
@@ -54,32 +59,57 @@ def check(s, done):
         pd.testing.assert_frame_equal(got[name], df, check_exact=True, obj=f"{done} {name}")
 
 
-# the ordinary run starts with changes to two of the steps, the full one (--full) with all
-FIRST = [c if c[1] in (1, 5) else pytest.param(c, marks=pytest.mark.full) for c in changes()]
+# The ordinary run starts with every change to two of the steps, --full with all. "Switch on step 1" changes nothing, so with it first
+# every single change to every step is checked; the same start for step 5 would be that again.
+FIRST = [c if c[1] in (1, 5) and c != ("step_off", 5, False) else pytest.param(c, marks=pytest.mark.full) for c in changes()]
 
 
 @pytest.mark.parametrize("first", FIRST, ids=lambda c: f"{c[0]} {c[1]} {c[2] if len(c) > 2 and not isinstance(c[2], dict) else ''}".strip())
 def test_every_two_changes(first, tmp_path, monkeypatch):
+    """The first change is made once; each second one is made, checked and undone. Two pairs that leave the same steps (one is switched
+    off, or deleted) are then run once, by the same shortcut. With --full the sheet is built from nothing for every pair."""
     monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path))
     taken, again = [], reuse.again
     monkeypatch.setattr(reuse, "again", lambda *a: count(taken, again(*a)))
-    for second in changes():
-        if second[0] == "step_off" and not second[2] and first[:2] != ("step_off", second[1]):
-            continue  # it is on already
-        same.clear()
+
+    def start():
+        same.clear()  # nothing is remembered from other sheets (clearing it later would switch the shortcuts off)
         s = Session(autosave=False)
         s.add_code(START)
         for step in STEPS:
             s.add_op(*step)
-        for method, i, *rest in (first, second):
-            ids = [x["id"] for x in s.state()["steps"]]
-            if i < len(ids):
-                try:
-                    getattr(s, method)(ids[i], *rest)
-                except OpError:  # refused: the check below shows that nothing is left half done
-                    pass
+        change(s, first)
+        return s
+
+    s = start()
+    check(s, first)
+    ids, was = [x["id"] for x in s.state()["steps"]], s.script()
+    for second in changes():
+        if second[0] == "step_off" and not second[2] and first[:2] != ("step_off", second[1]):
+            continue  # it is on already
+        if FULL:
+            s = start()
+        if change(s, second):
             check(s, (first, second))
-    assert any(taken)  # the shortcuts were taken
+            if not FULL:
+                s.undo()
+        if not FULL:
+            assert ([x["id"] for x in s.state()["steps"]], s.script()) == (ids, was), (first, second)
+    if not FULL:
+        check(s, first)
+    assert sum(taken) > 20, sum(taken)  # the shortcuts were taken
+
+
+def change(s, what):
+    """Makes the change; False when it was refused or there was nothing to change."""
+    (method, i, *rest), ids, at = what, [x["id"] for x in s.state()["steps"]], (s._pos, len(s._hist))
+    if i >= len(ids):
+        return False
+    try:
+        getattr(s, method)(ids[i], *rest)
+    except OpError:
+        return False
+    return (s._pos, len(s._hist)) != at
 
 
 def count(taken, got):
@@ -95,7 +125,7 @@ TEXT = ["UPPER(t)", "TRIM(t)", "LEFT(t, 1)", "t&t", 'IF(t="a", t, "z")', 'CONTAI
 
 
 def formulas():
-    inner = {f.format(a, b, "t") for f in NUMBER for a, b in itertools.product("xn", repeat=2)}
+    inner = {f.format(a, b, "t") for f in NUMBER for a, b in itertools.product("xn", "xn" if FULL else "x")}
     return [*TEXT, *sorted(o.format(n=n) for o in OUTSIDE for n in inner)]
 
 
