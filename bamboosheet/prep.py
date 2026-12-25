@@ -12,7 +12,7 @@ import numpy as np
 import pandas as pd
 
 from .codegen import Generated, OpError, lit
-from .ops import Ctx, _has_label, _locale, is_nullable, kind_of, names, op, read, short, value_lit
+from .ops import Ctx, _has_label, _inexact, _locale, is_nullable, kind_of, names, op, read, short, value_lit
 from .ops import fit as fit_dtype
 
 MAX_LEVELS = 50  # one-hot columns per column
@@ -569,6 +569,8 @@ def fill_extended(ctx: Ctx) -> Generated:
         ref = ctx.ref(i)
         key = ctx.key(i)
         cast = f".astype({lit('Float64')})" if method in ("mean", "median") and kind == "int" and is_nullable(series.dtype) and (by or fit) else ""
+        if cast and _inexact(series, None):  # float would change a number that is not blank
+            cast = ".astype(object)"
         if fit:
             rows = f"{s}.loc[{fit.code}, {key}]"
             if by:

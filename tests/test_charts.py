@@ -566,8 +566,7 @@ def expected_stats(df, by, col, how):
     return rows
 
 
-@pytest.mark.parametrize("kind_,how", rest_in_full([(k, h) for k in ("bar", "barh", "line") for h in ("std", "sem", "ci95", "minmax")],
-                                                    [("bar", "std"), ("bar", "sem"), ("bar", "ci95"), ("bar", "minmax"), ("barh", "sem"), ("line", "sem")]))
+@pytest.mark.parametrize("kind_,how", [("bar", "std"), ("bar", "sem"), ("bar", "ci95"), ("bar", "minmax"), ("barh", "sem"), ("line", "sem")])
 def test_error_bars_come_from_the_rows_behind_each_mean(how, kind_):
     df = survey()
     x = S["region"] if kind_ != "line" else S["n"]

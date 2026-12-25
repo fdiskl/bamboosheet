@@ -101,6 +101,24 @@ def _state(start: int, sep: bytes | None = b",") -> dict:
     return {"q": 0, "nl": start - 1, "byte": 10, "edge": edge}
 
 
+_SAME_LOWER: dict | None = None
+
+
+def _same_lower() -> dict:
+    """For a letter in lower case, the single characters that become it in lower case (Kelvin sign for k, capital sharp s for
+    the sharp s). Made once, on the first search for a text that is not ASCII."""
+    global _SAME_LOWER
+    if _SAME_LOWER is None:
+        table: dict = {}
+        for i in range(0x1F000):  # no letter with a capital form lies above this
+            ch = chr(i)
+            low = ch.lower()
+            if low != ch:
+                table.setdefault(low, set()).add(ch)  # (a few letters have a lower case of two characters: that is the key then)
+        _SAME_LOWER = table
+    return _SAME_LOWER
+
+
 class TextDisk:
     """A delimited text file read from disk by rows."""
 
@@ -588,11 +606,21 @@ class TextDisk:
             return None, None
         if piece.isascii():
             return piece.lower().encode(self.enc), None
-        alts = []
-        for c in piece:
-            forms = {c, c.lower(), c.upper(), c.title(), c.casefold()}
+        alts, k, table = [], 0, _same_lower()
+        while k < len(piece):
+            c = piece[k]
+            low = c.lower()
+            forms = {c, low, c.upper(), c.title(), c.casefold()} | table.get(low, set())
             same = [re.escape(x.encode(self.enc)) for x in forms if len(x) == 1 and _encodable(x, self.enc)]
+            two = {x for x in table.get(piece[k:k + 2].lower(), ()) if len(x) == 1 and _encodable(x, self.enc)} if k + 1 < len(piece) else set()
+            if two:  # two characters that are one letter in lower case (I and the dot above, the capital I with a dot)
+                nxt = [re.escape(y.encode(self.enc)) for y in {piece[k + 1], piece[k + 1].lower(), piece[k + 1].upper()} if _encodable(y, self.enc)]
+                one = b"(?:" + (b"|".join(same) or b"(?!)") + b")(?:" + (b"|".join(nxt) or b"(?!)") + b")"
+                alts.append(b"(?:" + one + b"|" + b"|".join(re.escape(x.encode(self.enc)) for x in two) + b")")
+                k += 2
+                continue
             alts.append(b"(?:" + (b"|".join(same) or b"(?!)") + b")")
+            k += 1
         return None, re.compile(b"".join(alts))
 
     def hits(self, text: str, lo: int, hi: int, step: int = 1, stopped=None, block: int = 8 << 20):
@@ -610,7 +638,7 @@ class TextDisk:
                 if stopped and stopped():
                     raise InterruptedError
                 f.seek(a)
-                data = f.read(b - a + (m - 1 if raw is not None else 64))  # a place that starts in this block may end after it
+                data = f.read(b - a + (m - 1 if raw is not None else 4 * len(text)))  # a place that starts in this block may end after it (4 bytes a letter at most)
                 if raw is not None:
                     low = data.lower()
                     found, k = [], low.find(raw)

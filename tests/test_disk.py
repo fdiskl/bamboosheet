@@ -226,7 +226,7 @@ def _all_hits(s, name, text, **kw):
         row, col = hit["row"], hit["col"]
 
 
-@pytest.mark.parametrize("enc,n", [("utf-8", 1400), pytest.param("cp1257", 1400, marks=pytest.mark.full)])
+@pytest.mark.parametrize("enc,n", [("utf-8", 1400)])  # every small file, and cp1257: tests/proofs/test_search_big_files.py
 def test_disk_find_agrees_with_a_brute_force_search_of_quoted_and_encoded_cells(tmp_path, monkeypatch, enc, n):
     lines = ["id,note,city,other"]
     spike = n * 5 // 6

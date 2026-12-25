@@ -1098,12 +1098,8 @@ def test_text_cleanup():
     error_of("text", "sales", {"cols": [0], "how": "shout"}, sales=df)
 
 
-def test_replace_text_is_literal_not_regex():
+def test_replace_in_the_whole_sheet_touches_text_only_and_says_so():  # that no sign means anything: tests/proofs/test_fill_and_replace.py
     df = pd.DataFrame({"t": ["a.b", "a+b", "(x)", "a.b.c", None, "AB"], "n": [1, 2, 3, 4, 5, 6]})
-    same(result("replace", "sales", {"cols": [0], "find": ".", "replace": "-"}, sales=df)["t"], ["a-b", "a+b", "(x)", "a-b-c", nan, "AB"])
-    same(result("replace", "sales", {"cols": [0], "find": "(x)", "replace": "y"}, sales=df)["t"], ["a.b", "a+b", "y", "a.b.c", nan, "AB"])
-    same(result("replace", "sales", {"cols": [0], "find": "a+", "replace": ""}, sales=df)["t"], ["a.b", "b", "(x)", "a.b.c", nan, "AB"])
-    same(result("replace", "sales", {"cols": [0], "find": ".*", "replace": "!"}, sales=df)["t"], ["a.b", "a+b", "(x)", "a.b.c", nan, "AB"])
     same(result("replace", "sales", {"cols": [], "find": "a", "replace": "A"}, sales=df)["t"], ["A.b", "A+b", "(x)", "A.b.c", nan, "AB"])
     assert result("replace", "sales", {"cols": [], "find": "a", "replace": "A"}, sales=df)["n"].tolist() == [1, 2, 3, 4, 5, 6]
     assert "Enter the text" in error_of("replace", "sales", {"cols": [0], "find": "", "replace": "x"}, sales=df)
