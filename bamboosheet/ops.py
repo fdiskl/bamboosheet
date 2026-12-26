@@ -2532,6 +2532,11 @@ def unpivot(ctx: Ctx) -> Generated:
     return ctx.new(wrap(f"{ctx.s}.melt(", args, ")"), "Unpivot " + (names(ctx, values) if values else "other columns"), f"{ctx.s}_long")
 
 
+@op("transpose")
+def transpose(ctx: Ctx) -> Generated:
+    return ctx.new(f"{ctx.s}.T", "Rotate rows and columns", f"{ctx.s}_rotated")
+
+
 def _check_validate(ctx: Ctx, rctx: Ctx, lcols: list[int], rcols: list[int], validate: str, blanks_apart: bool = False) -> None:
     """Say in plain words which side repeats its keys, before pandas would stop with an error. `blanks_apart`: rows with a blank key
     do not take part in the match, so they do not count as repeats."""

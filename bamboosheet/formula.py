@@ -420,7 +420,7 @@ NOT_HERE = {
               "to count how often each one occurs, use Count values or Summarize by group.",
     "SORT": "SORT gives a reordered copy, which cannot fill a column of this sheet. Use Sort on the sheet itself.",
     "FILTER": "FILTER gives fewer rows, which cannot fill a column of this sheet. Use Filter on the sheet.",
-    "TRANSPOSE": "TRANSPOSE turns rows into columns, which cannot fill a column of this sheet. Use Turn columns into rows (Analyze menu), or write df.T as code.",
+    "TRANSPOSE": "TRANSPOSE turns rows into columns, which cannot fill a column of this sheet. Use Rotate rows and columns (Analyze menu), or write df.T as code.",
     "SEQUENCE": "SEQUENCE is not needed: ROW() gives 1, 2, 3, ... down the rows, and ROW() - 1 starts at 0.",
     "HLOOKUP": "HLOOKUP looks along a row. Sheets here have their keys in columns: use XLOOKUP(key, sheet[keys], sheet[values]) or INDEX(sheet[values], MATCH(key, sheet[keys], 0)).",
     "LOOKUP": "LOOKUP is replaced by XLOOKUP(key, sheet[keys], sheet[values]) or INDEX(sheet[values], MATCH(key, sheet[keys], 0)).",

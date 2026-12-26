@@ -102,7 +102,7 @@ def error_of(op, sheet, params=None, **frames) -> str:
 ALL_OPS = (
     "set_cells fill_down fill set_column add_column rename_column delete_columns duplicate_column move_column "
     "insert_rows delete_rows sort filter drop_duplicates drop_missing fill_missing change_type text replace "
-    "split_column reset_index group pivot unpivot join describe value_counts correlation new_sheet "
+    "split_column reset_index group pivot unpivot transpose join describe value_counts correlation new_sheet "
     "duplicate_sheet rename_sheet delete_sheet lookup stack running flag_outliers reduce_memory use_row_as_header by_example set_value delete_value rename_value "
     "keep_columns tidy_names merge_values column_summary compare split_rows transform encode sample_rows relation"
 ).split()
@@ -1387,6 +1387,17 @@ def test_unpivot():
     out = result("unpivot", "sales", {"ids": [0], "values": [1, 2]}, sales=odd)
     assert out["variable"].tolist() == ["unit price", 3] and out["value"].tolist() == [2.0, 4.0]
     assert len(result("unpivot", "sales", {"ids": [0], "values": [1]}, sales=df.iloc[:0])) == 0
+
+
+def test_transpose():
+    df = pd.DataFrame([[1, 2], [3, 4]], index=["row-a", "row-b"], columns=["a", "b"])
+    out = result("transpose", "sales", {}, sales=df)
+    assert out.shape == (2, 2)
+    assert out.columns.tolist() == ["row-a", "row-b"]
+    assert out.index.tolist() == ["a", "b"]
+    assert out.values.tolist() == [[1, 3], [2, 4]]
+    g, ns = run("transpose", "sales", {"into": "rotated"}, sales=df)
+    assert g.select == "rotated" and ns["rotated"].shape == (2, 2)
 
 
 def customers():

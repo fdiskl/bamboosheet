@@ -100,6 +100,8 @@ export function defineAppCommands(d) {
       words: 'pivot table, pivottable, pivot, cross tab, crosstab, rows and columns, months across, cities down, average per month, summary by two columns, percent of total, percentage of total, share of total, matrix' },
     { id: 'reshape.unpivot', menu: 'reshape', name: 'Turn columns into rows…', help: 'unpivot', sub: 'melt', run: dlg('unpivot'),
       words: 'turn columns into rows, unpivot, melt, wide to long, columns to rows, reshape long, stack columns, months in columns, transpose some' },
+    { id: 'reshape.transpose', menu: 'reshape', name: 'Rotate rows and columns…', help: 'transpose', sub: 'transpose', run: dlg('transpose'),
+      words: 'rotate rows and columns, transpose, swap rows and columns, turn rows into columns, turn columns into rows, flip table, rotate table' },
     { id: 'reshape.join', menu: 'reshape', name: 'Combine two sheets…', help: 'join', sub: 'merge', run: dlg('join'), needs: second,
       words: 'combine two sheets, join, join two tables, merge, merge tables, inner join, left join, match rows, relate tables, add columns from another sheet, combine tables' },
     { id: 'reshape.lookup', menu: 'reshape', name: 'Look up from another sheet…', help: 'lookup', sub: 'lookup', run: dlg('lookup'), needs: second,
