@@ -397,27 +397,53 @@ async function openInEditor() {
     if (!r) return;
     const saved = `${r.kept ? `${r.kept} has changes of your own, so it was not changed. ` : ''}Saved ${r.path}` + (r.data?.length ? ` and ${r.data.length} data file${r.data.length === 1 ? '' : 's'}` : '');
     if (r.problem) toast.error(`${'data' in r ? saved : `The script is ${r.path}`}. ${r.problem}`);
-    else toast.info(`${'data' in r ? `${saved} and opened it` : `Opened ${r.path}`} in ${r.editor}. When you save changes there, you can load them here.`, 8000);
+    else toast.info(`${'data' in r ? `${saved} and opened it` : `Opened ${r.path}`} in ${r.editor}. Saved changes sync here automatically when safe.`, 8000);
     watchEditor(true);
+    checkEditor();
   } finally { openingEditor = false; editorBtn.disabled = !hasSheets(); }
 }
 
-// The script is looked at while the page is visible; a change is offered, never loaded by itself.
+// The script is checked while visible; safe changes load automatically, conflicts stay for review.
 const editorBar = $('editorbar');
-let editorTimer = null, editorSkipped = null, editorAsking = false, editorLoading = false;
+let editorTimer = null, editorSkipped = null, editorAutoFailed = null, editorAsking = false, editorLoading = false;
 function watchEditor(on) {
   clearInterval(editorTimer);
   editorTimer = on ? setInterval(checkEditor, 2000) : null;
 }
-async function checkEditor() {
+async function checkEditor(manual = false) {
   if (editorAsking || editorLoading || document.hidden) return;
   editorAsking = true;
+  if (manual) syncEditorBtn.disabled = true;
   try {
     const r = await call('editor_check');
     if (editorLoading) return;
+    if (manual) editorSkipped = null;
     if (!r.name) watchEditor(false); else if (!editorTimer) watchEditor(true);
+    syncEditorBtn.hidden = !r.name;
+    if (r.changed && !r.newer && (manual || (r.version !== editorSkipped && r.version !== editorAutoFailed))) {
+      const st = await loadEditorChanges(r);
+      if (!st) { editorAutoFailed = r.version; renderEditorBar(r); }
+      return;
+    }
     renderEditorBar(r);
-  } catch { /* the next call the person makes says what is wrong */ } finally { editorAsking = false; }
+    if (manual && !r.changed) toast.info(`No saved changes found in ${r.name}. Save the file in your code editor first.`);
+  } catch (e) {
+    if (manual) toast.error(e.message);
+  } finally { editorAsking = false; if (manual) syncEditorBtn.disabled = false; }
+}
+async function loadEditorChanges(r) {
+  if (editorLoading) return null;
+  editorLoading = true;
+  syncEditorBtn.disabled = true;
+  try {
+    const st = await mutation('editor_reload', {});
+    if (st) {
+      editorSkipped = editorAutoFailed = null;
+      renderEditorBar({ changed: false });
+      if (!st.notice) toast.info(`Loaded the changes from ${r.name}`);
+    }
+    return st;
+  } finally { editorLoading = false; syncEditorBtn.disabled = false; }
 }
 function renderEditorBar(r) {
   const key = r.changed && r.version !== editorSkipped ? r.version + r.newer : '';
@@ -429,16 +455,14 @@ function renderEditorBar(r) {
   editorBar.append(h('span', { class: 'stale-text', text: `${r.name} was changed in the code editor.` + (r.newer ? ' Loading it replaces the changes you made here since. Undo brings them back.' : '') }),
     h('button', { class: 'btn small', type: 'button', onClick: async (e) => {
       const b = e.currentTarget;
-      b.disabled = editorLoading = true;
-      try {
-        const st = await mutation('editor_reload', {});
-        if (st) { renderEditorBar({ changed: false }); if (!st.notice) toast.info(`Loaded the changes from ${r.name}`); }
-      } finally { b.disabled = editorLoading = false; }
+      b.disabled = true;
+      await loadEditorChanges(r);
+      b.disabled = false;
     } }, icon('refresh', 12), ' Load changes'),
     h('button', { class: 'link', type: 'button', onClick: () => { editorSkipped = r.version; renderEditorBar({ changed: false }); grid.focus(); } }, 'Not now'));
 }
-document.addEventListener('visibilitychange', () => { if (editorTimer) checkEditor(); });
-window.addEventListener('focus', () => { if (editorTimer) checkEditor(); });
+document.addEventListener('visibilitychange', () => { if (!document.hidden) checkEditor(); });
+window.addEventListener('focus', () => checkEditor());
 checkEditor();  // the page may be loaded again while a script is open
 
 // ---- toolbar ------------------------------------------------------------------------------
@@ -962,7 +986,9 @@ function setWrap(on, remember = true) {
 const panelMenuBtn = h('button', { class: 'tbtn', title: 'Settings of the code panel', 'aria-label': 'Panel settings', 'aria-haspopup': 'menu',
   onClick: () => showMenu([{ label: 'Wrap long lines', checkbox: true, checked: wrapBtn.getAttribute('aria-pressed') === 'true', action: () => setWrap(wrapBtn.getAttribute('aria-pressed') !== 'true') }], { anchor: panelMenuBtn }) }, icon('dots', 14));
 const editorBtn = h('button', { class: 'tbtn txt to-editor', type: 'button', title: 'Save the script next to your data and open it in your code editor', onClick: () => openInEditor() }, 'Continue in code editor');
-const panelHead = h('div', { class: 'panel-head' }, h('span', { class: 'panel-title', text: 'Code' }), h('span', { class: 'tspacer' }), editorBtn, panelMenuBtn);
+const syncEditorBtn = h('button', { class: 'tbtn txt', type: 'button', title: 'Check the saved script in your code editor and load changes when safe', hidden: true,
+  onClick: () => checkEditor(true) }, 'Sync from editor');
+const panelHead = h('div', { class: 'panel-head' }, h('span', { class: 'panel-title', text: 'Code' }), h('span', { class: 'tspacer' }), syncEditorBtn, editorBtn, panelMenuBtn);
 $('panel').prepend(panelHead);
 try { if (localStorage.getItem('bamboosheet.wrap') !== '0') setWrap(true, false); } catch { setWrap(true, false); }
 applyPanel();

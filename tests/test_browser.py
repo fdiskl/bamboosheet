@@ -1336,15 +1336,14 @@ def test_continue_in_code_editor_saves_the_script_and_says_where(app, tmp_path, 
     page.locator(".toast", has_text="opened it in Ed").wait_for()
     assert opened == [tmp_path / "sales.py"] and opened[0].exists()
     bar = page.locator("#editorbar")
+    sync = page.locator(".panel-head").get_by_role("button", name="Sync from editor")
+    sync.wait_for(state="visible")
+    sync.click()
+    page.locator(".toast", has_text="No saved changes found").wait_for()
     text = opened[0].read_text()
     opened[0].write_text(text + "\n# %% Twice\nsales['twice'] = sales['price'] * 2\n")
-    bar.get_by_role("button", name="Load changes").click()
     page.wait_for_function("__grid.info.columns.some((c) => c.label === 'twice')")
     bar.wait_for(state="hidden")
-    opened[0].write_text(text)
-    bar.get_by_role("button", name="Not now").click()
-    page.wait_for_timeout(2500)
-    assert bar.is_hidden()  # the same version is not offered again
     monkeypatch.setattr(editor, "find", lambda: None)
     page.get_by_role("button", name="Export code").click()
     page.get_by_role("menuitem", name="Continue in code editor").click()
@@ -1361,7 +1360,6 @@ def test_an_opened_script_is_watched_right_away(app, tmp_path):
     page.get_by_label("File", exact=True).press("Enter")
     page.wait_for_function("document.title.includes('mine.py')")
     (tmp_path / "mine.py").write_text("import pandas as pd\n\nsales = pd.read_csv('sales.csv')\nsales['twice'] = sales['price'] * 2\n")
-    page.locator("#editorbar").get_by_role("button", name="Load changes").click()
     page.wait_for_function("__grid.info.columns.some((c) => c.label === 'twice')")
 
 
