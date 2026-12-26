@@ -73,6 +73,7 @@ export function showMenu(items, { x, y, anchor, onClose } = {}) {
 let pop = null;
 export function closePopover() {
   if (!pop) return;
+  for (const f of pop.cleanup || []) f();
   pop.el.remove();
   document.removeEventListener('mousedown', pop.down, true);
   document.removeEventListener('keydown', pop.key, true);
@@ -108,11 +109,12 @@ export function openPopover(grid, c, anchor) {
   };
   document.addEventListener('mousedown', down, true);
   document.addEventListener('keydown', key, true);
-  pop = { el, down, key };
+  const cleanup = [];
+  pop = { el, down, key, cleanup };
 
   // Checklist state: what is switched off, so "everything" is the cheap default.
   const off = new Set();
-  let blankOff = false, loaded = [], distinct = 0, missing = 0, full = null, seq = 0;
+  let blankOff = false, loaded = [], allValues = null, distinct = 0, missing = 0, full = null, seq = 0;
   const known = new Map();
   const words = sortWords(col.kind);
   const sortBtn = (asc) => h('button', { class: 'btn small', onClick: () => { closePopover(); runOp('sort', { by: [{ col: c, asc }] }); } },
@@ -172,37 +174,43 @@ export function openPopover(grid, c, anchor) {
   };
   const load = async () => {
     const my = ++seq;
+    const q = search.value.trim();
     try {
-      const r = await call('unique', { sheet, col: c, search: search.value.trim() || undefined, limit: 1000, ...(beforeStep ? { before_step: beforeStep } : {}) });
-      if (my !== seq || !pop) return;
+      const r = await call('unique', { sheet, col: c, search: q || undefined, limit: 1000, ...(beforeStep ? { before_step: beforeStep } : {}) });
+      if (my !== seq || pop?.el !== el) return;
       loaded = r.values; distinct = r.distinct; missing = r.missing;
       for (const v of loaded) known.set(v.text, v);
-      if (full === null && !search.value.trim()) full = r.distinct <= r.values.length;
+      if (!q && r.distinct <= r.values.length) { full = true; allValues = r.values; }
+      else if (full === null && !q) full = false;
       err.textContent = ''; paintList(); place();
-    } catch (e) { if (my === seq) { list.textContent = ''; err.textContent = e.message; } }
+    } catch (e) { if (my === seq && pop?.el === el) { list.textContent = ''; err.textContent = e.message; } }
   };
-  search.addEventListener('input', debounce(load, 160));
+  const onSearch = debounce(load, 160);
+  cleanup.push(() => onSearch.cancel());
+  search.addEventListener('input', onSearch);
 
   const apply = () => {
     err.textContent = '';
     const conds = [];
-    const hasCut = loaded.some((v) => v.cut);
-    const total = (full ? loaded.filter((v) => !v.cut).length : distinct) + (missing > 0 ? 1 : 0);
+    const colIdx = fstep?.params?.conditions?.[0]?.col ?? c;
+    const source = full && allValues ? allValues : loaded;
+    const hasCut = source.some((v) => v.cut);
+    const total = (full && allValues ? allValues.filter((v) => !v.cut).length : distinct) + (missing > 0 ? 1 : 0);
     const nOff = off.size + (blankOff ? 1 : 0);
     if (nOff) {
       const offList = [...off, ...(blankOff ? [null] : [])];
-      if (full && total - nOff === 0) { err.textContent = 'Tick at least one value.'; return; }
-      if (full && !hasCut && total - nOff <= nOff) {
-        const on = loaded.filter((v) => !off.has(v.text)).map((v) => v.text);
+      if (full && allValues && total - nOff === 0) { err.textContent = 'Tick at least one value.'; return; }
+      if (full && allValues && !hasCut && total - nOff <= nOff) {
+        const on = allValues.filter((v) => !off.has(v.text)).map((v) => v.text);
         if (missing > 0 && !blankOff) on.push(null);
-        conds.push({ col: c, op: 'in', value: on, match_case: true });
-      } else conds.push({ col: c, op: 'not_in', value: offList, match_case: true });
+        conds.push({ col: colIdx, op: 'in', value: on, match_case: true });
+      } else conds.push({ col: colIdx, op: 'not_in', value: offList, match_case: true });
     }
     const f = fromIn.value.trim(), t = toIn.value.trim();
     if (isRange && (f || t)) {
-      if (f && t) conds.push({ col: c, op: 'between', value: [f, t] });
-      else if (f) conds.push({ col: c, op: 'ge', value: f });
-      else conds.push({ col: c, op: 'le', value: t });
+      if (f && t) conds.push({ col: colIdx, op: 'between', value: [f, t] });
+      else if (f) conds.push({ col: colIdx, op: 'ge', value: f });
+      else conds.push({ col: colIdx, op: 'le', value: t });
     }
     if (!conds.length) {
       if (fstep) { closePopover(); mutation('step_delete', { id: fstep.id }).then(() => grid.focus()); return; }
@@ -275,7 +283,7 @@ export function openPopover(grid, c, anchor) {
     (async () => {
       try {
         const [now, was] = await Promise.all([call('unique', { sheet, col: c, limit: 1000 }), call('unique', { sheet, col: c, limit: 1000, before_step: beforeStep })]);
-        if (!pop) return;
+        if (pop?.el !== el) return;
         if (was.distinct <= was.values.length && now.distinct <= now.values.length) {
           const inNow = new Set(now.values.map((v) => v.text));
           for (const v of was.values) if (!inNow.has(v.text)) off.add(v.text);
@@ -287,12 +295,13 @@ export function openPopover(grid, c, anchor) {
           else if (cnd.op === 'le') toIn.value = cnd.value ?? '';
         }
       } catch { /* the list still works without it */ }
-      if (pop) load();
+      if (pop?.el === el) load();
     })();
   } else load();
   renderStats(grid.profile(c));
   if (!grid.profile(c)) {
-    const t = setInterval(() => { const p = grid.profile(c); if (p || !pop) { clearInterval(t); if (p && pop) renderStats(p); } }, 150);
+    const t = setInterval(() => { const p = grid.profile(c); if (p || pop?.el !== el) { clearInterval(t); if (p && pop?.el === el) renderStats(p); } }, 150);
+    cleanup.push(() => clearInterval(t));
   }
   search.focus();
 }

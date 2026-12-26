@@ -151,7 +151,8 @@ function control(f, scope) {
       return c;
     }
     case 'sheet': {
-      const names = ctx.state.sheets.map((s) => s.name).filter((n) => !f.exclude || n !== ctx.sheetName);
+      const cur = scope.sheet?.name ?? ctx.sheetName;
+      const names = ctx.state.sheets.map((s) => s.name).filter((n) => !f.exclude || n !== cur);
       const c = selectControl(names.map((n) => [n, n]), f.value ?? names[0], change);
       c.el.setAttribute('aria-label', f.label || f.key);
       return c;
@@ -172,7 +173,8 @@ function control(f, scope) {
       return c;
     }
     case 'sheets': {
-      const others = ctx.state.sheets.map((s) => s.name).filter((n) => n !== ctx.sheetName);
+      const cur = scope.sheet?.name ?? ctx.sheetName;
+      const others = ctx.state.sheets.map((s) => s.name).filter((n) => n !== cur);
       const sel = new Set(f.value || []);
       const list = h('div', { class: 'check-list short', role: 'group', 'aria-label': f.label });
       for (const n of others) {
@@ -455,7 +457,7 @@ function showCode(code) {
     let q; try { q = check(values()); } catch { q = null; }
     if (!q) { matchLine.textContent = ''; return; }
     try {
-      const r = await call('join_check', { sheet: ctx.sheetName, params: q.params });
+      const r = await call('join_check', { sheet: step ? step.sheet : sheet !== undefined ? sheet : ctx.sheetName, params: q.params });
       if (my !== cseq) return;
       matchLine.classList.remove('warn');
       const parts = [`${fmtInt(r.matched)} of ${fmtInt(r.left_rows)} rows have a match` + (r.left_only ? `, ${fmtInt(r.left_only)} have none.` : '.')];
@@ -465,6 +467,7 @@ function showCode(code) {
     } catch { if (my === cseq) matchLine.textContent = ''; }
   };
   const previewSoon = debounce(() => { doPreview(); doCheck(); }, 160);
+  m.cleanup.push(() => { seq++; cseq++; previewSoon.cancel(); });
 
   const okBtn = h('button', { class: 'btn primary', type: 'button', onClick: () => apply() }, primary);
   // Why the button is grey, beside it. `grey(values, error)` of a window may name a setting in More options that solves it: that is opened.
@@ -623,6 +626,7 @@ function fitFields(i, when) {
     { key: 'fit_value', type: 'text', label: 'has the value', more: true, value: 'train', show: on }];
 }
 const fitOf = (v) => (v.fit_mode === 'part' ? { fit: { col: v.fit_col, value: v.fit_value } } : {});
+const fitInv = (p) => (p.fit ? { fit_mode: 'part', fit_col: p.fit.col, fit_value: p.fit.value } : { fit_mode: 'all' });
 // A sheet that already has a column "split" (made by Split into train, validation and test): said, not assumed.
 const splitNote = (i) => ({ key: 'splitnote', type: 'note', text: () => ((i.s?.columns || []).some((c) => String(c.label).toLowerCase() === 'split')
   ? { text: 'This sheet has a column \u201csplit\u201d. To learn only from the training rows, open More options and choose \u201cOnly the rows where split has the value train\u201d.' } : null) });
@@ -702,6 +706,7 @@ const SPECS = {
     ...fitFields(i, (v) => ['mean', 'median', 'mode'].includes(v.method)),
     { key: 'flag', type: 'check', more: true, text: 'Add a column that marks which cells were empty (0 or 1)', value: false }],
     ready: (v) => v.method !== 'value' || v.value !== '',
+    inv: (p) => ({ ...p, by: (p.by || []).map((col) => ({ col })), ...fitInv(p) }),
     build: (v) => noEmpty({ cols: v.cols, method: v.method, value: v.method === 'value' ? v.value : undefined, by: v.by.length ? pick(v.by) : undefined, ...fitOf(v), flag: v.flag ? true : undefined }) }),
   change_type: (i, o) => ({ title: 'Change data type', sub: 'astype', primary: 'Change', fields: [
     { key: 'cols', type: 'cols', label: 'Columns', value: i.span },
@@ -817,6 +822,7 @@ const SPECS = {
       { key: 'sum', type: 'note', text: (v) => { const t = (v.train || 0) + (v.val || 0) + (v.test || 0); return Math.abs(t - 100) < 0.1 ? null : { warn: true, text: `The shares add up to ${t} %. They must add up to 100 %. Leave validation at 0 to have two parts.` }; } },
       { key: 'name', type: 'text', label: 'Name of the new column', placeholder: 'split', more: true },
       { key: 'seed', type: 'number', label: 'Seed: the same number gives the same split again', value: 42, more: true, show: (v) => v.method !== 'time' }],
+    inv: (p) => ({ ...p, train: Math.round((p.parts?.train || 0) * 10000) / 100, val: Math.round((p.parts?.val || 0) * 10000) / 100, test: Math.round((p.parts?.test || 0) * 10000) / 100 }),
     build: (v) => noEmpty({ method: v.method, col: v.method === 'random' ? undefined : v.col,
       parts: Object.fromEntries([['train', v.train], ['val', v.val], ['test', v.test]].filter(([, x]) => x > 0).map(([k, x]) => [k, x / 100])), seed: v.seed ?? 42, name: v.name }) }),
   transform: (i, o = {}) => ({ title: 'Scale or limit values', primary: 'Apply', width: 580, table: true,
@@ -831,6 +837,7 @@ const SPECS = {
       { key: 'by', type: 'list', label: 'Separately for each', more: true, add: 'Add a column', min: 0, value: [], blank: () => ({ col: i.keys[0] ?? 0 }), item: colItem,
         help: 'The figures are worked out inside each group. This cannot be combined with learning from some rows only.' },
       ...fitFields(i, (v) => v.how !== 'log1p' && v.how !== 'rank')],
+    inv: (p) => ({ ...p, low: p.low != null ? Math.round(p.low * 10000) / 100 : 1, high: p.high != null ? Math.round(p.high * 10000) / 100 : 99, by: (p.by || []).map((col) => ({ col })), ...fitInv(p) }),
     build: (v) => noEmpty({ cols: v.cols, how: v.how, low: v.how === 'clip' ? v.low / 100 : undefined, high: v.how === 'clip' ? v.high / 100 : undefined, into: v.into,
       by: v.by.length ? pick(v.by) : undefined, ...fitOf(v) }) }),
   encode: (i, o = {}) => ({ title: 'Categories to numbers', primary: 'Apply', width: 600, table: true,
@@ -846,6 +853,7 @@ const SPECS = {
       { key: 'other', type: 'text', label: 'Name for the rare ones', value: 'Other', more: true, show: (v) => v.how === 'rare' },
       { key: 'drop_first', type: 'check', text: 'Leave out the first category (it is then 0 in every other column)', value: false, more: true, show: (v) => v.how === 'onehot' },
       ...fitFields(i, (v) => v.how !== 'ordinal')],
+    inv: (p) => ({ ...p, order: Array.isArray(p.order) ? p.order.join(', ') : (p.order || ''), ...fitInv(p) }),
     build: (v) => noEmpty({ cols: v.cols, how: v.how, order: v.how === 'ordinal' ? v.order.split(',').map((x) => x.trim()).filter(Boolean) : undefined,
       target: v.how === 'target' ? v.target : undefined, smoothing: v.how === 'target' && v.smoothing !== 10 ? v.smoothing : undefined,
       min_count: v.how === 'rare' ? v.min_count : undefined, other: v.how === 'rare' && v.other !== 'Other' ? v.other : undefined,
@@ -1170,7 +1178,7 @@ const fmtGB = (g) => (g >= 10 ? g.toFixed(0) : g >= 0.1 ? g.toFixed(1) : g.toFix
 export const fmtBytes = (n) => (n < 1024 ? n + ' B' : n < 1048576 ? (n / 1024).toFixed(0) + ' KB' : n < 1073741824 ? (n / 1048576).toFixed(1) + ' MB' : (n / 1073741824).toFixed(2) + ' GB');
 
 // The file would fill most of the free memory: let the person pick columns and rows, or open it anyway.
-export function largeDialog(e, path, replaceDoc) {
+export function largeDialog(e, path, replaceDoc, options = null) {
   const b = e.body;
   const names = b.columns || [], sizes = b.sizes_gb || [];
   const m = modal({ title: 'This file is large', width: 560 });
@@ -1196,6 +1204,7 @@ export function largeDialog(e, path, replaceDoc) {
   const open = async (force) => {
     err.textContent = '';
     const body = { path, replace: replaceDoc };
+    if (options && Object.keys(options).length) body.options = options;
     if (force) body.force = true;
     else {
       if (names.length && on.size < names.length) body.columns = names.filter((c) => on.has(c));

@@ -152,8 +152,10 @@ export class ValueBar {
     const finish = async (ok) => {
       if (done) return; done = true;
       const to = box.value.trim();
-      if (ok && to && to !== v.name) await runOp('rename_value', { name: v.name, to });
-      else this.update(ctx.state);
+      if (ok && to && to !== v.name) {
+        const st = await runOp('rename_value', { name: v.name, to });
+        if (!st) this.update(ctx.state);
+      } else this.update(ctx.state);
     };
     box.addEventListener('keydown', (e) => { if (e.key === 'Enter') { e.preventDefault(); finish(true); } else if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); finish(false); } });
     box.addEventListener('blur', () => finish(true));

@@ -54,13 +54,21 @@ def lit(value) -> str:
     if value is pd.NA:
         return "pd.NA"
     if isinstance(value, pd.Timestamp):
-        return f'pd.Timestamp("{value.isoformat()}")' if value.tz is None else (
-            f'pd.Timestamp("{value.tz_localize(None).isoformat()}", tz="{value.tz}")'
-        )
+        if value.tz is None:
+            return f'pd.Timestamp("{value.isoformat()}")'
+        if isinstance(value.tz, dt.timezone):
+            return f"pd.Timestamp({lit(value.isoformat())})"
+        return f"pd.Timestamp({lit(value.isoformat())}).tz_convert({lit(str(value.tz))})"
     if isinstance(value, dt.datetime):
         return lit(pd.Timestamp(value))
-    if isinstance(value, pd.Timedelta):
-        return f'pd.Timedelta("{value}")'
+    if isinstance(value, dt.date):
+        return f'pd.Timestamp("{value.isoformat()}")'
+    if isinstance(value, (pd.Timedelta, dt.timedelta)):
+        return f'pd.Timedelta("{pd.Timedelta(value)}")'
+    if isinstance(value, np.datetime64):
+        return "pd.NaT" if pd.isna(value) else lit(pd.Timestamp(value))
+    if isinstance(value, np.timedelta64):
+        return "pd.NaT" if pd.isna(value) else lit(pd.Timedelta(value))
     if isinstance(value, np.generic):
         return lit(value.item())
     if isinstance(value, int):

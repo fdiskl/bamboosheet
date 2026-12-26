@@ -18,7 +18,8 @@ function items(s) {
 function enhanceSelect(s) {
   if (s._find) { if (!s._find.trig.isConnected) s.after(s._find.trig); return; }
   const trig = h('button', { type: 'button', class: 'find-select', tabindex: '-1', 'aria-hidden': 'true' });
-  const f = s._find = { trig, open: null };
+  const ac = new AbortController();
+  const f = s._find = { trig, open: null, ac };
   const paint = () => {
     const o = s.selectedOptions[0];
     const text = o ? o.textContent : '';
@@ -42,13 +43,13 @@ function enhanceSelect(s) {
   };
   f.openList = openList;
   trig.addEventListener('click', () => (f.open ? f.open.close() : openList()));
-  s.addEventListener('mousedown', (e) => { e.preventDefault(); s.focus({ preventScroll: true }); openList(); });
+  s.addEventListener('mousedown', (e) => { e.preventDefault(); s.focus({ preventScroll: true }); openList(); }, { signal: ac.signal });
   s.addEventListener('keydown', (e) => {
     if (e.ctrlKey || e.metaKey || e.altKey || e.isComposing) return;
     if (['ArrowDown', 'ArrowUp', 'Enter', ' '].includes(e.key)) { e.preventDefault(); openList(); }
     else if (e.key.length === 1) { e.preventDefault(); openList(e.key); }
-  });
-  s.addEventListener('change', paint);
+  }, { signal: ac.signal });
+  s.addEventListener('change', paint, { signal: ac.signal });
   s.classList.add('find-under');
   s.after(trig);
   paint();
@@ -57,6 +58,7 @@ function enhanceSelect(s) {
 function plainSelect(s) {
   if (!s._find) return;
   s._find.open?.close();
+  s._find.ac?.abort();
   s._find.trig.remove();
   delete s.value; delete s.selectedIndex;
   s.classList.remove('find-under');
@@ -126,7 +128,10 @@ export function initSearch() {
       if (t?.closest('.find-select, .list-find-box, .big-pop')) continue;   // our own drawing must not wake us again
       if (m.type === 'attributes') { if (m.target._find) m.target._find.paint(); continue; }
       relevant = true;
-      for (const n of m.removedNodes) if (n.nodeType === 1) { if (n._find) n._find.trig.remove(); n.querySelectorAll?.('select').forEach((x) => x._find?.trig.remove()); }
+      for (const n of m.removedNodes) if (n.nodeType === 1) {
+        if (n._find) { n._find.open?.close(); n._find.trig.remove(); }
+        n.querySelectorAll?.('select').forEach((x) => { x._find?.open?.close(); x._find?.trig.remove(); });
+      }
     }
     if (relevant && !queued) { queued = true; queueMicrotask(() => scan()); }
   });

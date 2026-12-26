@@ -12,6 +12,7 @@ export function emit(evt, data) { for (const fn of listeners[evt] || []) fn(data
 export const sheetInfo = () => ctx.state?.sheets.find((s) => s.name === ctx.sheetName) || null;
 
 export function applyState(st, fromMutation) {
+  if (!fromMutation && ctx.state?.rev != null && st?.rev != null && st.rev < ctx.state.rev) return;
   const prevSheet = ctx.sheetName;
   ctx.state = st;
   const names = st.sheets.map((s) => s.name);
@@ -66,7 +67,7 @@ export async function mutation(name, body, opts = {}) {
   }
 }
 
-// onImport: gets the answer when the file needs a look at its settings first.
+// onImport: gets the answer when the file needs a look at its settings first or is too large.
 export async function uploadFile(file, onImport) {
   try {
     const st = await upload(file, !!onImport);
@@ -74,7 +75,7 @@ export async function uploadFile(file, onImport) {
     return st;
   } catch (e) {
     if (!(e instanceof ApiError)) throw e;
-    if (onImport && e.body?.import) onImport(e); else toast.error(e.message);
+    if (onImport && (e.body?.import || e.body?.large)) onImport(e); else toast.error(e.message);
     return null;
   }
 }

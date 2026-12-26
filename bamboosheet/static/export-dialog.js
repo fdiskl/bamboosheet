@@ -206,10 +206,11 @@ export function openExportDialog(opts = {}) {
     frame.style.width = Math.max(40, s.w * scale) + 'px';
     frame.style.height = Math.max(30, s.h * scale) + 'px';
   }
-  new ResizeObserver(() => { if (!dragging) { layout(); later(); } }).observe(stage);
+  const ro = new ResizeObserver(() => { if (!dragging) { layout(); later(); } });
+  ro.observe(stage);
 
   // ---- drag the corner or an edge
-  let dragging = false;
+  let dragging = false, endDrag = null;
   const drag = (kind) => (e) => {
     e.preventDefault();
     const start = { x: e.clientX, y: e.clientY, w: s.w, h: s.h }, k = scale;   // pointer distance to size, at the scale the drag began with
@@ -232,12 +233,17 @@ export function openExportDialog(opts = {}) {
       layout();
       chip.textContent = `${s.w} x ${s.h} ${s.unit === 'in' ? 'in' : s.unit}`;
     };
-    const up = () => {
+    const cleanupDrag = () => {
       dragging = false; frame.classList.remove('dragging');
-      if (s.lock) s.r = s.w / s.h;   // a Shift drag on a locked size sets a new ratio
       document.removeEventListener('pointermove', move); document.removeEventListener('pointerup', up);
+      endDrag = null;
+    };
+    const up = () => {
+      cleanupDrag();
+      if (s.lock) s.r = s.w / s.h;   // a Shift drag on a locked size sets a new ratio
       sync(); changed();
     };
+    endDrag = cleanupDrag;
     document.addEventListener('pointermove', move); document.addEventListener('pointerup', up);
   };
   gse.addEventListener('pointerdown', drag('se')); ge.addEventListener('pointerdown', drag('e')); gs.addEventListener('pointerdown', drag('s'));
@@ -265,6 +271,7 @@ export function openExportDialog(opts = {}) {
     } finally { if (mine === tok) { stage.classList.remove('busy'); summary(); } }
   };
   const later = debounce(draw, 220);
+  m.cleanup.push(() => { tok++; ro.disconnect(); later.cancel(); endDrag?.(); });
   function changed() { save(s); if (result) result._ok = false; err.textContent = ''; summary(); later(); }
 
   const file = async () => {

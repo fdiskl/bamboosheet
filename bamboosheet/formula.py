@@ -14,7 +14,7 @@ import difflib
 import math
 import re
 from dataclasses import dataclass, field
-from decimal import ROUND_HALF_UP, Decimal
+from decimal import ROUND_HALF_UP, Decimal, InvalidOperation
 
 import numpy as np
 import pandas as pd
@@ -125,7 +125,7 @@ def semicolons(toks: list[Tok]) -> list[Tok]:
         elif t.kind == "op" and t.text == ",":
             before, after = toks[k - 1] if k else None, toks[k + 1]
             decimal = (before is not None and before.kind == "num" and before.text.isdigit() and before.pos + len(before.text) == t.pos
-                       and after.kind == "num" and after.text[0].isdigit() and after.pos == t.pos + 1 and not (len(out) > 1 and out[-2].kind == "comma"))
+                       and after.kind == "num" and after.text[0].isdigit() and "." not in after.text and after.pos == t.pos + 1 and not (len(out) > 1 and out[-2].kind == "comma"))
             if not decimal:
                 raise OpError('This formula has ";" between its arguments, so a "," can only be a decimal comma, as in 1,5. '
                               'Use ";" between all arguments, or "," between all arguments.')
@@ -292,7 +292,7 @@ class Parser:
 # emitter
 
 # Python precedence levels used here
-P_TERNARY, P_NOT, P_CMP, P_OR, P_AND, P_ADD, P_MUL, P_UNARY, P_POW, P_ATOM = 0, 3, 4, 5, 7, 9, 10, 11, 12, 13
+P_TERNARY, P_BOOL_OR, P_BOOL_AND, P_NOT, P_CMP, P_OR, P_AND, P_ADD, P_MUL, P_UNARY, P_POW, P_ATOM = 0, 1, 2, 3, 4, 5, 7, 9, 10, 11, 12, 13
 P_BITS = 8  # operands of & and | : comparisons, & and | inside them need parentheses
 
 
@@ -613,6 +613,7 @@ class Emitter:
             return E(code, P_MUL, "num", "s", nullable=True, extra={"i": i, "blanks": bool(s.isna().any()), "clock": True, "times": False, "tz": False,
                                                                  "empty": bool(len(s)) and bool(s.isna().all()), "dups": lambda: bool(s.dropna().duplicated().any())})
         whole = _int_info(dtype) if kind_of(dtype) == "int" else None
+        dt_native = pd.api.types.is_datetime64_any_dtype(dtype)
         return E(
             f"{self.name}[{key}]",
             kind=kind,
@@ -620,7 +621,8 @@ class Emitter:
             intlike=kind_of(dtype) == "int",
             col=key,
             extra={**({"ints": whole, "n": len(s), "ser": s, "span": _lazy_span(s)} if whole else {}), "i": i, "blanks": same.remember(("blanks",), s, lambda: bool(s.isna().any())),
-                   "times": kind == "date" and not getattr(dtype, "tz", None) and bool(len(s)) and bool((s.dropna().dt.normalize() != s.dropna()).any()),
+                   "times": kind == "date" and dt_native and not getattr(dtype, "tz", None) and bool(len(s)) and bool((s.dropna().dt.normalize() != s.dropna()).any()),
+                   "obj_date": kind == "date" and not dt_native,
                    "empty": bool(len(s)) and same.remember(("empty",), s, lambda: bool(s.isna().all())), "tz": getattr(dtype, "tz", None) is not None,
                    "dups": lambda: same.remember(("dups",), s, lambda: bool(s.dropna().duplicated().any()))},
         )
@@ -680,7 +682,7 @@ class Emitter:
     def numeric(self, e: E) -> E:
         """True/false Series become 0/1 so that + - and unary minus mean what they do in Excel."""
         if e.kind == "bool" and e.shape != "v" and e.val is None:
-            return E(f"{e.at(P_ATOM)}.astype(int)", kind="num", shape=e.shape)
+            return E(f'{e.at(P_ATOM)}.astype("Int64")' if e.nullable else f"{e.at(P_ATOM)}.astype(int)", kind="num", shape=e.shape, nullable=e.nullable, intlike=True)
         if e.kind == "bool" and e.shape == "v":
             return E(repr(int(e.val)), kind="num", shape="v", val=int(e.val), intlike=True) if isinstance(e.val, bool) else E(f"int({e.code})", kind="num", shape="v", intlike=True)
         return e
@@ -700,7 +702,7 @@ class Emitter:
         both = [e for e in (l, r) if e is not None]
         if op == "**" and r is not None:
             sl, sr = _span(l), _span(r)
-            if sl is not None and sr is not None and sr[0] < 0:  # a whole number to a negative power is a fraction (pandas refuses it)
+            if sl is not None and ((sr is not None and sr[0] < 0) or (sr is None and (r.intlike or r.shape == "v"))):  # a whole number to a negative power is a fraction (pandas refuses it)
                 return self._decimal(l), r, {}
         spans = [_span(e) for e in both]
         known = [e.extra["ints"] for e in both if e.extra.get("ints")]
@@ -806,19 +808,23 @@ class Emitter:
             self.need_number(e, "^" if op == "**" else op, dates=op in ("+", "-"))
         if op in ("+", "-") and "date" in (l.kind, r.kind):
             return self.date_arith(op, l, r)
-        if op in ("+", "-") and l.kind == "bool" and r.kind == "bool":
+        if op in ("+", "-", "*", "/", "%", "//") and l.kind == "bool" and r.kind == "bool":
             l, r = self.numeric(l), self.numeric(r)
         if op == "**" and isinstance(l.val, (int, float)) and isinstance(r.val, (int, float)) and not isinstance(l.val, bool):
-            try:
-                value = l.val ** r.val
-            except (ZeroDivisionError, OverflowError):
+            if isinstance(l.val, int) and isinstance(r.val, int) and abs(l.val) > 1 and r.val > 10000:
                 value = complex(0, 1)
+            else:
+                try:
+                    value = l.val ** r.val
+                except (ZeroDivisionError, OverflowError):
+                    value = complex(0, 1)
             if isinstance(value, complex):  # no real result (a negative number to a fractional power): Excel gives an error
                 return E("np.nan", kind="num", shape="v")
+        nullable = (l.nullable and l.shape != "v") or (r.nullable and r.shape != "v")
         if op == "**":
             l, r = self.numeric(l), self.numeric(r)
             l, r, known = self.no_wrap(op, l, r)
-            return E(f"{l.at(P_ATOM)} ** {r.at(P_UNARY)}", P_POW, "num", shape, val=_fold(op, l, r), extra=known)
+            return E(f"{l.at(P_ATOM)} ** {r.at(P_UNARY)}", P_POW, "num", shape, nullable=nullable, val=_fold(op, l, r), extra=known)
         if op in ("/", "%", "//") and r.val == 0 and r.shape == "v" and l.shape == "v":  # Excel: #DIV/0!, a blank cell here
             return E("np.nan", P_ATOM, "num", "v")
         prec = P_ADD if op in ("+", "-") else P_MUL
@@ -827,7 +833,7 @@ class Emitter:
         known = {}
         if op in ("+", "-", "*"):
             l, r, known = self.no_wrap(op, l, r)
-        return E(f"{l.at(prec)} {op} {r.at(prec + 1)}", prec, "num", shape, val=_fold(op, l, r), extra=known)
+        return E(f"{l.at(prec)} {op} {r.at(prec + 1)}", prec, "num", shape, nullable=nullable, val=_fold(op, l, r), extra=known)
 
     def blank_test(self, op: str, l: E, r: E) -> E | None:
         """x = "" is true for a blank cell, like in Excel."""
@@ -865,6 +871,10 @@ class Emitter:
 
     def date_arith(self, op: str, l: E, r: E) -> E:
         shape = _shape(l, r)
+        if l.extra.get("obj_date"):
+            l = E(f"pd.to_datetime({self.series(l)})", P_ATOM, "date", l.shape)
+        if r.extra.get("obj_date"):
+            r = E(f"pd.to_datetime({self.series(r)})", P_ATOM, "date", r.shape)
         if l.kind == "date" and r.kind == "date":
             if op == "+":
                 raise OpError("Two dates cannot be added. Subtract them to get the number of days.")
@@ -874,7 +884,8 @@ class Emitter:
             return E(f"{code}.dt.days" if shape != "v" else f"{code}.days", P_ATOM, "num", shape)
         if l.kind == "date" and r.kind in ("num", "any"):
             days = f"pd.Timedelta(days={r.code})" if r.val is not None else f'pd.to_timedelta({r.code}, unit="D")'
-            return E(f"{l.at(P_ADD)} {op} {days}", P_ADD, "date", shape)
+            has_time = bool(l.extra.get("times")) or not r.intlike
+            return E(f"{l.at(P_ADD)} {op} {days}", P_ADD, "date", shape, extra={"times": True} if has_time else {})
         if op == "+" and r.kind == "date" and l.kind in ("num", "any"):
             return self.date_arith("+", r, l)
         raise OpError("A date can only be combined with a number of days or another date.")
@@ -1093,10 +1104,10 @@ def f_if(em: Emitter, test: E, a: E, b: E | None = None) -> E:
     b = b or E("None" if a.kind == "str" else "np.nan", kind="null", shape="v")
     a, b = em.fit(a, b), em.fit(b, a)
     kind = _merge(a, b)
-    if test.shape == "v" and a.shape == "v" and b.shape == "v":
-        return E(f"{a.at(P_TERNARY + 1)} if {test.at(P_TERNARY + 1)} else {b.at(P_TERNARY + 1)}", P_TERNARY, kind, "v")
     if test.kind in ("str", "mixed", "date"):
         raise OpError("The test of IF must be a yes/no value, but this holds " + {"str": "text", "mixed": "numbers and text mixed", "date": "dates"}[test.kind] + ". Compare it with something, like name = \"x\".")
+    if test.shape == "v" and a.shape == "v" and b.shape == "v":
+        return E(f"{a.at(P_TERNARY + 1)} if {test.at(P_TERNARY + 1)} else {b.at(P_TERNARY + 1)}", P_TERNARY, kind, "v")
     test = _truth(em, test, "IF")
     if test.shape == "v" and "v" != _shape(a, b):  # the test is one value: the answer is one of the two branches
         pick = [x if x.shape != "v" else E(f"pd.Series({x.code}, index={em.name}.index)", P_ATOM, x.kind, "s") for x in (a, b)]
@@ -1109,10 +1120,11 @@ def f_if(em: Emitter, test: E, a: E, b: E | None = None) -> E:
         base = em.series(a) if a.shape != "v" else f"pd.Series({a.code}, index={em.name}.index)"
         if b.kind == "null":
             return E(f"{base}.where({cond})", P_ATOM, kind, "s")
-        return E(f"{base}.where({cond}, {b.code})", P_ATOM, kind if not _mixed(a, b) else "mixed", "s")
+        cast = ".astype(object)" if _mixed(a, b) else ""
+        return E(f"{base}{cast}.where({cond}, {b.code})", P_ATOM, "mixed" if cast else kind, "s")
     if _mixed(a, b):  # numbers and text in one column: np.where would turn everything into text
         base = em.series(a) if a.shape != "v" else f"pd.Series({a.code}, index={em.name}.index)"
-        return E(f"{base}.where({cond}, {b.code})", P_ATOM, "mixed", "s")
+        return E(f"{base}.astype(object).where({cond}, {b.code})", P_ATOM, "mixed", "s")
     return E(f"np.where({cond}, {a.code}, {b.code})", P_ATOM, kind, "a")
 
 
@@ -1149,8 +1161,8 @@ def _logic(op: str, prec: int):
         if len(args) == 1:
             return args[0]
         if all(a.shape == "v" for a in args):  # single values combine with and / or
-            word = "and" if op == "&" else "or"
-            return E(f" {word} ".join(a.at(P_AND + 1) for a in args), P_AND if op == "&" else P_OR, "bool", "v")
+            word, bp = ("and", P_BOOL_AND) if op == "&" else ("or", P_BOOL_OR)
+            return E(f" {word} ".join(a.at(bp + 1) for a in args), bp, "bool", "v")
         return E(f" {op} ".join(_flags(args)), prec, "bool", _shape(*args), nullable=any(a.nullable for a in args))
 
     return run
@@ -1164,7 +1176,8 @@ fn("OR", "test1, test2, ...", "true when any test is true", 1, 99)(_logic("|", P
 def f_not(em: Emitter, x: E) -> E:
     _yes_no(x, "NOT")
     if x.kind == "num" and x.shape != "v":
-        return E(f"{x.at(P_CMP + 1)} == 0", P_CMP, "bool", x.shape)
+        blanks = x.extra.get("blanks") or x.col is None
+        return E(f"{em.series(x)}{'.fillna(0)' if blanks else ''} == 0", P_CMP, "bool", x.shape)
     x = _truth(em, x, "NOT")
     if x.shape == "v":
         return E(f"not {x.at(P_CMP)}", P_NOT, "bool", "v")
@@ -1191,8 +1204,13 @@ def half_up(code: str) -> str:
 
 def excel_round(value: float, digits: int) -> float:
     """What Excel gives for ROUND(value, digits): the decimal text of the number, halves away from zero."""
-    exact = Decimal(repr(float(value))).quantize(Decimal(1).scaleb(-digits), rounding=ROUND_HALF_UP)
-    return float(exact)
+    if not math.isfinite(float(value)):
+        return float(value)
+    try:
+        exact = Decimal(repr(float(value))).quantize(Decimal(1).scaleb(-digits), rounding=ROUND_HALF_UP)
+        return float(exact)
+    except (InvalidOperation, ValueError, OverflowError):
+        return float(round(float(value), digits))
 
 
 @fn("ROUND", "number, digits", "round to this many digits (halves go away from zero, like Excel)", 1, 2)
@@ -1203,11 +1221,13 @@ def f_round(em: Emitter, x: E, digits: E | None = None) -> E:
         raise OpError("ROUND needs a whole number of digits such as 2, not a column.")
     if isinstance(x.val, (int, float)) and not isinstance(x.val, bool) and x.shape == "v":
         value = excel_round(x.val, n)
+        if not math.isfinite(value):
+            return E("np.nan", P_ATOM, "num", "v")
         return E(lit(int(value) if n <= 0 else value), P_UNARY if value < 0 else P_ATOM, "num", "v", val=value)
     if x.intlike and n >= 0:
         return x
     if x.shape == "v":
-        return E(f"round(({half_up(x.at(P_ATOM))}){', ' + str(n) if n else ''})", P_ATOM, "num", "v")
+        return E(f"(lambda v: round(({half_up('v')}){', ' + str(n) if n else ''}) if pd.notna(v) else np.nan)({x.code})", P_ATOM, "num", "v")
     return E(f"{em.series(x)}.mul(1 + 4e-16).round({n if n else ''})", P_ATOM, "num", "s")
 
 
@@ -1333,7 +1353,7 @@ def _cut(em: Emitter, name: str, x: E, counts: dict[str, E], first: str, stop: s
             raise OpError(f"{name} needs numbers for the count, but this holds true/false values.")
 
     sources = [column(em.text(x) if x.shape == "v" else E(em.text_series(x), kind="str"))] + [column(e) for e in counts.values()]
-    ok = " and ".join(["isinstance(t, str)"] + [f"{'pd.notna(' + v + ') and ' if e.nullable else ''}{v} >= {1 if v == 'a' else 0}" for v, e in counts.items()])
+    ok = " and ".join(["isinstance(t, str)"] + [f"pd.notna({v}) and np.isfinite({v}) and {v} >= {1 if v == 'a' else 0}" for v, e in counts.items()])
     return E(f"pd.Series([t[{first}:{stop}] if {ok} else None for {', '.join(['t', *counts])} in zip({', '.join(sources)})], index={em.name}.index)",
              P_ATOM, "str", "s")
 
@@ -1452,7 +1472,7 @@ def _date_part(em: Emitter, x: E, part: str, kind: str = "num") -> str:
     if x.shape == "v":
         return f"{x.at(P_ATOM) if x.kind == 'date' else 'pd.Timestamp(' + x.code + ')'}.{part}"
     base = em.series(x)
-    if x.kind != "date":
+    if x.kind != "date" or x.extra.get("obj_date"):
         base = f"pd.to_datetime({base})"
     return f"{base}.dt.{part}"
 
@@ -1461,7 +1481,7 @@ def _date(name: str, part: str, help: str, kind="num", call=False):
     @fn(name, "date", help, 1)
     def run(em: Emitter, x: E) -> E:
         code = _date_part(em, x, part + ("()" if call else ""))
-        if kind != "num" or call or x.kind != "date" or x.shape != "s" or x.col is None or x.extra.get("blanks"):
+        if kind != "num" or call or x.kind != "date" or x.shape != "s" or x.col is None or x.extra.get("blanks") or x.extra.get("obj_date"):
             return E(code, P_ATOM, kind, x.shape)
         # the parts of a date column without blanks are 32 bits wide in pandas: 64 bits, so that YEAR(d) ^ 3 does not wrap around
         s = em.df.iloc[:, x.extra["i"]]
@@ -1501,7 +1521,7 @@ def f_weekday(em: Emitter, x: E, kind: E | None = None) -> E:
 def _week_base(em: Emitter, x: E, name: str) -> str:
     """The date as a Series (or one date) for the week functions."""
     _need_date(x, name)
-    if x.kind == "date":
+    if x.kind == "date" and not x.extra.get("obj_date"):
         return x.at(P_ATOM) if x.shape == "v" else em.series(x)
     return f"pd.to_datetime({em.series(x) if x.shape != 'v' else x.code})"
 
@@ -1543,8 +1563,10 @@ def f_timevalue(em: Emitter, x: E) -> E:
     if x.kind == "num" and x.extra.get("clock"):
         return x  # a column of times is read as fractions of a day already
     if x.kind == "date":
-        return E(f'({x.at(P_ADD)} - {x.at(P_ADD)}.dt.normalize()) / pd.Timedelta("1D")' if x.shape != "v" else
-                 f'({x.at(P_ADD)} - {x.at(P_ADD)}.normalize()) / pd.Timedelta("1D")', P_MUL, "num", x.shape)
+        if x.shape == "v":
+            return E(f'({x.at(P_ADD)} - {x.at(P_ATOM)}.normalize()) / pd.Timedelta("1D")', P_MUL, "num", "v")
+        s = f"pd.to_datetime({em.series(x)})" if x.extra.get("obj_date") else em.series(x)
+        return E(f'({s} - {s}.dt.normalize()) / pd.Timedelta("1D")', P_MUL, "num", "s")
     if x.kind in ("num", "bool", "mixed"):
         raise OpError("TIMEVALUE reads times from text, but this holds " + {"num": "numbers", "bool": "true/false values", "mixed": "numbers and text mixed"}[x.kind] + ".")
     if x.val is not None:
@@ -1558,7 +1580,7 @@ def f_timevalue(em: Emitter, x: E) -> E:
         return E(repr(value), P_ATOM, "num", "v", val=value)
     read = f'pd.to_datetime({x.code if x.shape == "v" else em.text_series(x)}, format="mixed", errors="coerce")'
     if x.shape == "v":
-        return E(f'pd.to_timedelta({read}.strftime("%H:%M:%S")) / pd.Timedelta("1D")', P_MUL, "num", "v")
+        return E(f'(lambda t: (t - t.normalize()) / pd.Timedelta("1D") if pd.notna(t) else np.nan)({read})', P_ATOM, "num", "v")
     return E(f'pd.to_timedelta({read}.dt.strftime("%H:%M:%S")) / pd.Timedelta("1D")', P_MUL, "num", "s")
 
 
@@ -1580,19 +1602,25 @@ def f_isna(em: Emitter, x: E) -> E:
 @fn("ISERROR", "value", "true where a calculation has no result: a lookup that found nothing, a division by zero, a blank", 1)
 def f_iserror(em: Emitter, x: E) -> E:
     if x.kind == "num" and not x.intlike:
-        return E(f"pd.isna({x.code}) or np.isinf({x.code})" if x.shape == "v" else f"({em.series(x)}.isna() | np.isinf({em.series(x)}))", P_ATOM if x.shape != "v" else P_OR, "bool", x.shape)
+        return E(f"pd.isna({x.code}) or np.isinf({x.code})" if x.shape == "v" else f"({em.series(x)}.isna() | np.isinf({em.series(x)}))", P_ATOM if x.shape != "v" else P_BOOL_OR, "bool", x.shape)
     return f_isna(em, x)
 
 
 @fn("IFNA", "value, other", "other where the value is missing (a lookup that found nothing); other values, even a division by zero, stay as they are", 2)
 def f_ifna(em: Emitter, x: E, other: E) -> E:
-    if x.shape == "v":
-        return x
     if _blank_for(other, x) is not other:
         return x
+    if x.shape == "v":
+        if x.code == "np.nan":
+            return other
+        if x.val is not None:
+            return x
+        return E(f"(lambda v: {other.at(P_TERNARY + 1)} if pd.isna(v) else v)({x.code})", P_ATOM, _merge(x, other), "v")
     x = em.fit(x, other)
     if _differs(x, other):
         return E(f"{em.series(x)}.astype(object).fillna({_fill_value(em, other)})", P_ATOM, "mixed", "s")
+    if x.intlike and x.nullable and not other.intlike:
+        return E(f"{em.series(x)}.astype(float).fillna({_fill_value(em, other)})", P_ATOM, _merge(x, other), "s")
     return E(f"{em.series(x)}.fillna({_fill_value(em, other)})", P_ATOM, _merge(x, other), "s")
 
 
@@ -1616,14 +1644,16 @@ def f_ifblank(em: Emitter, x: E, other: E) -> E:
 @fn("N", "value", "the value as a number, with 0 where it is blank (true/false become 1/0), so that a blank does not blank the whole row of a calculation", 1)
 def f_n(em: Emitter, x: E) -> E:
     if x.kind == "bool":
-        return E(f"int({x.code})" if x.shape == "v" else f"{em.series(x)}.astype(int)", P_ATOM, "num", x.shape)
+        if x.shape == "v":
+            return E(f"int({x.code})", P_ATOM, "num", "v") if x.val is not None else E(f"0 if pd.isna({x.code}) else int({x.code})", P_TERNARY, "num", "v")
+        return E(f"{em.series(x)}.fillna(False).astype(int)" if x.nullable else f"{em.series(x)}.astype(int)", P_ATOM, "num", x.shape)
     x = _num(em, x, "N")
     if x.shape == "v":
         return E(f"0 if pd.isna({x.code}) else {x.at(P_TERNARY + 1)}", P_TERNARY, "num", "v")
     return E(f"{em.series(x)}.fillna(0)", P_ATOM, "num", "s")
 
 
-_ARITH = ("+", "-", "*", "/", "^")
+_ARITH = ("+", "-", "*", "/", "^", "**")
 _COMPARE = ("==", "!=", "<", "<=", ">", ">=")
 
 
@@ -1712,8 +1742,11 @@ def _value_of(node, df: pd.DataFrame, labels: list[str]):
         a, b = _value_of(node[2], df, labels), _value_of(node[3], df, labels)
         if a is None or b is None:
             return None
-        with np.errstate(all="ignore"):
-            return {"+": lambda: a + b, "-": lambda: a - b, "*": lambda: a * b, "/": lambda: a / b, "**": lambda: a**b}[node[1]]() if node[1] != "^" else a**b
+        try:
+            with np.errstate(all="ignore"):
+                return {"+": lambda: a + b, "-": lambda: a - b, "*": lambda: a * b, "/": lambda: a / b, "**": lambda: a**b}[node[1]]() if node[1] != "^" else a**b
+        except (ZeroDivisionError, OverflowError, ValueError, TypeError):
+            return None
     return None
 
 
@@ -1977,7 +2010,11 @@ def _aggregate(name: str, method: str, help: str, keep_kind: bool = False, text_
         if len(args) == 1:
             x = args[0]
             if x.shape == "v":
-                return E(x.code if method != "count" else "1", P_ATOM, kind, "v", val=x.val)
+                if method == "count":
+                    if x.val is not None:
+                        return E("1", P_ATOM, kind, "v", val=1, intlike=True)
+                    return E(f"int(pd.notna({x.code}))", P_ATOM, kind, "v", intlike=True)
+                return E(x.code, P_ATOM, kind, "v", val=x.val)
             known = {}
             if name == "SUM":
                 x = em.total_wraps(x)
@@ -2076,7 +2113,7 @@ def f_choose(em: Emitter, index: E, *values: E) -> E:
 @fn("IFERROR", "value, other", "other where the value is an error (a division by zero or a value that is missing)", 2)
 def f_iferror(em: Emitter, x: E, other: E) -> E:
     if x.shape == "v":
-        if x.val is not None or x.kind in ("bool", "date"):
+        if x.val is not None:
             return x
         if x.code == "np.nan":  # a division by zero between two numbers
             return other
@@ -2090,6 +2127,8 @@ def f_iferror(em: Emitter, x: E, other: E) -> E:
         return E(body, P_ATOM, x.kind, "s", nullable=True, intlike=False)
     if _differs(x, other):  # a number column cannot take text: the result holds both
         return E(f"{body}.astype(object).fillna({_fill_value(em, other)})", P_ATOM, "mixed", "s")
+    if x.intlike and x.nullable and not other.intlike:
+        return E(f"{body}.astype(float).fillna({_fill_value(em, other)})", P_ATOM, _merge(x, other), "s")
     return E(f"{body}.fillna({_fill_value(em, other)})", P_ATOM, _merge(x, other), "s")
 
 
@@ -2132,7 +2171,7 @@ def _mask(em: Emitter, r: E, c: E, name: str) -> tuple[str, bool]:
     if isinstance(raw, str):
         if raw == "":
             return (f"{ref}.isna()" if op == "=" else f"{ref}.notna()"), True
-        number = _number_text(raw)
+        number = None if r.kind == "date" else _number_text(raw)
         if number is not None and not (r.kind == "str" and op in ("=", "<>")):
             raw = number
         elif r.kind == "date" and op != "=" or r.kind == "date":
@@ -2207,14 +2246,18 @@ def _ifs(em: Emitter, how: str, value: E | None, pairs: list[tuple[E, E]], name:
             return E(f"{joined}.sum()" if len(masks) == 1 and masks[0][1] else f"({joined}).sum()", P_ATOM, "num", "v", intlike=True)
         got = f"{series}.loc[{joined}].{agg}()"
         known = _element(value, True) if how == "sum" else _element(value) if how in ("min", "max") else {}
-        return E(f"np.nan_to_num({got})" if how in ("min", "max") else got, P_ATOM, "num", "v", extra=known)  # no match gives 0, like Excel
+        if how in ("min", "max"):
+            expr = f"(lambda v: 0 if pd.isna(v) else v)({got})" if value.nullable else f"np.nan_to_num({got})"
+        else:
+            expr = got
+        return E(expr, P_ATOM, "num", "v", extra=known)  # no match gives 0, like Excel
     by = keys[0].code if len(keys) == 1 else "[" + ", ".join(k.code for k in keys) + "]"
     if any(k.extra.get("blanks") or k.col is None for k in keys):  # a calculation may be blank for some rows
         by += ", dropna=False"
     if how == "count":
         body = f"({joined})" if masks and not (len(masks) == 1 and masks[0][1]) else joined
         if not masks:
-            return E(f'{keys[0].code}.groupby({by}).transform("size")', P_ATOM, "num", "s", intlike=True)
+            return E(f'{em.series(keys[0])}.groupby({by}).transform("size")', P_ATOM, "num", "s", intlike=True)
         return E(f'{body}.groupby({by}).transform("sum")', P_ATOM, "num", "s", intlike=True)
     known = {}
     if not masks and how in ("min", "max"):
@@ -2288,16 +2331,20 @@ def f_xlookup(em: Emitter, key: E, look: E, result: E, default: E | None = None,
         table += f".dropna(subset=[{look.col}])"
     if look.extra["dups"]():
         table += f".drop_duplicates({look.col})"
-    found = f"{table}.set_index({look.col})[{result.col}]"
+    drop = ", drop=False" if look.col == result.col else ""
+    found = f"{table}.set_index({look.col}{drop})[{result.col}]"
     blank_default = default is not None and default.val == "" and result.kind != "str"  # "" means "leave it blank"
     fill = ""  # a default of another kind than the result (text in a column of numbers) needs the column cast to object first
     if default is not None and not blank_default:
-        fill = (".astype(object)" if result.kind not in ("str", "any", "mixed") and default.kind == "str" else "") + f".fillna({_fill_value(em, default)})"
+        cast = ".astype(object)" if result.kind not in ("str", "any", "mixed") and default.kind == "str" else (".astype(float)" if result.intlike and result.nullable and not default.intlike else "")
+        fill = f"{cast}.fillna({_fill_value(em, default)})"
     if how:  # the table need not be sorted: reindex wants it in order, and takes the nearest key
         found += f'.sort_index()'
         method = "ffill" if how < 0 else "bfill"
         if key.shape == "v":
             code = f'{found}.reindex([{key.code}], method="{method}")'
+            if default is not None and not blank_default and default.shape != "v":
+                return E(f"(lambda v: {default.code} if pd.isna(v) else pd.Series(v, index={em.name}.index))({code}.iloc[0])", P_ATOM, _merge(result, default), "s")
             code += fill
             return E(f"{code}.iloc[0]", P_ATOM, result.kind, "v")
         k = em.series(key)
@@ -2308,6 +2355,8 @@ def f_xlookup(em: Emitter, key: E, look: E, result: E, default: E | None = None,
         code += fill
         return E(code, P_ATOM, result.kind, "s")
     if key.shape == "v":
+        if default is not None and default.shape != "v":
+            return E(f"(lambda t: pd.Series(t[{key.code}], index={em.name}.index) if {key.code} in t.index else {default.code})({found})", P_ATOM, _merge(result, default), "s")
         return E(f"{found}.get({key.code}{', ' + default.code if default else ''})", P_ATOM, result.kind, "v")
     code = f"{em.series(key)}.map({found})" + fill
     return E(code, P_ATOM, result.kind, "s")
@@ -2642,12 +2691,13 @@ def f_date(em: Emitter, y: E, m: E, d: E) -> E:
                 return E(f"pd.Timestamp({lit(stamp.strftime('%Y-%m-%d'))})", P_ATOM, "date", "v")
             except (ValueError, OverflowError, pd.errors.OutOfBoundsDatetime):
                 return E("pd.NaT", P_ATOM, "date", "v")
-        one = E("1", kind="num", shape="v", val=1)
+        y, m, d = (_whole_number(em, e) for e in (y, m, d))
+        one = E("1", kind="num", shape="v", val=1, intlike=True)
         first = f"pd.Timestamp(year={y.code}, month=1, day=1)"
         return E(f"{first} + pd.DateOffset(months={_shown(em.binary('-', m, one))}) + pd.Timedelta(days={_shown(em.binary('-', d, one))})", P_ADD, "date", "v")
-    one = E("1", kind="num", shape="v", val=1)
+    one = E("1", kind="num", shape="v", val=1, intlike=True)
     if y.shape == m.shape == "v":  # only the day varies
-        y, m = _whole_number(em, y), _whole_number(em, m)
+        y, m, d = (_whole_number(em, e) for e in (y, m, d))
         if isinstance(y.val, (int, float)) and isinstance(m.val, (int, float)):  # the first day of that month, worked out here
             try:
                 year = int(y.val) + (1900 if 0 <= int(y.val) <= 1899 else 0)
@@ -2666,7 +2716,7 @@ def f_date(em: Emitter, y: E, m: E, d: E) -> E:
     year_code = year.code
     if y.col is not None and not _years_fit(em, y):
         year_code = f"{year.at(P_ATOM)}.where({year.at(P_ATOM)}.between(1678, 2261))"  # the dates pandas can hold
-    code = f'pd.to_datetime(pd.DataFrame({{"year": {year_code}, "month": {month.code}, "day": 1}}), errors="coerce")'
+    code = f'pd.to_datetime(pd.DataFrame({{"year": {year_code}, "month": {month.code}, "day": 1}}, index={em.name}.index), errors="coerce")'
     if d.val == 1:
         return E(code, P_ATOM, "date", "s")
     days = em.binary("-", d, one)
@@ -2791,7 +2841,7 @@ def _multiple(name: str, up: bool, help: str):
         if not isinstance(step, (int, float)) or isinstance(step, bool):
             raise OpError(f"{name} needs the multiple written as a number in the formula, like {name}(price, 0.05).")
         if step == 0:
-            return E("0", P_ATOM, "num", x.shape, val=0)
+            return E("0", P_ATOM, "num", "v", val=0)
         ref = x.at(P_ATOM) if x.shape == "v" else em.series(x)
         r = f"{ref} / {abs(step)!r}" if abs(step) != 1 else ref
         r = f"({r})" if abs(step) != 1 else r
@@ -2826,7 +2876,7 @@ def _always(shape: str, value: bool) -> E:
 @fn("ISNUMBER", "value", "true where the cell holds a number", 1)
 def f_isnumber(em: Emitter, x: E) -> E:
     if x.shape == "v":
-        return E(f"isinstance({x.code}, (int, float)) and not isinstance({x.code}, bool)", P_AND, "bool", "v")
+        return E(f"(lambda v: isinstance(v, (int, float, np.number)) and not isinstance(v, (bool, np.bool_)) and pd.notna(v))({x.code})", P_ATOM, "bool", "v")
     if x.kind == "num":
         return E(f"{em.series(x)}.notna()", P_ATOM, "bool", x.shape)
     if x.kind in ("str", "bool", "date"):
@@ -3257,9 +3307,15 @@ def _mark(node, target: str, found: dict):
         own = subscript(node[2])
     elif tag == "call" and node[1] in ("PREV", "NEXT") and node[2] and node[2][0][0] in ("name", "col") and _same_name(node[2][0][1], target):
         rows = node[2][1] if len(node[2]) > 1 else ("num", "1")
-        if rows[0] != "num" or "." in rows[1] or len(node[2]) > 2:
+        if rows[0] != "num" or len(node[2]) > 2:
             raise OpError(f"{node[1]} of its own column takes the number of rows written in the formula: {node[1]}({target}, 1).")
-        own = -int(rows[1]) if node[1] == "PREV" else int(rows[1])
+        try:
+            step = float(rows[1])
+        except ValueError:
+            step = 0.5
+        if not step.is_integer():
+            raise OpError(f"{node[1]} of its own column takes the number of rows written in the formula: {node[1]}({target}, 1).")
+        own = -int(step) if node[1] == "PREV" else int(step)
     if own is not None:
         if own == 0:
             found["self"] = True
@@ -3347,8 +3403,10 @@ class _Loop:
         if tag == "bin":
             op = node[1]
             if op in ("==", "!=", "<", "<=", ">", ">=") and node[2][0] == "call" and node[2][1] == "ROW" and node[3][0] == "num":
-                n = int(float(node[3][1]))
-                return E(f"{self.k} == {n - 1}" if op == "==" else f"{self.k} + 1 {op} {n}", P_CMP, "bool", "v")
+                n_val = float(node[3][1])
+                if n_val.is_integer():
+                    n = int(n_val)
+                    return E(f"{self.k} == {n - 1}" if op == "==" else f"{self.k} + 1 {op} {n}", P_CMP, "bool", "v")
             l, r = self.emit(node[2]), self.emit(node[3])
             if op in ("==", "!=", "<", "<=", ">", ">="):
                 return E(f"{l.at(P_CMP + 1)} {op} {r.at(P_CMP + 1)}", P_CMP, "bool", "v")
@@ -3357,7 +3415,7 @@ class _Loop:
                     return E(f"{l.at(P_ATOM)} ** {r.at(P_UNARY)}", P_POW, "num", "v")
                 return E(f"np.power({l.code}, {r.code})", P_ATOM, "num", "v")
             if op == "/" and not (isinstance(r.val, (int, float)) and r.val != 0):  # Excel: #DIV/0!, blank here
-                return E(f"{l.at(P_MUL)} / {r.at(P_MUL + 1)} if {r.code} else np.nan", P_TERNARY, "num", "v")
+                return E(f"{l.at(P_MUL)} / {r.at(P_MUL + 1)} if {r.at(P_TERNARY + 1)} else np.nan", P_TERNARY, "num", "v")
             prec = P_ADD if op in ("+", "-") else P_MUL
             return E(f"{l.at(prec)} {op} {r.at(prec + 1)}", prec, "num", "v")
         if tag == "call":
@@ -3369,7 +3427,7 @@ class _Loop:
             c, a, b = (self.emit(n) for n in nodes)
             return E(f"{a.at(P_TERNARY + 1)} if {c.at(P_TERNARY + 1)} else {b.at(P_TERNARY)}", P_TERNARY, "num", "v")
         if name in ("AND", "OR") and len(nodes) >= 2:
-            joint, prec = (" and ", P_AND) if name == "AND" else (" or ", P_OR)
+            joint, prec = (" and ", P_BOOL_AND) if name == "AND" else (" or ", P_BOOL_OR)
             return E(joint.join(self.emit(n).at(prec + 1) for n in nodes), prec, "bool", "v")
         if name == "NOT" and len(nodes) == 1:
             return E(f"not {self.emit(nodes[0]).at(P_CMP)}", P_NOT, "bool", "v")
@@ -3391,10 +3449,16 @@ def _recurrence(tree, em: Emitter, target: str, body: str) -> str | None:
     if not found.get("prev"):
         return None
     exists = bool(em._find(target))
-    start = (
-        marked[0] == "call" and marked[1] == "IF" and len(marked[2]) == 3 and marked[2][0][0] == "bin" and marked[2][0][1] == "=="
-        and ("call", "ROW", []) in (marked[2][0][2], marked[2][0][3]) and "num" in (marked[2][0][2][0], marked[2][0][3][0])
-    ) if marked[0] == "call" else False
+    start = False
+    if marked[0] == "call" and marked[1] == "IF" and len(marked[2]) == 3 and marked[2][0][0] == "bin" and marked[2][0][1] == "==":
+        sides = (marked[2][0][2], marked[2][0][3])
+        if ("call", "ROW", []) in sides:
+            other_side = sides[1] if sides[0] == ("call", "ROW", []) else sides[0]
+            if other_side[0] == "num":
+                try:
+                    start = float(other_side[1]) == 1.0
+                except ValueError:
+                    start = False
     if not start and not exists:
         raise OpError(f"{target} has no value in the first row, so the formula has nothing to start from. Give the start, "
                       f"for example: =IF(ROW()=1, 100, {body.strip()})")
@@ -3429,8 +3493,8 @@ ROW_WISE = {  # functions whose result in a row depends on that row only (and on
     "LEN", "LEFT", "RIGHT", "MID", "CONCAT", "SUBSTITUTE", "CONTAINS", "YEAR", "MONTH", "DAY", "MONTHNAME", "DAYNAME", "WEEKDAY",
     "TODAY", "NOW", "ISBLANK", "IFBLANK", "IFS", "SWITCH", "CHOOSE", "IFERROR", "VLOOKUP", "XLOOKUP", "TEXT", "VALUE", "FIND", "DATE",
     "DAYS", "EDATE", "EOMONTH", "DATEDIF", "ROUNDUP", "ROUNDDOWN", "TRUNC", "CEILING", "FLOOR", "SIGN", "ISNUMBER", "ISTEXT",
-    "SEARCH", "REPLACE", "EXACT", "TEXTJOIN", "HOUR", "MINUTE", "SECOND", "NETWORKDAYS", "WORKDAY", "ROW",
-    "CONCATENATE", "DATEVALUE", "ISNA", "ISERROR", "IFNA", "INDEX", "MATCH",
+    "SEARCH", "REPLACE", "EXACT", "TEXTJOIN", "HOUR", "MINUTE", "SECOND", "NETWORKDAYS", "WORKDAY",
+    "CONCATENATE", "DATEVALUE", "ISNA", "ISERROR", "IFNA",
 }
 
 
@@ -3449,6 +3513,10 @@ def depends_on_other_rows(text: str) -> bool:
         if tag == "ref":
             return subscript(node[2]) not in (None, 0) or node[2].strip().isdigit()
         if tag == "call":
+            if node[1] == "INDEX":  # cross-sheet INDEX(other[col], ...) is row-wise; same-sheet INDEX(col, ...) depends on row order
+                return not node[2] or node[2][0][0] != "ref" or any(across(a) for a in node[2])
+            if node[1] == "MATCH":  # cross-sheet MATCH(key, other[col], ...) is row-wise; same-sheet MATCH searches this sheet's rows
+                return len(node[2]) < 2 or node[2][1][0] != "ref" or any(across(a) for a in node[2])
             return node[1] not in ROW_WISE or any(across(a) for a in node[2])
         return any(across(part) for part in node[1:] if isinstance(part, tuple))
 

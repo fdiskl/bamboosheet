@@ -979,7 +979,7 @@ export class Grid {
     if (t.closest('.g-editor') || t.closest('.hname-input')) return;
     e.preventDefault();
     if (t.closest('.g-fill') && this.info) { this.startFill(e); return; }
-    if (this.renaming) this.finishRename(true);
+    if (this.renaming) this.finishRename(false);
     const formula = this.isFormulaEditing();
     if (!formula && this.editing) this.commitEdit(null);
     if (!this.editing) this.root.focus({ preventScroll: true });
@@ -1540,11 +1540,11 @@ export class Grid {
       if (!this.editing) return;
       const ae = document.activeElement;
       if (this.inputs.includes(ae) || ae?.closest?.('.assist')) return;
-      this.commitEdit(null);
+      this.commitEdit(null, false);
     }, 0);
   }
 
-  commitEdit(dir) {
+  commitEdit(dir, refocus = true) {
     if (!this.editing) return;
     const { r, c, orig, loading } = this.editing;
     const text = this.editor.value;
@@ -1558,7 +1558,7 @@ export class Grid {
       this.setSel(nr, nc, nr, nc);
       this.tabStart = start;
     }
-    this.focus();
+    if (refocus) this.focus();
     return done;
   }
 
@@ -1617,7 +1617,7 @@ export class Grid {
       const line = [];
       for (let c = c0; c <= c1; c++) {
         const v = this.getCell(r, c);
-        if (v === undefined) return null;
+        if (v === undefined || (v && typeof v === 'object' && (v.cut || v.long))) return null;
         line.push(v === null ? '' : tsvField(typeof v === 'object' ? v.text : typeof v === 'boolean' ? (v ? 'True' : 'False') : String(v)));
       }
       out.push(line.join('\t'));
@@ -1631,9 +1631,13 @@ export class Grid {
     if (this.extra.length) { this.cb.multiRange?.(cut ? 'Cut' : 'Copy'); return; }
     const range = this.selRange();
     const text = this.localText(range);
-    if (text != null) { e.clipboardData.setData('text/plain', text); this.cb.copied?.(range, text); }
-    else this.cb.copyRemote(range);
-    if (cut) this.cb.clearSel([range]);
+    if (text != null) {
+      e.clipboardData.setData('text/plain', text);
+      this.cb.copied?.(range, text);
+      if (cut) this.cb.clearSel([range]);
+    } else {
+      Promise.resolve(this.cb.copyRemote(range)).then((ok) => { if (ok && cut) this.cb.clearSel([range]); });
+    }
   }
 
   onPaste(e) {

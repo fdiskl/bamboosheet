@@ -273,7 +273,7 @@ export function openImportDialog(opts) {
     err.textContent = ''; okBtn.disabled = true;
     const options = payload();
     const onError = (e) => {
-      if (e.body?.large && !step) { m.close(); largeDialog(e, path, !!opts.replace); }
+      if (e.body?.large && !step) { m.close(); largeDialog(e, path, !!opts.replace, options); }
       else if (e.body?.large) { err.textContent = e.message; anyway.hidden = false; }
       else err.textContent = e.message;
     };
@@ -281,7 +281,7 @@ export function openImportDialog(opts) {
     busy = true;
     let st;
     try {
-      st = step ? await mutation('step_update', { id: step.id, params: { path, options, ...(force ? { force: true } : {}) } }, { onError })
+      st = step ? await mutation('step_update', { id: step.id, params: { path, options }, ...(force ? { force: true } : {}) }, { onError })
         : await mutation('open', { path, replace: !!opts.replace, options }, { onError });
     } finally { busy = false; }
     okBtn.disabled = false;
@@ -299,7 +299,7 @@ export function openImportDialog(opts) {
     e.preventDefault(); go();
   };
   document.addEventListener('keydown', onKey);
-  m.onClose = () => document.removeEventListener('keydown', onKey);
+  m.cleanup.push(() => { later.cancel(); document.removeEventListener('keydown', onKey); });
   m.el.tabIndex = -1; m.el.focus({ preventScroll: true });
   paintCode();
   ask(false);

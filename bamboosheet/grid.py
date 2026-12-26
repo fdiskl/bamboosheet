@@ -36,6 +36,8 @@ def label(x) -> str:
     """Display text of a column name or index label (tuples come from MultiIndex)."""
     if isinstance(x, tuple):
         return " / ".join(label(p) for p in x)
+    if x is pd.NaT:
+        return "NaT"
     if isinstance(x, dt.datetime):
         return stamp(x)
     return str(x)
@@ -69,6 +71,8 @@ def _midnight(v) -> bool:
 def stamp(v, whole: bool = False) -> str:
     """Date when the time is midnight, else date and time (with offset for tz-aware values). `whole`: always date and time:
     a column that has rows with a time shows every row in that one shape."""
+    if v is pd.NaT:
+        return "NaT"
     if not isinstance(v, dt.datetime):
         return v.isoformat()
     if _midnight(v) and not whole:
@@ -131,7 +135,7 @@ def _columns_of(part: pd.DataFrame) -> list:
             continue
         a = part.iloc[:, at].to_numpy()
         block = a.T.tolist()
-        odd = ~np.isfinite(a) if want.kind == "f" else np.abs(a) > SAFE_INT
+        odd = ~np.isfinite(a) if want.kind == "f" else (a < -SAFE_INT) | (a > SAFE_INT)
         for r, c in np.argwhere(odd).tolist():
             block[c][r] = cell(a[r, c].item(), None)
         for j, values in zip(at, block):
@@ -199,6 +203,8 @@ def decimals(s: pd.Series) -> int | None:
 
 def filter_text(v) -> str:
     """The text form of a value that the filter operations accept back."""
+    if v is pd.NaT or v is pd.NA:
+        return ""
     if isinstance(v, (float, np.floating)):
         v = float(v)
         return str(int(v)) if v.is_integer() and abs(v) < 1e15 else repr(v)
@@ -614,7 +620,7 @@ def _together(df: pd.DataFrame, spans: dict) -> list:
         d = dtypes[j]
         if isinstance(d, np.dtype) and d.kind in "iuf":
             groups.setdefault((d, tuple(s)), []).append(j)
-    return [(s, cols[i: i + 500]) for (_, s), cols in groups.items() if len(cols) >= 8 for i in range(0, len(cols), 500)]
+    return [(s, sorted(cols)[i: i + 500]) for (_, s), cols in groups.items() if len(cols) >= 8 for i in range(0, len(cols), 500)]
 
 
 def _column_stats(s: pd.Series) -> tuple:

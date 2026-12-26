@@ -39,7 +39,24 @@ def _labels(node) -> list | None:
     except ValueError:
         return None
     key = key if isinstance(key, list) else [key]
-    return key if key and all(isinstance(k, (str, int, float)) for k in key) else None
+    return key if key and all(isinstance(k, (str, int, float)) and not isinstance(k, bool) for k in key) else None
+
+
+def _call_cols(call: ast.Call) -> list | None:
+    """Literal column labels selected by sort_values / groupby / set_index / dropna / drop_duplicates, or None if not static."""
+    attr = call.func.attr
+    kw = {k.arg: k.value for k in call.keywords}
+    if None in kw:
+        return None
+    if attr == "dropna":
+        arg = kw.get("subset")
+    elif attr == "drop_duplicates":
+        arg = call.args[0] if call.args else kw.get("subset")
+    elif attr == "set_index":
+        arg = call.args[0] if call.args else kw.get("keys")
+    else:  # sort_values, groupby
+        arg = call.args[0] if call.args else kw.get("by")
+    return _labels(arg) if arg is not None else None
 
 
 def _named(call: ast.Call) -> list:
@@ -75,10 +92,10 @@ class _Uses(ast.NodeVisitor):
         """(sheet, labels) for S.sort_values("a").groupby("b"): a chain that reads only the columns it names."""
         labels = []
         while isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr in _NARROW | _NAMING:
-            named = _named(node)
-            if node.func.attr in _NAMING and not any(k.arg == "subset" for k in node.keywords) and not node.args:
+            cols = _call_cols(node)
+            if cols is None:
                 return None
-            labels += named
+            labels += cols
             for a in (*node.args, *(k.value for k in node.keywords)):
                 self.visit(a)
             node = node.func.value
@@ -278,7 +295,8 @@ def _rows_of(tree) -> tuple | None:
         sheet = core.value.id
     elif isinstance(core, ast.Call) and isinstance(core.func, ast.Attribute) and isinstance(core.func.value, ast.Name):
         names = {k.arg for k in core.keywords}
-        if core.func.attr == "sort_values" or (core.func.attr in _NAMING and ("subset" in names or core.args)) \
+        if (core.func.attr == "sort_values" and _call_cols(core) is not None) \
+                or (core.func.attr in _NAMING and _call_cols(core) is not None) \
                 or (core.func.attr == "drop" and names == {"index"} and not core.args):
             sheet = core.func.value.id
         renumbered = renumbered or "ignore_index" in names
@@ -300,7 +318,8 @@ def _rows_again(tree, was: dict, gave: dict, now: dict, pairs, redone: set) -> d
     if isinstance(core, ast.Subscript):
         uses.visit(core.slice)
     else:
-        uses.read(sheet, _named(core))
+        cols = _call_cols(core) if core.func.attr in _NARROW | _NAMING else []
+        uses.read(sheet, cols)
         for a in (*core.args, *(k.value for k in core.keywords)):
             uses.visit(a)
     reads = uses.reads.pop(sheet, set())

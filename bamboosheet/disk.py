@@ -57,18 +57,44 @@ def _scan(block: bytes, pos: int, st: dict, quote: bool, nxt: int = 10) -> np.nd
         before = np.where(q > 0, a[np.maximum(q - 1, 0)], st["byte"])
         after = np.where(q < len(a) - 1, a[np.minimum(q + 1, len(a) - 1)], nxt)
         opens, closes = edge[before], edge[after]
-        use = opens | closes
-        q, opens, closes = q[use], opens[use], closes[use]
         inside = st["q"]
-        want = (np.arange(q.size) + inside) & 1  # 0: outside before this one, so it must open; 1: it must close
-        if q.size and not np.where(want == 0, opens, closes).all():  # a mark that cannot open or close here is text
+        esc = st.get("esc", False)
+        doubled = esc or (q.size > 1 and bool((q[1:] == q[:-1] + 1).any())) or (q.size > 0 and int(q[-1]) == len(a) - 1 and nxt == 34)
+        if doubled:
             tog = np.zeros(q.size, bool)
-            for i, (o, c) in enumerate(zip(opens.tolist(), closes.tolist())):
-                if o if not inside else c:
-                    tog[i], inside = True, 1 - inside
+            qs, os_, cs_ = q.tolist(), opens.tolist(), closes.tolist()
+            i, nq, end = 0, len(qs), len(a) - 1
+            while i < nq:
+                if esc:
+                    esc = False
+                    i += 1
+                elif not inside:
+                    if os_[i]:
+                        tog[i], inside = True, 1
+                    i += 1
+                elif i + 1 < nq and qs[i + 1] == qs[i] + 1:
+                    i += 2  # doubled "" inside a quoted field is a literal quote, not a closing mark
+                elif i == nq - 1 and qs[i] == end and nxt == 34:
+                    esc = True
+                    i += 1
+                elif cs_[i]:
+                    tog[i], inside = True, 0
+                    i += 1
+                else:
+                    i += 1
+            st["esc"] = esc
         else:
-            tog = np.ones(q.size, bool)
-            inside = (inside + q.size) & 1
+            use = opens | closes
+            q, opens, closes = q[use], opens[use], closes[use]
+            want = (np.arange(q.size) + inside) & 1  # 0: outside before this one, so it must open; 1: it must close
+            if q.size and not np.where(want == 0, opens, closes).all():  # a mark that cannot open or close here is text
+                tog = np.zeros(q.size, bool)
+                for i, (o, c) in enumerate(zip(opens.tolist(), closes.tolist())):
+                    if o if not inside else c:
+                        tog[i], inside = True, 1 - inside
+            else:
+                tog = np.ones(q.size, bool)
+                inside = (inside + q.size) & 1
         if nl.size:
             run = np.concatenate(([0], np.cumsum(tog)))
             nl = nl[((run[np.searchsorted(q, nl)] + st["q"]) & 1) == 0]
@@ -243,7 +269,7 @@ class TextDisk:
                     pos += len(block)
                     if len(block) < BLOCK:
                         break
-                    if self.avg >= WIDE and not tried and not st["q"] and pos - self.data_start >= HEAD:
+                    if n > 0 and self.avg >= WIDE and not tried and not st["q"] and pos - self.data_start >= HEAD:
                         tried = True
                         if self._parallel(f, pos, last_t, n):
                             self.quoted = bool(st.get("seen"))
@@ -377,7 +403,7 @@ class TextDisk:
         if b'"' in line:
             r = next(csv.reader(io.StringIO(line.decode(enc, "replace")), delimiter=self.sep), [])
             return [r[j] if 0 <= j < len(r) else "" for j in at]
-        if len(at) > 64:
+        if len(at) > 64 or len(self.sepb) != 1:
             parts = line.split(self.sepb)
             return [parts[j].decode(enc, "replace") if 0 <= j < len(parts) else "" for j in at]
         idx = np.flatnonzero(np.frombuffer(line, np.uint8) == self.sepb[0])
@@ -473,7 +499,7 @@ class TextDisk:
     def _cut(self, line: bytes, at: list, top: int) -> list:
         if self.sepb is None or b'"' in line:
             return self._row_fields(line, at)
-        if top < FAR or len(line) < WIDE:  # the wanted fields are near the start: cut there
+        if top < FAR or len(line) < WIDE or len(self.sepb) != 1:  # the wanted fields are near the start: cut there
             cut = line.split(self.sepb, top + 1)
             return [cut[j].decode(self.enc, "replace") if 0 <= j < len(cut) else "" for j in at]
         ends = np.flatnonzero(np.frombuffer(line, np.uint8) == self.sepb[0])  # far out in a long line: only the separators are found
@@ -526,9 +552,10 @@ class TextDisk:
                 block = f.read(64 << 20)
                 eof = not block
                 lines, tail = self._lines_of(tail + block, eof)
+                before = out.tell()
                 for fields in self._cut_all(lines, at, top):
                     w.writerow(fields)
-                held += out.tell()
+                held += out.tell() - before
                 if held > limit:
                     raise MemoryError
                 if out.tell() > (8 << 20):
@@ -558,17 +585,30 @@ class TextDisk:
         flset = set(fl)
         odd = [j for j in range(len(self.columns)) if j not in flset] if len(fl) != len(self.columns) else []
         if self.sepb is not None and b'"' not in line:
-            cut = np.array(line.split(self.sepb), dtype="S")
-            fields = cut[[self.at[j] if self.at[j] < len(cut) else 0 for j in range(len(self.columns))]] if self.at != list(range(len(cut))) else cut
+            parts = line.split(self.sepb)
+            n_cut = len(parts)
+            cut = np.array([*parts, b""], dtype="S")
+            if self.at != list(range(n_cut)):
+                fields = cut[[self.at[j] if 0 <= self.at[j] < n_cut else n_cut for j in range(len(self.columns))]]
+            else:
+                fields = cut[:n_cut]
+            sub = fields[fl] if len(fl) else np.zeros(0, "S1")
+            sub = np.where(sub == b"", b"nan", sub)
+            try:
+                nums = sub.astype(np.float64)
+            except ValueError:
+                nums = pd.to_numeric(pd.Series(sub.astype(str)), errors="coerce").to_numpy(np.float64)
+            return nums, [fields[j].decode(self.enc, "replace") for j in odd]
+        raw = self._row_fields(line, self.at)
+        if len(fl):
+            sub_s = [raw[j] if raw[j] != "" else "nan" for j in fl]
+            try:
+                nums = np.array(sub_s, dtype=np.float64)
+            except ValueError:
+                nums = pd.to_numeric(pd.Series(sub_s), errors="coerce").to_numpy(np.float64)
         else:
-            fields = np.array(self._row_fields(line, self.at), dtype="S")
-        sub = fields[fl] if len(fl) else np.zeros(0, "S1")
-        sub = np.where(sub == b"", b"nan", sub)
-        try:
-            nums = sub.astype(np.float64)
-        except ValueError:
-            nums = pd.to_numeric(pd.Series(sub.astype(str)), errors="coerce").to_numpy(np.float64)
-        return nums, [fields[j].decode(self.enc, "replace") for j in odd]
+            nums = np.zeros(0, np.float64)
+        return nums, [raw[j] for j in odd]
 
     def assemble(self, parts: list, index: list) -> pd.DataFrame:
         """The frame of rows made by row_parts (all columns, in their places, the kinds of the loaded rows)."""
@@ -654,6 +694,8 @@ class TextDisk:
         """The number of the row that holds the byte at `pos` (counted as the index counts: quoted line breaks stay inside their row,
         empty lines are not rows). The index must have passed `pos`. `memo` (an empty dict the caller keeps) lets a series of
         places in the order of the file go on from the last one instead of from the note of the index."""
+        if not self.offsets:
+            return 0
         k = max(0, min(bisect_right(self.offsets, pos) - 1, len(self.offsets) - 1))
         if memo and memo["k"] == k and memo["at"] <= pos:
             a, rows, st = memo["at"], memo["rows"], dict(memo["st"])
@@ -666,6 +708,8 @@ class TextDisk:
                 want = min(BLOCK, pos - a)
                 data = f.read(want + 1)
                 block, nxt = data[:want], (data[want] if len(data) > want else 10)
+                if not block:
+                    break
                 rows += int(_scan(block, a, st, self.quote, nxt).size)
                 a += len(block)
                 f.seek(a)
@@ -684,9 +728,14 @@ class TextDisk:
             f.seek(a)
             at = a
             while True:
-                block = f.read(chunk + 1)
-                nxt = block[chunk] if len(block) > chunk else 10
-                block = block[:chunk]
+                raw = f.read(chunk + 1)
+                nxt = 10
+                if len(raw) > chunk:
+                    nxt = raw[chunk]
+                    block = raw[:chunk]
+                    f.seek(-1, 1)
+                else:
+                    block = raw
                 ends = _scan(block, at, st, self.quote, nxt)
                 if rows + ends.size >= skip:
                     return int(ends[skip - rows - 1]) + 1
@@ -725,7 +774,14 @@ class TableDisk:
         self.lock, self.last = threading.Lock(), None
 
     def close(self):
-        self.last = None
+        with self.lock:
+            self.last = None
+            if hasattr(self, "file") and self.file is not None:
+                if hasattr(self.file, "close"):
+                    self.file.close()
+                self.file = None
+            if hasattr(self, "table"):
+                self.table = None
 
     def changed(self) -> bool:
         try:
@@ -784,7 +840,8 @@ def _table_columns(self, cols: list, stopped=None, limit: int = 0) -> pd.DataFra
     names = [str(self.columns[c]) for c in cols]
     if self.feather:
         return self.table.select(names).to_pandas().reset_index(drop=True)
-    return self.file.read(columns=names).to_pandas().reset_index(drop=True)
+    with self.lock:
+        return self.file.read(columns=names).to_pandas().reset_index(drop=True)
 
 
 TableDisk.read_columns = _table_columns

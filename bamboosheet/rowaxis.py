@@ -305,6 +305,8 @@ def _family(text: str) -> str | None:
 def time_format(family: str, texts: pd.Series) -> tuple[str, bool]:
     """The strptime format that fits all these times of one family, fixed from the values (day and month are never guessed row by row)."""
     first = texts.iloc[0]
+    has_t = texts.str.contains("T", regex=False)
+    mixed_sep = bool(has_t.any() and not has_t.all())
     sep = "T" if "T" in first else " "
     day_first = False
     if family == "iso":
@@ -327,7 +329,7 @@ def time_format(family: str, texts: pd.Series) -> tuple[str, bool]:
             clock = "%H:%M:%S.%f"
         else:
             clock = None
-    if clock is None:
+    if clock is None or mixed_sep:
         return ("ISO8601" if family == "iso" else "mixed"), day_first
     return f"{date}{sep}{clock}", day_first
 

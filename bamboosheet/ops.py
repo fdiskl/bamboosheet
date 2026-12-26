@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import builtins
 import dataclasses
+import datetime as dt
 import difflib
 import functools
 import keyword
@@ -17,7 +18,7 @@ import unicodedata
 import warnings
 from collections.abc import Callable
 from dataclasses import dataclass
-from decimal import Decimal
+from decimal import Decimal, InvalidOperation, Overflow
 
 import numpy as np
 import pandas as pd
@@ -177,12 +178,15 @@ def parse_number(text: str, locale: dict | None = None, spaced: bool = False):
     if not pattern.fullmatch(t):
         return None
     t = re.sub(thousands, "", t).replace(decimal, ".") if decimal != "." else re.sub(thousands, "", t)
-    if percent:
-        value = float(Decimal(t) / 100)
-    elif re.search(r"[.eE]", t):
-        value = float(t)
-    else:
-        value = int(t)
+    try:
+        if percent:
+            value = float(Decimal(t) / 100)
+        elif re.search(r"[.eE]", t):
+            value = float(t)
+        else:
+            value = int(t)
+    except (ValueError, OverflowError, InvalidOperation, Overflow):
+        return None
     if isinstance(value, float) and not np.isfinite(value):
         return None
     return -value if negative else value
@@ -211,12 +215,14 @@ def parse_date(text: str, tz=None, locale: dict | None = None):
                 ts = pd.to_datetime(t, dayfirst=True)
         else:
             ts = pd.Timestamp(t)
-    except (ValueError, OverflowError):
+        if pd.isna(ts):
+            return None
+        if tz is not None:
+            ts = ts.tz_localize(tz) if ts.tz is None else ts.tz_convert(tz)
+        elif ts.tz is not None:
+            return None
+    except Exception:
         return None
-    if pd.isna(ts):
-        return None
-    if tz is not None:
-        ts = ts.tz_localize(tz) if ts.tz is None else ts.tz_convert(tz)
     return ts
 
 
@@ -300,16 +306,20 @@ def parse_as(vk: str, text: str, tz=None, locale: dict | None = None):
 
 
 def tz_of(series: pd.Series):
+    if isinstance(series.dtype, pd.CategoricalDtype):
+        return getattr(series.dtype.categories.dtype, "tz", None)
     return getattr(series.dtype, "tz", None)
 
 
 def ts_lit(ts: pd.Timestamp) -> str:
-    naive = ts.tz_localize(None) if ts.tz is not None else ts
-    text = naive.isoformat()
-    if naive == naive.normalize():
-        text = text[:10]
-    zone = f', tz="{ts.tz}"' if ts.tz is not None else ""
-    return f'pd.Timestamp("{text}"{zone})'
+    if ts.tz is None:
+        text = ts.isoformat()
+        if ts == ts.normalize():
+            text = text[:10]
+        return f'pd.Timestamp("{text}")'
+    if isinstance(ts.tz, dt.timezone):
+        return f"pd.Timestamp({lit(ts.isoformat())})"
+    return f"pd.Timestamp({lit(ts.isoformat())}).tz_convert({lit(str(ts.tz))})"
 
 
 def value_lit(value) -> str:
@@ -596,7 +606,7 @@ class Ctx:
             if any(len(r) >= 8 for r in runs) and self.all_usable(idx):
                 parts = [f"*{self.s}.loc[:, {self.key(r[0])}:{self.key(r[-1])}].columns" if len(r) >= 8 else ", ".join(self.key(i) for i in r) for r in runs]
                 if len(runs) == 1:
-                    return parts[0][1:]
+                    return f"list({parts[0][1:]})"
                 return "[" + ", ".join(parts) + "]"
         return "[" + ", ".join(self.key(i) for i in idx) + "]"
 
@@ -643,7 +653,7 @@ class Ctx:
         """Row selector for `.loc` for rows row..row+n-1: a label, a label slice on a default index, else a short list of labels.
         None when the labels cannot be used (duplicated, missing, too many); the caller then uses positions."""
         index = self.df.index
-        if isinstance(index, pd.MultiIndex) or not index.is_unique:
+        if isinstance(index, pd.MultiIndex) or not index.is_unique or pd.api.types.is_bool_dtype(index) or value_kind(pd.Series(index)) == "bool":
             return None
         block = index[row : row + n]
         if len(block) != n or block.isna().any():
@@ -932,13 +942,22 @@ def _number_again(ctx: Ctx, i: int, series: pd.Series, row: int, values: list, r
         return None
     left = pd.concat([series.iloc[:row], series.iloc[row + len(values):]]) if len(series) > len(values) else series.iloc[:0]
     written = [v for v in values if v is not MISSING]
-    if any(isinstance(v, str) for v in (*left.tolist(), *written)):
+    all_vals = [*left.tolist(), *(np.nan if v is MISSING else v for v in values)]
+    if any(isinstance(v, (str, bool, np.bool_)) for v in (*left.tolist(), *written)):
         return None
     try:
-        again = pd.Series([*left.tolist(), *(np.nan if v is MISSING else v for v in values)], dtype=object).astype(was)
-    except (TypeError, ValueError):
+        again = pd.Series(all_vals, dtype=object).astype(was)
+    except (TypeError, ValueError, OverflowError):
         return None
-    return was if kind_of(again.dtype) in ("int", "float") else None
+    if kind_of(again.dtype) not in ("int", "float"):
+        return None
+    for orig, conv in zip(all_vals, again.tolist()):
+        if pd.isna(orig):
+            if not pd.isna(conv):
+                return None
+        elif pd.isna(conv) or conv != orig:
+            return None
+    return was
 
 
 def _copy_code(ctx: Ctx, src: int, last: int, cols: list[int]) -> str:
@@ -1002,9 +1021,10 @@ def _step(series: pd.Series) -> object | None:
         diffs = np.diff(series.to_numpy(dtype="float64"))
         if not np.allclose(diffs, diffs[0], rtol=1e-9, atol=1e-12) or not np.isfinite(diffs[0]) or diffs[0] == 0:
             return None
-        step = (series.iloc[-1] - series.iloc[0]) / (len(series) - 1)
         if kind == "int":
+            step = (int(series.iloc[-1]) - int(series.iloc[0])) / (len(series) - 1)
             return int(step) if float(step).is_integer() else None
+        step = (series.iloc[-1] - series.iloc[0]) / (len(series) - 1)
         return float(f"{step:.12g}")
     if kind == "date":
         diffs = series.diff().dropna()
@@ -1031,7 +1051,7 @@ def _numbered(series: pd.Series):
 def _step_code(step) -> str:
     if isinstance(step, pd.Timedelta):
         days, rest = divmod(step, pd.Timedelta(days=1))
-        return f"pd.Timedelta(days={days})" if rest == pd.Timedelta(0) else f"pd.Timedelta(seconds={step.total_seconds():g})"
+        return f"pd.Timedelta(days={days})" if rest == pd.Timedelta(0) else f"pd.Timedelta({lit(str(step))})"
     return repr(step)
 
 
@@ -1147,10 +1167,17 @@ def set_value(ctx: Ctx) -> Generated:
     return Generated(f"Set {name} = {short(text.lstrip('=').strip(), 40)}", f"{name} = {expr}")
 
 
+def _existing_value_name(ctx: Ctx, key: str = "name") -> str:
+    name = unicodedata.normalize("NFKC", ctx.text(key).strip())
+    if not name.isidentifier() or keyword.iskeyword(name) or name in ("True", "False", "None") or name.startswith("_") or name in _RESERVED or name in ctx.frames:
+        raise OpError(f'There is no single cell called "{name}".')
+    return name
+
+
 @op("delete_value")
 def delete_value(ctx: Ctx) -> Generated:
-    name = ctx.text("name")
-    if name not in _values(ctx) and _values(ctx):
+    name = _existing_value_name(ctx, "name")
+    if "values" in ctx.p and name not in _values(ctx):
         raise OpError(f'There is no single cell called "{name}".')
     used = ctx.get("used_by", [])
     if used:
@@ -1161,9 +1188,9 @@ def delete_value(ctx: Ctx) -> Generated:
 
 @op("rename_value")
 def rename_value(ctx: Ctx) -> Generated:
-    old, new = ctx.text("name"), _value_name(ctx, "to")
+    old, new = _existing_value_name(ctx, "name"), _value_name(ctx, "to")
     values = _values(ctx)
-    if values and old not in values:
+    if "values" in ctx.p and old not in values:
         raise OpError(f'There is no single cell called "{old}".')
     if new in values and new != old:
         raise OpError(f'There is already a single cell called "{new}".')
@@ -1279,25 +1306,30 @@ def insert_rows(ctx: Ctx) -> Generated:
         raise OpError(f"The sheet has {n} rows; rows can be inserted at 0 to {n}.")
     if isinstance(ctx.df.index, pd.MultiIndex):
         raise OpError("Rows cannot be inserted into a sheet with a multi-level index. Reset the index first.")
+    if not ctx.df.columns.is_unique:
+        raise OpError("Two columns have the same name. Rename one of them first.")
     s = ctx.s
     label = f"Insert {count} row{'s' if count > 1 else ''}"
     blank = f"{s}.iloc[:0].reindex(range({count}))"
-    lines: list[str] = []
+    lines, cleanup = [], []
     if ctx.default_index:
         parts, tail = [f"{s}.iloc[:{at}]", blank, f"{s}.iloc[{at}:]"], ["ignore_index=True"]
     else:
-        if pd.api.types.is_integer_dtype(ctx.df.index.dtype) and n:  # row numbers stay whole numbers: the new rows go on after the highest one
+        if pd.api.types.is_integer_dtype(ctx.df.index.dtype) and n and ctx.df.index.notna().any():  # row numbers stay whole numbers: the new rows go on after the highest one
             new = f"{s}.iloc[:0].reindex(range({s}.index.max() + 1, {s}.index.max() + {count + 1}))"
+        elif isinstance(ctx.df.index, pd.DatetimeIndex) and ctx.df.index.tz is not None:
+            new = f"{blank}.set_axis(pd.DatetimeIndex([pd.NaT] * {count}, tz={lit(str(ctx.df.index.tz))}))"
         else:  # text, dates, repeated labels: the new rows get no label
             new = f"{blank}.set_axis([{'pd.NaT' if isinstance(ctx.df.index, pd.DatetimeIndex) else 'None'}] * {count})"
         above = _row_labels(ctx, at - 1, 1) if 0 < at < n else None
         if above:  # below the row with this label, wherever it is by then
             at = ctx.tmp("at")
             lines = [f"{at} = {s}.index.get_loc({above}) + 1"]
+            cleanup = [f"del {at}"]
             parts, tail = [f"{s}.iloc[:{at}]", new, f"{s}.iloc[{at}:]"], []
         else:
             parts, tail = [p for p in ((f"{s}.iloc[:{at}]" if at else None), new, (f"{s}.iloc[{at}:]" if at < n else None)) if p], []
-    return Generated(label, "\n".join([*lines, wrap(f"{s} = pd.concat(", [f"[{', '.join(parts)}]", *tail], ")")]))
+    return Generated(label, "\n".join([*lines, wrap(f"{s} = pd.concat(", [f"[{', '.join(parts)}]", *tail], ")"), *cleanup]))
 
 
 def _row_labels(ctx: Ctx, row: int, n: int, most: int = 200) -> str | None:
@@ -1331,6 +1363,8 @@ def delete_rows(ctx: Ctx) -> Generated:
         by_position = f"{s}.index[{r0}:{r1 + 1}]" if r0 != r1 else f"{s}.index[{r0}]"
         expr = f"{s}.drop(index={labels or by_position})"
     else:
+        if r0 > 0 and r1 < n - 1 and not ctx.df.columns.is_unique:
+            raise OpError("Two columns have the same name. Rename one of them first.")
         ignore = ", ignore_index=True" if ctx.default_index else ""
         expr = f"{s}.iloc[:0]" if (r0, r1) == (0, n - 1) else f"{s}.iloc[{r1 + 1}:]" if r0 == 0 else f"{s}.iloc[:{r0}]" if r1 == n - 1 else f"pd.concat([{s}.iloc[:{r0}], {s}.iloc[{r1 + 1}:]]{ignore})"
     count = r1 - r0 + 1
@@ -1400,10 +1434,14 @@ def _formula_condition(ctx: Ctx, text: str) -> tuple[str, bool, str]:
     try:  # run it on a few rows: it has to give a yes/no value for every row
         with warnings.catch_warnings():
             warnings.simplefilter("ignore")
-            probe = eval(code, {"pd": pd, "np": np, **_values(ctx), ctx.s: ctx.df.head(200)})
+            env = {"pd": pd, "np": np, **_values(ctx), **{k: v for k, v in ctx.frames.items() if k != ctx.s}, ctx.s: ctx.df.head(200)}
+            probe = eval(code, env)
     except Exception as e:
         raise OpError(f"This formula cannot be used as a filter: {e}") from None
-    if not isinstance(probe, (pd.Series, np.ndarray)) or pd.api.types.infer_dtype(probe, skipna=True) != "boolean" and len(probe):
+    ok_bool = isinstance(probe, (pd.Series, np.ndarray)) and (
+        pd.api.types.is_bool_dtype(probe) or (len(probe) > 0 and pd.api.types.infer_dtype(probe, skipna=True) == "boolean")
+    )
+    if not ok_bool:
         raise OpError("A filter formula must be a yes/no test, like price * quantity > 100 or AND(price > 5, region = \"North\").")
     return code, False, short(shown, 40)
 
@@ -1477,7 +1515,7 @@ def _condition(ctx: Ctx, c: dict) -> tuple[str, bool, str]:
     # date columns that carry a time: compare days when the value is a day
     base = ref
     day_only = False
-    if vk == "date":
+    if kind == "date":
         non_null = series.dropna()
         if len(non_null) and (non_null.dt.normalize() != non_null).any():
             day_only = True
@@ -1632,7 +1670,7 @@ def _group_lines(ctx: Ctx, items: list[tuple[int, str | None, str]]) -> str:
         if i in done:
             continue
         same = [j for j, c2, call2 in items if call2 == call and c2 is None and cast is None and j not in done]
-        if len(same) > 1:
+        if len(same) > 1 and (len(same) == ctx.df.shape[1] or ctx.all_usable(same)):
             if len(same) == ctx.df.shape[1]:
                 lines.append(f"{ctx.s} = {ctx.s}.{call}")
             else:
@@ -1830,10 +1868,13 @@ def _to_number(ctx: Ctx, ref: str, i: int) -> str:
 def _numbers(series: pd.Series) -> pd.Series:
     """What 'number' would give, only for deciding whether rounding is needed."""
     if _plain_text(series):
-        if _european(series.dropna()):
-            text = series.dropna().astype(str).str.replace(r"[^\d.,+\-eE]", "", regex=True)
-            return pd.to_numeric(text.str.replace(".", "", regex=False).str.replace(",", ".", regex=False), errors="coerce").dropna()
-        parsed = series.dropna().drop_duplicates().map(lambda t: parse_number(str(t)))
+        non_null = series.dropna().astype(str)
+        if _european(non_null):
+            pct = len(non_null) and non_null.str.strip().str.endswith("%").all()
+            text = non_null.str.replace(r"[^\d.,+\-eE]", "", regex=True)
+            got = pd.to_numeric(text.str.replace(".", "", regex=False).str.replace(",", ".", regex=False), errors="coerce").dropna()
+            return got / 100 if pct else got
+        parsed = non_null.drop_duplicates().map(lambda t: parse_number(str(t)))
         return pd.to_numeric(parsed.dropna(), errors="coerce")
     return pd.to_numeric(series, errors="coerce").dropna()
 
@@ -1849,7 +1890,8 @@ def _to_integer(ctx: Ctx, ref: str, i: int) -> str:
     rounding = ".mul(1 + 4e-16).round()" if (numbers.astype(float) % 1 != 0).any() else ""  # halves go away from zero, like Excel
     if kind_of(series.dtype) == "int":
         return f'{number}.astype("Int64")'
-    return f'{number}{rounding}.astype("Int64")'
+    base_num = f"({number})" if number.endswith(" / 100") else number
+    return f'{base_num}{rounding}.astype("Int64")'
 
 
 def _to_text(ctx: Ctx, ref: str, i: int) -> str:
@@ -1961,11 +2003,13 @@ def _date_args(ctx: Ctx, text: pd.Series) -> str:
 def _to_date(ctx: Ctx, ref: str, i: int) -> str:
     series, ref = _base(ctx.series(i), ref)
     kind = kind_of(series.dtype)
-    if kind in ("int", "float", "bool"):
-        raise OpError(f'"{ctx.name(i)}" holds numbers, which cannot be turned into dates directly. Change it to text first.')
+    if kind in ("int", "float", "bool", "timedelta"):
+        raise OpError(f'"{ctx.name(i)}" holds {"durations" if kind == "timedelta" else "numbers"}, which cannot be turned into dates directly. Change it to text first.')
     if not _plain_text(series):
         return f'pd.to_datetime({ref}, errors="coerce")'
-    text = series.dropna().astype(str).str.strip().drop_duplicates()
+    raw = series.dropna().astype(str)
+    padded = bool((raw != raw.str.strip()).any())
+    text = raw.str.strip().drop_duplicates()
     extra = ""
     if text.map(lambda t: bool(_OFFSET.search(t))).any():
         extra = ", utc=True"
@@ -1976,7 +2020,8 @@ def _to_date(ctx: Ctx, ref: str, i: int) -> str:
         fmt = ', format="ISO8601"'
     else:
         fmt = _date_args(ctx, text) or ', format="mixed"'
-    return f'pd.to_datetime({ref}{fmt}{extra}, errors="coerce")'
+    src = f"{ref}.str.strip()" if padded else ref
+    return f'pd.to_datetime({src}{fmt}{extra}, errors="coerce")'
 
 
 def _to_category(ctx: Ctx, ref: str, i: int) -> str:
@@ -2002,9 +2047,9 @@ def _to_duration(ctx: Ctx, ref: str, i: int) -> str:
     if shape == "time":
         return f"pd.to_timedelta({ref}.astype(str))"
     if kind in ("str", "object") and formula._clock_text(series) == "hm":
-        return f'pd.to_timedelta({ref} + ":00")'
+        return f'pd.to_timedelta({ref} + ":00", errors="coerce")'
     if kind in ("str", "object"):
-        return f"pd.to_timedelta({ref})"
+        return f'pd.to_timedelta({ref}, errors="coerce")'
     raise OpError(f'"{ctx.name(i)}" cannot be read as a length of time. Use text such as 1:30, 22:00 or 2 days, or numbers of days.')
 
 
@@ -2076,7 +2121,7 @@ def _whole_cell_items(ctx: Ctx, cols: list[int], find: str, new: str, explicit: 
     shared: dict = {}  # columns of the same plain type (not object, category) are worked out once
     for i in cols:
         dtype = ctx.dtype(i)
-        memo = ctx.kind(i) not in ("object", "category") and not isinstance(dtype, pd.DatetimeTZDtype)
+        memo = ctx.kind(i) not in ("object", "category", "int") and not isinstance(dtype, pd.DatetimeTZDtype)
         if memo and dtype in shared:
             got = shared[dtype]
             if got is None:
@@ -2275,13 +2320,13 @@ def _show_as(name: str, show: str, columns: bool, totals: bool, additive: bool =
     if show == "percent_first":  # cohorts: every column as a share of the first one
         return f"{name} = {name}.div({name}.iloc[:, 0], axis=0)"
     if totals and not additive and show == "percent_total":  # the Total of a mean is not the sum of the means: the shares are those of the cells, as without Total
-        return f"{name} = {name} / np.nansum({name}.iloc[:-1, :-1])" if columns else f"{name} = {name}.div(np.nansum({name}.iloc[:-1]))"
+        return f"{name} = {name} / {name}.iloc[:-1, :-1].sum().sum()" if columns else f"{name} = {name}.div({name}.iloc[:-1].sum())"
     if totals:
         if columns:
             div = {"percent_total": f"{name} / {name}.iloc[-1, -1]", "percent_row": f"{name}.div({name}.iloc[:, -1], axis=0)", "percent_column": f"{name}.div({name}.iloc[-1])"}
             return f"{name} = {div[show]}"
         return f"{name} = {name}.div({name}.iloc[-1])"
-    div = {"percent_total": f"{name} / np.nansum({name})", "percent_row": f"{name}.div({name}.sum(axis=1), axis=0)", "percent_column": f"{name}.div({name}.sum())"}
+    div = {"percent_total": f"{name} / {name}.sum().sum()", "percent_row": f"{name}.div({name}.sum(axis=1), axis=0)", "percent_column": f"{name}.div({name}.sum())"}
     return f"{name} = {div[show]}"
 
 
@@ -2325,7 +2370,9 @@ def _column_order(ctx: Ctx, columns: list, one: bool, show) -> list | None:
         if ordered is None:
             return None
     real = [shown[v] if v in shown else v for v in ordered if v != "(blank)"]
-    return [v.item() if hasattr(v, "item") else v for v in real] + (["(blank)"] if series.isna().any() else [])
+    if series.isna().any():
+        return [str(v) for v in real] + ["(blank)"]
+    return [v.item() if hasattr(v, "item") else v for v in real]
 
 
 @op("pivot")
@@ -2378,13 +2425,18 @@ def pivot(ctx: Ctx) -> Generated:
     args = [f"index={arg(rows)}"]
     if columns:
         args.append(f"columns={arg(columns, blank=True)}")
-    args.append(f"values={ctx.key_arg(value_cols)}")
+    uniq_val_cols = list(dict.fromkeys(value_cols))
+    args.append(f"values={ctx.key_arg(uniq_val_cols)}")
     if one:
         args.append(f"aggfunc={lit(values[0][1])}")
     elif len(fns) == 1:
-        args.append(f"aggfunc={lit(fns.pop())}")
+        args.append(f"aggfunc={lit(next(iter(fns)))}")
     else:
-        args.append("aggfunc={" + ", ".join(f"{ctx.key(i)}: {lit(fn)}" for i, fn in values) + "}")
+        by_col: dict = {}
+        for i, fn in values:
+            by_col.setdefault(i, []).append(fn)
+        agg_parts = [f"{ctx.key(i)}: {lit(fs[0] if len(fs) == 1 else fs)}" for i, fs in by_col.items()]
+        args.append("aggfunc={" + ", ".join(agg_parts) + "}")
     if fns <= {"count", "nunique"} and fns:
         args.append("fill_value=0")
     if ctx.get("totals"):
@@ -2466,7 +2518,7 @@ def unpivot(ctx: Ctx) -> Generated:
     for n in (var or "variable", val or "value"):
         if n in taken:
             raise OpError(f'"{n}" is also an id column. Choose another name for the new column.')
-    if var == val and var:
+    if (var or "variable") == (val or "value"):
         raise OpError("The two new columns need different names.")
     args = []
     if ids:
@@ -2638,10 +2690,14 @@ def lookup(ctx: Ctx) -> Generated:
         lines.append(f"{ctx.s}[{target}] = {found}.reindex({ctx.ref(key)}){rename}.set_axis({ctx.s}.index)")
     else:  # the closest key at or below (ffill) or at or above (bfill): the other sheet need not be sorted
         method = "ffill" if match == "next_smaller" else "bfill"
-        ref, tail = ctx.ref(key), ""
-        if lk == "text" and ctx.series(key).isna().any():  # a blank text cannot be put in order with the others
-            tail = f".where({ref}.notna(), axis=0)"
-            ref += '.fillna("")'
+        orig_ref = ctx.ref(key)
+        ref, tail = orig_ref, ""
+        if ctx.series(key).isna().any():
+            tail = f".where({orig_ref}.notna(), axis=0)"
+            if lk == "text":  # a blank text cannot be put in order with the others
+                ref += '.fillna("")'
+            elif is_nullable(ctx.series(key).dtype) and lk == "number":
+                ref += ".fillna(0)"
         lines.append(f'{ctx.s}[{target}] = {found}.sort_index().reindex({ref}, method="{method}"){rename}.set_axis({ctx.s}.index){tail}')
     label = f"Look up {', '.join(short(n) for n in new_names[:3])}{' and more' if len(new_names) > 3 else ''} from {other}"
     if match != "exact":
@@ -2767,7 +2823,8 @@ def running(ctx: Ctx) -> Generated:
         arg = str(window) if window else ""
         expr = f"{value}.{method}({arg})"
     elif how == "sum" and blanks:  # a blank adds nothing: like a balance in Excel, the total carries on
-        expr = f"{value}.transform(lambda v: v.fillna(0).cumsum())" if by else f"{value}.fillna(0).cumsum()"
+        zero = "False" if kind == "bool" else "0"
+        expr = f"{value}.transform(lambda v: v.fillna({zero}).cumsum())" if by else f"{value}.fillna({zero}).cumsum()"
         notice = "Blank cells count as 0, so the total carries on through them instead of leaving a blank."
     else:
         expr = f"{value}.{method}()"
@@ -2803,11 +2860,13 @@ def flag_outliers(ctx: Ctx) -> Generated:
             f"{q1}, {q3} = {ref}.quantile([0.25, 0.75])",
             f"{spread} = 1.5 * ({q3} - {q1})",
             f"{ctx.s}[{lit(name)}] = ({ref} < {q1} - {spread}) | ({ref} > {q3} + {spread})",
+            "del " + ", ".join([*([vals] if read else []), q1, q3, spread]),
         ]
     else:
         lines += [
             f"{z} = ({ref} - {ref}.mean()) / {ref}.std()",
             f"{ctx.s}[{lit(name)}] = {z}.abs() > 3",
+            "del " + ", ".join([*([vals] if read else []), z]),
         ]
     return Generated(f"Flag unusual values in {short(ctx.name(i))}", "\n".join(lines))
 
@@ -2895,7 +2954,7 @@ def use_row_as_header(ctx: Ctx) -> Generated:
         got = col.dropna()
         if got.empty:
             continue
-        if got.map(lambda v: isinstance(v, str) and bool(_ISO.fullmatch(v.strip()))).all():
+        if got.map(lambda v: isinstance(v, str) and bool(_ISO.fullmatch(v.strip()))).all() and bool(pd.to_datetime(got.astype(str).str.strip(), format="ISO8601", errors="coerce").notna().all()):
             dates.append(name)
         elif got.map(_plain_number).all():
             numbers.append(name)
@@ -2909,7 +2968,9 @@ def use_row_as_header(ctx: Ctx) -> Generated:
     for name in flags:
         k = lit(name)
         holes = rest[name].isna().any()
-        lines.append(f'{ctx.s}[{k}] = {ctx.s}[{k}].str.lower().map({{"true": True, "false": False}})' + ('.astype("boolean")' if holes else ""))
+        raw_f = rest[name].dropna().astype(str)
+        strip = ".str.strip()" if (raw_f != raw_f.str.strip()).any() else ""
+        lines.append(f'{ctx.s}[{k}] = {ctx.s}[{k}]{strip}.str.lower().map({{"true": True, "false": False}})' + ('.astype("boolean")' if holes else ""))
     for name in dates:
         iso = rest[name].dropna().astype(str).str.strip()
         mixed = iso.str.replace(r"\d", "9", regex=True).nunique() > 1
@@ -3088,7 +3149,11 @@ def column_summary(ctx: Ctx) -> Generated:
             f'{name}["max"] = {num}.max()',
             f'{name}["spike"] = {num}.sub({q}.loc[0.5]).abs().max() / (({q}.loc[0.75] - {q}.loc[0.25]) / 1.349)',
         ]
-    lines.append(f'{name} = {name}.rename_axis("column").reset_index()')
+    if ctx.is_multi:
+        lvl_names = ["column", *[f"level_{k}" for k in range(1, ctx.df.columns.nlevels)]]
+        lines.append(f"{name} = {name}.rename_axis({lit(lvl_names)}).reset_index()")
+    else:
+        lines.append(f'{name} = {name}.rename_axis("column").reset_index()')
     gone = [v for v, used in ((src, src != ctx.s), (num, numeric), (q, numeric)) if used]
     if gone:
         lines.append("del " + ", ".join(gone))
@@ -3192,15 +3257,16 @@ def compare(ctx: Ctx) -> Generated:
         notes.append("No number columns are in both sheets, so the tolerance changes nothing.")
     # code
     old, new, gone, added, col, a, b, changes = (ctx.tmp(n) for n in ("old", "new", "removed", "added", "col", "a", "b", "changes"))
-    arg = lit(keys[0]) if len(keys) == 1 else lit(list(keys))
 
     def side(c: Ctx, positions: list[int], left: bool) -> str:
         frame = c.s
         fixes = {c.label(i): object for i in positions if c.kind(i) == "category"}
         if fixes:
             frame += f".astype({{{', '.join(f'{lit(k)}: object' for k in fixes)}}})"
+        klabels = [c.label(i) for i in positions]
+        arg = lit(klabels[0]) if len(klabels) == 1 else lit(klabels)
         expr = f"{frame}.set_index({arg})"
-        drop = [n for n in ignore if any(label == n or str(label) == str(n) for label in c.df.columns)]
+        drop = [label for label in c.df.columns if any(label == n or str(label) == str(n) for n in ignore)]
         return f"{expr}.drop(columns={lit(drop)})" if drop else expr
 
     def casts(frame: str) -> str:
@@ -3252,7 +3318,10 @@ def compare(ctx: Ctx) -> Generated:
         lines.append(f"for {col} in {old}.columns:")
         lines.append(f"    {a}, {b} = {old}[{col}], {new}[{col}]")
         if tolerance and numbers:
-            lines.append(f"    {unequal} = ({a} - {b}).abs() > {lit(tolerance)} if {col} in {lit(numbers)} else {a} != {b}")
+            unsigned = any(getattr(c.series(pos).dtype, "kind", "") == "u" or str(c.series(pos).dtype).startswith("UInt")
+                           for c, cols_map in ((ctx, left_cols), (rctx, right_cols)) for name_c in numbers for pos in (cols_map[name_c],))
+            diff_expr = f'({a}.astype("float64") - {b}.astype("float64")).abs()' if unsigned else f"({a} - {b}).abs()"
+            lines.append(f"    {unequal} = {diff_expr} > {lit(tolerance)} if {col} in {lit(numbers)} else {a} != {b}")
         else:
             lines.append(f"    {unequal} = {a} != {b}")
         lines.append(f"    {differ} = ({a}.isna() != {b}.isna()) | ({unequal} & {a}.notna() & {b}.notna())")
@@ -3313,16 +3382,15 @@ def correlation(ctx: Ctx) -> Generated:
         expr = f"{source}.corr(numeric_only=True)" if chosen is None else f"{source}.iloc[:, {ctx.positions(numeric)}].corr()"
         return Generated(f"Correlation of {ctx.s}", f"{name} = {expr}", select=name)
     x = ctx.tmp("x")
-    picked_cols = f"{ctx.s}.iloc[:, {ctx.positions(numeric)}]" if chosen is not None or not whole else f"{ctx.s}.select_dtypes(\"number\")"
-    if any(ctx.kind(i) == "bool" for i in numeric):
-        picked_cols = f"{ctx.s}.iloc[:, {ctx.positions(numeric)}]"
+    use_select = chosen is None and whole and not any(ctx.kind(i) == "bool" for i in numeric) and ctx.df.select_dtypes("number").shape[1] == len(numeric)
+    picked_cols = f'{ctx.s}.select_dtypes("number")' if use_select else f"{ctx.s}.iloc[:, {ctx.positions(numeric)}]"
     constant = any(ctx.series(i).nunique(dropna=True) < 2 for i in numeric)
     lines = [f"{x} = {picked_cols}"]
     if constant:  # np.corrcoef would warn about them: they are left out and come back as blanks, like df.corr gives
         lines += [f"{x}_all = {x}.columns", f"{x} = {x}.loc[:, {x}.std() > 0]"]
-        lines.append(f'{name} = pd.DataFrame(np.corrcoef({x}.to_numpy("float64").T), {x}.columns, {x}.columns).reindex(index={x}_all, columns={x}_all)')
+        lines.append(f'{name} = (pd.DataFrame(np.atleast_2d(np.corrcoef({x}.to_numpy("float64").T)), {x}.columns, {x}.columns) if {x}.shape[1] else pd.DataFrame()).reindex(index={x}_all, columns={x}_all)')
     else:
-        lines.append(f'{name} = pd.DataFrame(np.corrcoef({x}.to_numpy("float64").T), {x}.columns, {x}.columns)')
+        lines.append(f'{name} = pd.DataFrame(np.atleast_2d(np.corrcoef({x}.to_numpy("float64").T)), {x}.columns, {x}.columns)')
     lines.append(f"del {x}" + (f", {x}_all" if constant else ""))
     return Generated(f"Correlation of {ctx.s}", "\n".join(lines), select=name)
 

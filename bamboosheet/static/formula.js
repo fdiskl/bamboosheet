@@ -66,7 +66,7 @@ export class FormulaBar {
     })();
 
     this.input.addEventListener('input', () => { this.grow(); if (this.bound) { this.bound.typed(this.input.value); return; } grid.setEditText(this.input.value); this.onText(this.input.value); });
-    this.input.addEventListener('blur', () => { this.input.classList.remove('tall'); this.input.style.height = ''; this.input.scrollTop = 0; });
+    this.input.addEventListener('blur', () => { this.input.classList.remove('tall'); this.input.style.height = ''; this.input.scrollTop = 0; if (!this.bound && grid.isEditing()) grid.onEditorBlur(); });
     this.input.addEventListener('focus', () => this.grow());
     this.input.addEventListener('keydown', (e) => {
       if (e.isComposing || e.keyCode === 229) return; // an input method is still composing: Enter and Tab belong to it
