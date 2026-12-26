@@ -10,7 +10,14 @@ A spreadsheet that runs on your own computer. You click, and every step is kept 
 
 ## Install
 
-You need [Python](https://www.python.org/downloads/) 3.11 or newer, and [Git](https://git-scm.com/downloads).
+You need [Python](https://www.python.org/downloads/) 3.11 or newer.
+
+```sh
+pip install bamboosheet
+bamboosheet
+```
+
+To install the latest development version from GitHub instead:
 
 ```sh
 pip install git+https://github.com/fdiskl/bamboosheet
