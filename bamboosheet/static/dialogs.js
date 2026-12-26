@@ -755,6 +755,9 @@ const SPECS = {
       inv: (p) => ({ values: p.values, drop: (() => { const kept = [...(p.ids || []), ...(p.values || [])]; return Array.from({ length: n }, (_, c) => c).filter((c) => !kept.includes(c)); })(), var_name: p.var_name, value_name: p.value_name, into: p.into }),
       build: (v) => noEmpty({ ids: rest(v.values, v.drop), values: v.values.filter((c) => !v.drop.includes(c)), var_name: v.var_name, value_name: v.value_name, into: v.into }) };
   },
+  transpose: () => ({ title: 'Rotate rows and columns', sub: 'transpose', primary: 'Rotate', width: 520, table: true,
+    hint: 'Swaps every row with every column. The original row names become the new column names.',
+    fields: [INTO], build: (v) => noEmpty({ ...v }) }),
   join: (i) => ({ title: 'Combine two sheets', sub: 'merge', primary: 'Combine', width: 620, table: true, fields: [
     { key: 'other', type: 'sheet', label: 'Combine this sheet with', exclude: true, group: 'a' },
     { key: 'how', type: 'select', label: 'Rows to keep', group: 'a', options: [['left', 'All rows of this sheet'], ['inner', 'Only rows found in both'], ['right', 'All rows of the other sheet'], ['outer', 'All rows of both']] },
