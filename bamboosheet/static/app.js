@@ -408,7 +408,7 @@ const editorBar = $('editorbar');
 let editorTimer = null, editorSkipped = null, editorAutoFailed = null, editorAsking = false, editorLoading = false;
 function watchEditor(on) {
   clearInterval(editorTimer);
-  editorTimer = on ? setInterval(checkEditor, 2000) : null;
+  editorTimer = on ? setInterval(checkEditor, 500) : null;
 }
 async function checkEditor(manual = false) {
   if (editorAsking || editorLoading || document.hidden) return;
