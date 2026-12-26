@@ -113,18 +113,32 @@ function render() {
   detail ? `Load all (${detail})` : 'Load all'));
 }
 
-export async function loadAll(sheet) {
+export async function loadAll(sheet, force = false) {
   const s = sheetInfo(); if (!s || loading) return null;
+  const target = sheet || s.name;
+  let largeErr = null;
+  const onError = (e) => { if (e.body?.large) largeErr = e; else toast.error(e.message); };
   if (sheet && sheet !== s.name) {   // another sheet than the shown one (picked in the save window): loaded, said, and not shown with the bar
-    const r = await mutation('load_more', { sheet, all: true });
+    const r = await mutation('load_more', { sheet, all: true, ...(force ? { force: true } : {}) }, { onError });
+    if (largeErr && !force) {
+      const { confirmDialog } = await import('./dialogs.js');
+      if (await confirmDialog('This sheet is large', largeErr.message, 'Load it anyway', true)) return loadAll(sheet, true);
+      return null;
+    }
     if (r) toast.info(`All rows of ${sheet} are loaded. Save it again.`, 8000);
     return r;
   }
   loading = { t0: Date.now(), seconds: now?.seconds };
   const tick = setInterval(render, 1000);
   render();
-  try { return await mutation('load_more', { sheet: s.name, all: true }); }
+  let r;
+  try { r = await mutation('load_more', { sheet: target, all: true, ...(force ? { force: true } : {}) }, { onError }); }
   finally { clearInterval(tick); loading = null; render(); }
+  if (largeErr && !force) {
+    const { confirmDialog } = await import('./dialogs.js');
+    if (await confirmDialog('This sheet is large', largeErr.message, 'Load it anyway', true)) return loadAll(sheet, true);
+  }
+  return r;
 }
 
 // Typing into a row that is only on disk: said, with the button.
@@ -142,7 +156,7 @@ export function guardRows(r1) {
 export async function fetchRows(sheet, start, count, c0, c1) {
   const win = c0 === undefined ? {} : { c0, c1 };
   const d = now;
-  if (!d || d.sheet !== sheet || start + count <= d.loaded) return call('rows', { sheet, start, count, ...win });
+  if (!d || d.sheet !== sheet || d.kind === 'excel' || start + count <= d.loaded) return call('rows', { sheet, start, count, ...win });
   const disk = (from) => call('disk_rows', { sheet, start: from, stop: start + count, ...win });
   if (start >= d.loaded) return disk(start);
   const [a, b] = [await call('rows', { sheet, start, count: d.loaded - start, ...win }), await disk(d.loaded)];
@@ -243,9 +257,11 @@ export function openLoadDialog() {
   }
   // What the rows and columns chosen will take in memory: the engine's estimate for exactly this choice.
   let memoSeq = 0, memoTimer = 0;
+  m.cleanup.push(() => { memoSeq++; clearTimeout(memoTimer); });
   function memory() {
     go.disabled = st.cols === 'some' && !st.chosen.size;
     go.title = go.disabled ? 'Choose at least one column.' : '';
+    anyway.hidden = true;
     clearTimeout(memoTimer);
     memoTimer = setTimeout(async () => {
       const my = ++memoSeq;
@@ -263,14 +279,18 @@ export function openLoadDialog() {
     }, 250);
   }
 
-  const go = h('button', { class: 'btn primary', onClick: async () => {
+  const runLoad = async (force = false) => {
     err.textContent = '';
     if (st.rows === 'where' && st.value.trim() === '') { err.textContent = 'Type the value to look for.'; return; }
-    go.disabled = true;
-    const r = await mutation('load_more', request(), { onError: (e) => { err.textContent = e.message; } });
-    go.disabled = false;
+    go.disabled = anyway.disabled = true;
+    anyway.hidden = true;
+    const onError = (e) => { err.textContent = e.message; if (e.body?.large) anyway.hidden = false; };
+    const r = await mutation('load_more', { ...request(), ...(force ? { force: true } : {}) }, { onError });
+    go.disabled = anyway.disabled = false;
     if (r) m.close();
-  } }, 'Load');
-  m.foot.append(h('button', { class: 'btn', onClick: () => m.close() }, 'Cancel'), go);
+  };
+  const go = h('button', { class: 'btn primary', onClick: () => runLoad(false) }, 'Load');
+  const anyway = h('button', { class: 'btn', hidden: true, title: 'Load everything, whatever it takes', onClick: () => runLoad(true) }, 'Load it anyway');
+  m.foot.append(h('button', { class: 'btn', onClick: () => m.close() }, 'Cancel'), anyway, go);
   draw();
 }

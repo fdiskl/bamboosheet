@@ -15,6 +15,7 @@ of 20 columns take 2.7 s, a million rows of ten columns more than a minute), and
 from __future__ import annotations
 
 import contextlib
+import posixpath
 import re
 import threading
 import zipfile
@@ -65,13 +66,15 @@ def facts(path) -> dict[str, Sheet] | None:
             book = ET.fromstring(z.read("xl/workbook.xml"))
             rels = {r.get("Id"): r.get("Target") for r in ET.fromstring(z.read("xl/_rels/workbook.xml.rels")).findall("p:Relationship", _NS)}
             strings = next((i.file_size for i in z.infolist() if i.filename.lower() == "xl/sharedstrings.xml"), 0)
+            names = set(z.namelist())
             out = {}
             for s in book.findall("m:sheets/m:sheet", _NS):
                 target = rels.get(s.get(f"{{{_NS['r']}}}id"))
                 if not target:
                     continue
-                part = target.lstrip("/") if target.startswith("/") else "xl/" + target
-                if part not in z.namelist():
+                target = target.replace("\\", "/")
+                part = posixpath.normpath(target.lstrip("/") if target.startswith("/") else "xl/" + target).lstrip("/")
+                if part not in names:
                     continue
                 with z.open(part) as f:
                     head = f.read(8192)
@@ -129,22 +132,39 @@ def _run(path, part, have):
     have["done"] = True
 
 
+def _last_value(data: bytes, start: int) -> int:
+    """Rightmost non-empty `<v>...</v>` or `<is>` at or after `start`."""
+    hit_is = data.rfind(b"<is>", start)
+    hi = len(data)
+    while hi > start:
+        p = data.rfind(b"<v>", start, hi)
+        if p < 0 or p < hit_is:
+            return hit_is
+        if data[p : p + 7] != b"<v></v>":
+            return p
+        hi = p
+    return hit_is
+
+
 def scan(path, part: str) -> int | None:
     """The number of the last row of the sheet that holds a value, found in the bytes of its XML."""
-    last, cur, carry = None, None, b""
+    CARRY = 512
+    last, carry_cur, carry = None, None, b""
     with zipfile.ZipFile(path) as z, z.open(part) as f:
         while block := f.read(8 << 20):
             data = carry + block
-            hit = max(data.rfind(b"<v>"), data.rfind(b"<is>"))
+            scan_from = max(0, len(carry) - 4)  # only new value tags in `block` or spanning the boundary
+            hit = _last_value(data, scan_from)
             if hit >= 0:
                 at = data.rfind(b"<row ", 0, hit)
-                row = _row_at(data, at) if at >= 0 else cur
+                row = _row_at(data, at) if at >= 0 else carry_cur
                 if row is not None:
                     last = row
-            at = data.rfind(b"<row ")
+            cut = max(0, len(data) - CARRY)
+            at = data.rfind(b"<row ", 0, cut)
             if at >= 0 and (seen := _row_at(data, at)) is not None:
-                cur = seen
-            carry = data[-96:]
+                carry_cur = seen
+            carry = data[cut:]
     return last
 
 
@@ -169,14 +189,29 @@ class LazyStrings:
         tag = "{%s}si" % SHEET_MAIN_NS
 
         def read():
-            for _, node in iterparse(source):
-                if node.tag == tag:
-                    text = Text.from_tree(node).content.replace("x005F_", "")  # as openpyxl's read_string_table does
-                    node.clear()
-                    yield text
-            source.close()
+            try:
+                for _, node in iterparse(source):
+                    if node.tag == tag:
+                        text = Text.from_tree(node).content.replace("x005F_", "")  # as openpyxl's read_string_table does
+                        node.clear()
+                        yield text
+            finally:
+                source.close()
 
         self._more = read()
+
+    def close(self):
+        try:
+            self._more.close()
+        except Exception:
+            pass
+        try:
+            self._source.close()
+        except Exception:
+            pass
+
+    def __del__(self):
+        self.close()
 
     def _upto(self, i: int):
         while len(self._items) <= i:
@@ -232,9 +267,17 @@ def lazy_strings():
         yield False
         return
     _here.on = getattr(_here, "on", 0) + 1
+    opened = []
+    stack = getattr(_here, "opened", None)
+    if stack is None:
+        _here.opened = stack = []
+    stack.append(opened)
     try:
         yield True
     finally:
+        stack.pop()
+        for ls in opened:
+            ls.close()
         _here.on -= 1
         with _lock:
             _users -= 1
@@ -249,6 +292,10 @@ def _gated(plain):
         from openpyxl.reader.excel import SHARED_STRINGS
         ct = self.package.find(SHARED_STRINGS)
         if ct is not None:
-            self.shared_strings = LazyStrings(self.archive.open(ct.PartName[1:]))
+            ls = LazyStrings(self.archive.open(ct.PartName[1:]))
+            self.shared_strings = ls
+            stack = getattr(_here, "opened", None)
+            if stack:
+                stack[-1].append(ls)
 
     return read_strings

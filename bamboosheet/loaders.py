@@ -12,6 +12,7 @@ import json
 import mmap
 import os
 import re
+import threading
 from collections import Counter
 from itertools import islice
 from pathlib import Path
@@ -96,7 +97,7 @@ def open_code(path, frames, cwd=None, report: dict | None = None, **opts) -> lis
     if ext not in EXTENSIONS:
         raise OpError(f"Cannot open {ext or 'this kind of'} files. Supported: {', '.join(EXTENSIONS)}.")
     taken = set(frames)
-    name = opts["name"] if opts.get("name") else sheet_name(p, taken, bool(opts.get("again")))
+    name = unique_name(opts["name"], set()) if opts.get("name") else sheet_name(p, taken, bool(opts.get("again")))
     try:
         if ext in (".xlsx", ".xls"):
             code, names = _excel(p, name, taken, shown(p, cwd), opts, report)
@@ -230,16 +231,21 @@ def disk_plan(path, cwd, opts) -> dict:
     p = absolute(path, cwd)
     st = p.stat()
     key = (str(p), st.st_size, st.st_mtime_ns, json.dumps(opts, sort_keys=True, default=str))
-    if key not in _PLANS:  # looking at the start of a wide file takes half a second: once for each file and setting
-        args, after, facts = _text_settings(p, p.suffix.lower(), opts)
-        plan = {k: facts[k] for k in ("sep", "encoding", "skip", "header", "columns")}
-        _PLANS[key] = {**plan, "args": args, "after": after, "rows": args.get("skiprows")}
+    with _PLANS_LOCK:
+        if key in _PLANS:
+            return copy.deepcopy(_PLANS[key])
+    args, after, facts = _text_settings(p, p.suffix.lower(), opts)
+    plan = {k: facts[k] for k in ("sep", "encoding", "skip", "header", "columns")}
+    entry = {**plan, "args": args, "after": after, "rows": args.get("skiprows")}
+    with _PLANS_LOCK:
+        _PLANS[key] = entry
         while len(_PLANS) > 8:
             _PLANS.pop(next(iter(_PLANS)))
-    return copy.deepcopy(_PLANS[key])
+    return copy.deepcopy(entry)
 
 
 _PLANS: dict = {}
+_PLANS_LOCK = threading.Lock()
 
 
 def _first_line(e) -> str:
@@ -270,16 +276,18 @@ def _decode(raw: bytes, more: bool) -> tuple[str, str]:
 
 
 def _whole_encoding(p: Path) -> str:
-    """"utf-8", or "cp1252" when a byte far down in a big file is no UTF-8."""
-    check = codecs.getincrementaldecoder("utf-8")()
-    with p.open("rb") as f:
-        try:
-            while piece := f.read(16 << 20):
-                check.decode(piece)
-            check.decode(b"", final=True)
-        except UnicodeDecodeError:
-            return "cp1252"
-    return "utf-8"
+    """"utf-8", "cp1252", or "latin-1" when a byte far down in a big file is not valid in the earlier encoding."""
+    for enc in ("utf-8", "cp1252"):
+        check = codecs.getincrementaldecoder(enc)()
+        with p.open("rb") as f:
+            try:
+                while piece := f.read(16 << 20):
+                    check.decode(piece)
+                check.decode(b"", final=True)
+                return enc
+            except UnicodeDecodeError:
+                pass
+    return "latin-1"
 
 
 _THOUSANDS_NUMBER = re.compile(r"\s*[-+]?[1-9]\d{0,2}(,\d{3})+(\.\d+)?\s*")
@@ -422,8 +430,10 @@ def _convert(col: pd.Series, kind) -> pd.Series:
     if kind in ("date", "day_first"):
         return pd.to_datetime(col, errors="coerce", format="mixed", dayfirst=kind == "day_first")
     if kind[0] == "number":
-        text = col.str.replace(kind[2], "") if kind[2] else col
-        return pd.to_numeric(text.str.replace(kind[1], ".") if kind[1] != "." else text, errors="coerce")
+        text = col if pd.api.types.is_string_dtype(col) or col.dtype == object else col.astype("string")
+        if kind[2]:
+            text = text.str.replace(kind[2], "", regex=False)
+        return pd.to_numeric(text.str.replace(kind[1], ".", regex=False) if kind[1] != "." else text, errors="coerce")
     if kind[0] == "utc":
         return pd.to_datetime(col, errors="coerce", utc=True)
     return pd.to_datetime(col, errors="coerce", **dict(kind[1]))
@@ -608,8 +618,10 @@ def _text_settings(p: Path, ext: str, opts, quick: bool = False) -> tuple[dict, 
             decimal = ","
             if thousands is None and any(sample[c].str.contains(".", regex=False).any() for c in comma) and not point:
                 thousands = "."
-                # "1.2.3" and the like would lose their dots
-                ids += [c for c in sample.columns if c not in comma + dates + dotted + ids and sample[c].str.contains(r"^[\d.]*\.[\d.]*$", na=False).any()]
+                # "1.2.3" and the like would lose their dots (valid grouped whole numbers like "1.000.000" stay numbers)
+                grouped = re.compile(r"\s*[+-]?\d{1,3}(\.\d{3})+\s*")
+                ids += [c for c in sample.columns if c not in comma + dates + dotted + ids and chosen.get(c) != "number"
+                        and not _all(sample[c], grouped) and sample[c].str.contains(r"^[\d.]*\.[\d.]*$", na=False).any()]
     decimal, thousands = decimal or ".", thousands or ""
     if decimal == thousands:
         raise OpError("The decimal sign and the thousands sign must be different.")
@@ -626,9 +638,15 @@ def _text_settings(p: Path, ext: str, opts, quick: bool = False) -> tuple[dict, 
             after.append((c, _date_kind(sample[c], opts.get("day_first"), ambiguous, c)))
         elif kind == "number":
             sign = re.escape(decimal)
-            plain = re.compile(rf"\s*[+-]?\d+({sign}\d*)?([eE][+-]?\d+)?\s*" if not thousands else rf"\s*[+-]?[\d{re.escape(thousands)}]+({sign}\d*)?\s*")
-            if not _all(sample[c], plain):
-                after.append((c, _number_kind(sample[c], decimal, thousands)))
+            if not thousands:
+                plain = re.compile(rf"\s*[+-]?(\d+({sign}\d*)?|{sign}\d+)([eE][+-]?\d+)?\s*")
+            else:
+                plain = re.compile(rf"\s*[+-]?([\d{re.escape(thousands)}]+({sign}\d*)?|{sign}\d+)([eE][+-]?\d+)?\s*")
+            if not sample[c].dropna().empty and not _all(sample[c], plain):
+                nk = _number_kind(sample[c], decimal, thousands)
+                after.append((c, nk))
+                if isinstance(nk, tuple) and c not in ids:
+                    ids.append(c)  # keep as text while reading so .str.replace always sees strings
     if ids:
         args["dtype"] = {c: "str" for c in ids}
     big = [c for c in sample.columns if c not in ids and c not in chosen and _big_whole_numbers_with_blanks(sample[c])]
@@ -641,7 +659,7 @@ def _text_settings(p: Path, ext: str, opts, quick: bool = False) -> tuple[dict, 
     args.update(missing)
     if opts.get("nrows"):
         args["nrows"] = int(opts["nrows"])
-    chunk = _select(opts, args, rows, skip, header, [str(c) for c in names], [str(c) for c in use] if use else None, raw, p, sep)
+    chunk = _select(opts, args, rows, skip, header, list(names), list(use) if use else None, raw, p, sep)
     if wide and len(sep) == 1:  # pandas reads wide files in many small pieces otherwise, which takes about 8 times as long
         args["low_memory"] = False
     facts.update(decimal=decimal, thousands=thousands, notes=notes, columns=names, wide=wide, chunk=chunk, ambiguous=ambiguous, utc=mixed)
@@ -704,6 +722,25 @@ def _lines_not_rows(p: Path, above: int, lines: int, sep: str) -> bool:
     return False
 
 
+def _range_skiprows(rows, skip: int, header: bool, keep: int, lo: int) -> list:
+    """Line numbers to skip so data rows `keep..lo-1` (counting after already-dropped rows) are left out."""
+    base = list(range(rows)) if isinstance(rows, int) else list(rows)
+    base_set = set(base)
+    idx = skip
+    if header:
+        while idx in base_set:
+            idx += 1
+        idx += 1  # the header line itself stays
+    seen, extra = 0, []
+    while seen < lo:
+        if idx not in base_set:
+            if seen >= keep:
+                extra.append(idx)
+            seen += 1
+        idx += 1
+    return sorted(base_set | set(extra))
+
+
 def _select(opts, args: dict, rows, skip: int, header: bool, names: list, use, raw: bytes, p: Path, sep: str) -> dict | None:
     """Rows from-to, every nth, a condition on one column, head rows kept (`rows` and `keep_rows` of the options). A plain range
     becomes skiprows and nrows; the rest a loop over chunks, which is returned for the code ({lo, hi, every, where, keep, size})."""
@@ -724,19 +761,21 @@ def _select(opts, args: dict, rows, skip: int, header: bool, names: list, use, r
     if where is not None:
         if not isinstance(where, dict) or where.get("op") not in (*_WHERE, "contains", "empty", "filled"):
             raise OpError("A condition is a column, one of == != < <= > >= contains empty filled, and a value.")
-        col = str(where.get("col"))
-        if col not in names:
-            raise OpError(f'There is no column "{col}".')
-        if use and col not in use:
+        raw_col = where.get("col")
+        matched = next((n for n in names if n == raw_col), None)
+        if matched is None:
+            matched = next((n for n in names if str(n) == str(raw_col)), None)
+        if matched is None:
+            raise OpError(f'There is no column "{raw_col}".')
+        if use and matched not in use and str(matched) not in [str(u) for u in use]:
             raise OpError("The column of the condition must be one of the chosen columns.")
+        where = {**where, "col": matched}
     chunk = every > 1 or where is not None
     if not chunk and lo > keep and _lines_not_rows(p, skip, skip + bool(header) + lo, sep):
         chunk = True  # lines are not rows here: pandas counts the rows itself, from the start of the file
     if not chunk:
-        extra = list(range(skip + bool(header) + keep, skip + bool(header) + lo)) if lo > keep else []
-        if extra:
-            base = list(range(rows)) if isinstance(rows, int) else list(rows)
-            args["skiprows"] = base + extra
+        if lo > keep:
+            args["skiprows"] = _range_skiprows(rows, skip, bool(header), keep, lo)
         if hi is not None:
             args["nrows"] = keep + hi - lo if lo > keep else hi
         else:
@@ -766,9 +805,9 @@ def _mask(ch: dict) -> str:
         if op in _WHERE:
             if isinstance(val, bool) or not isinstance(val, (int, float, str)):
                 raise OpError("The value of a condition is a number or a text.")
-            conds.append(f"{col} {_WHERE[op]} {lit(val)}")
+            conds.append(f"({col} {_WHERE[op]} {lit(val)}).fillna(False)")
         elif op == "contains":
-            conds.append(f"{col}.astype(str).str.contains({lit(str(val))}, case=False, regex=False)")
+            conds.append(f"{col}.notna() & {col}.astype(str).str.contains({lit(str(val))}, case=False, regex=False, na=False)")
         else:
             conds.append(f"{col}.{'isna' if op == 'empty' else 'notna'}()")
     body = " & ".join(f"({x})" for x in conds) if len(conds) > 1 else conds[0]
@@ -888,14 +927,27 @@ def _with_later_rows(p: Path, enc: str, sep: str, skip, sample: pd.DataFrame, us
     with p.open("rb") as f, mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ) as m:
         size = len(m)
         cut = re.escape(sep).encode()
+        # start after the skipped lines and header so a header/dropped line is never read as a data row
+        skip_lines = (max(skip) + 1 if skip else 0) if isinstance(skip, list) else int(skip or 0)
+        data_start = 0
+        for _ in range(skip_lines + 1):
+            nl = m.find(b"\n", data_start)
+            if nl < 0:
+                data_start = size
+                break
+            data_start = nl + 1
         for i in range(1, 65):  # the last piece is the end of the file
-            at = max(0, size - (1 << 15)) * i // 64
+            at = max(data_start, size - (1 << 15)) * i // 64
+            if at < data_start:
+                at = data_start
             lines += m[at:at + (1 << 15)].split(b"\n")[1:-1]
-        at, found = 0, 0
-        for hit in re.finditer(_MARKED.encode() % (cut, cut), m):
+        at, found = data_start, 0
+        for hit in re.compile(_MARKED.encode() % (cut, cut)).finditer(m, max(0, data_start - 1)):
             if hit.start() < at:
                 continue  # in a line that is already taken
             start = hit.start() + 1 if m[hit.start()] == 10 else m.rfind(b"\n", 0, hit.start()) + 1
+            if start < data_start:
+                continue
             at = m.find(b"\n", hit.end())
             at = size if at < 0 else at
             lines.append(m[start:at])
@@ -1091,8 +1143,10 @@ def _sheet_settings(book, s: str, opts) -> tuple[dict, list, dict] | None:
             after.append((c, "boolean"))
     for c, kind in chosen.items():
         inferred = sample[c].infer_objects()
-        if kind == "number" and not pd.api.types.is_numeric_dtype(inferred):
-            after.append((c, "number"))
+        if kind == "number" and not (pd.api.types.is_numeric_dtype(inferred) and not pd.api.types.is_bool_dtype(inferred)):
+            strings = sample[c][sample[c].map(lambda v: isinstance(v, str))]
+            nk = _number_kind(strings, opts.get("decimal") or ".", opts.get("thousands") or "") if len(strings) else "number"
+            after.append((c, nk))
         elif kind == "date" and not pd.api.types.is_datetime64_any_dtype(inferred):
             after.append((c, _date_kind(sample[c][sample[c].map(lambda v: isinstance(v, str))], opts.get("day_first"), ambiguous, c)))
     return args, after, {"skip": skip, "header": bool(header), "columns": names, "top": top, "ambiguous": ambiguous}
@@ -1137,9 +1191,8 @@ def _excel_rows(opts, args: dict, skip: int, header: bool, rows):
         raise OpError("The rows to load must be whole numbers.") from None
     if lo < 0 or keep < 0 or (hi is not None and hi <= lo):
         raise OpError('The rows must go from 0 up, and "to" must be above "from".')
-    extra = list(range(skip + header + keep, skip + header + lo)) if lo > keep else []
-    if extra:
-        args["skiprows"] = (list(range(rows)) if isinstance(rows, int) else list(rows)) + extra
+    if lo > keep:
+        args["skiprows"] = _range_skiprows(rows, skip, bool(header), keep, lo)
     if hi is not None:
         args["nrows"] = keep + hi - lo if lo > keep else hi
     else:
@@ -1184,7 +1237,13 @@ def import_preview(path, cwd=None, options=None) -> dict:
             free = {**opts, "kinds": None}
             base = df if not opts.get("kinds") else read(*_text_settings(p, ext, free, quick=True)[:2])
             out["options"] = {**opts, **{k: facts[k] for k in ("encoding", "sep", "skip", "header", "decimal", "thousands")}}
-            code = "\n".join([_call(f"{_name_of(p, opts)} = pd.read_csv({lit(shown(p, cwd))}", args), *_after_code(_name_of(p, opts), after)])
+            nm = _name_of(p, opts)
+            if facts.get("chunk"):
+                read_code = _call(f"pd.read_csv({lit(shown(p, cwd))}", args)
+                first_line = f"{nm} = pd.concat([c[{_mask(facts['chunk'])}] for c in {read_code}], ignore_index=True)"
+                code = "\n".join([first_line, *_after_code(nm, after)])
+            else:
+                code = "\n".join([_call(f"{nm} = pd.read_csv({lit(shown(p, cwd))}", args), *_after_code(nm, after)])
         else:
             with xlsxbig.lazy_strings(), pd.ExcelFile(p) as book:
                 sheets = list(book.sheet_names)
@@ -1234,7 +1293,8 @@ def import_preview(path, cwd=None, options=None) -> dict:
     out["n_columns"] = df.shape[1]
     out["columns"] = [{"name": str(c), "kind": _kind(df.iloc[:, i]), "found": _kind(base.iloc[:, i]) if i < base.shape[1] else ""}
                       for i, c in enumerate(shown_cols.columns)]
-    out["rows"] = [[None if v is None or v != v or v is pd.NaT else str(v) for v in row] for row in shown_cols.astype(object).values.tolist()]
+    out["rows"] = [[None if v is None or v is pd.NA or v is pd.NaT or (isinstance(v, (float, np.floating)) and v != v) else str(v) for v in row]
+                   for row in shown_cols.astype(object).values.tolist()]
     out["code"] = code
     return out
 
@@ -1268,7 +1328,7 @@ def _json(p: Path, name: str, shown_path: str) -> str:
     if p.stat().st_size <= 64 << 20:
         raw = p.read_bytes()
         enc = "utf-8-sig" if raw.startswith(codecs.BOM_UTF8) else _decode(raw, False)[0]
-        if enc not in ("utf-8", "cp1252"):
+        if enc != "utf-8":
             args.append(f"encoding={lit(enc)}")
         text = raw.decode(enc, "replace")
         if not text.strip():
@@ -1300,7 +1360,8 @@ def _json(p: Path, name: str, shown_path: str) -> str:
         # numbers written as texts, such as "01234", stay as they are
         ids = [k for k in texts if all(isinstance(v, (str, type(None))) for v in columns[k]) and (
             _is_code(pd.Series(columns[k], dtype=object)) or _written_unlike_a_number(columns[k]))]
-        dates = [k for k in texts if k not in ids and _all(pd.Series(columns[k], dtype=object).astype("str"), _ISO)]
+        dates = [k for k in texts if k not in ids and _all(pd.Series(columns[k], dtype=object).astype("str"), _ISO)
+                 and bool(pd.to_datetime(pd.Series(columns[k], dtype=object).dropna(), format="ISO8601", errors="coerce").notna().all())]
         after = [f'{name}[{lit(c)}] = pd.to_datetime({name}[{lit(c)}], format="ISO8601")' for c in dates]
         flags = [k for k, vals in columns.items()  # true/false with a null: read_json makes 1.0, 0.0 and blank of them
                  if any(isinstance(v, bool) for v in vals) and all(isinstance(v, (bool, type(None))) for v in vals) and any(v is None for v in vals)]
@@ -1336,7 +1397,7 @@ def _as_read(ref: str, now: pd.Series, raw: pd.Series) -> str | None:
     """The line that turns a column of read_json(dtype=False) (`raw`) into what plain read_json gives (`now`)."""
     if now.dtype == raw.dtype:
         return None
-    if now.dtype.kind in "if":
+    if now.dtype.kind in "ifb":
         return f'{ref} = {ref}.astype("{now.dtype}")'
     if not pd.api.types.is_datetime64_any_dtype(now):
         return None
@@ -1420,7 +1481,22 @@ def save_code(sheet: str, df: pd.DataFrame, path: Path, cwd=None, options: dict 
     target = lit(shown(path, cwd))
     plain = row_numbers_only(df)
     if ext == ".json":  # to_json cannot leave the index out of records, so move a real index into a column
-        frame = sheet if plain else f"{sheet}.reset_index()"
+        if plain:
+            frame = sheet
+        else:
+            existing = set(df.columns)
+            defaults = [n if n is not None else ("index" if df.index.nlevels == 1 else f"level_{i}") for i, n in enumerate(df.index.names)]
+            if any(d in existing for d in defaults):
+                used, renamed = set(existing), []
+                for d in defaults:
+                    cand, k = str(d), 2
+                    while cand in used:
+                        cand, k = f"{d}_{k}", k + 1
+                    used.add(cand)
+                    renamed.append(cand)
+                frame = f"{sheet}.reset_index(names={lit(renamed)})"
+            else:
+                frame = f"{sheet}.reset_index()"
         dates = ', date_format="iso", date_unit="us"' if _has_dates(df) or (not plain and _has_dates(df.index.to_frame())) else ""
         if any(str(t).lower().startswith("float") for t in df.dtypes):
             dates += ", double_precision=15"  # pandas keeps 10 digits otherwise
@@ -1479,7 +1555,11 @@ def _long_ints(col: pd.Series) -> list:
         t = col.dtype
     if pd.api.types.is_integer_dtype(t):
         a = col.dropna().to_numpy()
-        return a[(a >= 10**15) | (a <= -10**15)].tolist() if len(a) else []
+        if not len(a) or a.dtype.itemsize < 8:
+            return []
+        if a.dtype.kind == "u":
+            return a[a >= np.uint64(10**15)].tolist()
+        return a[(a >= np.int64(10**15)) | (a <= np.int64(-10**15))].tolist()
     if t != object or pd.api.types.infer_dtype(col, skipna=True) not in ("integer", "mixed", "mixed-integer"):
         return []
     return [int(v) for v in col if isinstance(v, (int, np.integer)) and not isinstance(v, bool) and abs(int(v)) >= 10**15]
@@ -1568,7 +1648,8 @@ def estimate(path, cwd=None) -> Estimate | None:
             rows = max(1, round((size - top) * max(1, body.count(b"\n")) / len(body)))
             if _no_header(text, sep, skip) or len(next(csv.reader(text.splitlines()[skip:skip + 1], delimiter=sep[-1]), [])) > _WIDE:
                 kw = dict(header=None) if _no_header(text, sep, skip) else {}
-                sample = pd.read_csv(p, sep=sep, encoding=enc, skiprows=skip, nrows=50, low_memory=False, **kw, **index)
+                engine = {"low_memory": False} if len(sep) == 1 else {"engine": "python"}
+                sample = pd.read_csv(p, sep=sep, encoding=enc, skiprows=skip, nrows=50, **engine, **kw, **index)
                 return _text_estimate(_scaled(sample.memory_usage(deep=True, index=False), len(sample), rows), size)
             kw = dict(sep=sep, encoding=enc, skiprows=skip, nrows=20000, engine="python" if len(sep) > 1 else "c", **index)
             probe = pd.read_csv(p, dtype=str, **{**kw, "nrows": 2000})

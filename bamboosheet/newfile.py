@@ -168,14 +168,15 @@ def compare(old: pd.DataFrame, new: pd.DataFrame, later: str = "", steps: list |
         else:
             vanished = used + [v for v in vanished if v not in used]  # the ones a step names come first
         if vanished or appeared:
+            unused = [v for v in vanished if v not in used]
             values.append({"name": n, "vanished": vanished[:VALUES], "appeared": appeared[:VALUES], "n_vanished": len(vanished), "n_appeared": len(appeared),
-                           "used": used[:VALUES]})
+                           "used": used[:VALUES], "n_used": len(used), "other_vanished": unused[:VALUES]})
     pair_of = dict(pairs)
     in_steps = {n: [k for k, code in steps if _mentions(code, n)] for n in gone} if steps is not None else {}
     gone_info = [{"name": n, "kind": ok[n], "guess": pair_of.get(n), "used_in": in_steps.get(n, [])} for n in gone]
     came_info = [{"name": n, "kind": nk[n]} for n in came]
     # a missing column that no step uses is no problem (when it is known which steps there are)
-    problems = len([n for n in left_gone if steps is None or in_steps[n]]) + len(pairs) + len(changed) + sum(len(v["used"]) for v in values)
+    problems = len([n for n in left_gone if steps is None or in_steps[n]]) + len(pairs) + len(changed) + sum(v["n_used"] for v in values)
     lines = []
     if len(old) != len(new):
         lines.append(f"{len(new):,} rows now, {len(old):,} before.")
@@ -192,10 +193,11 @@ def compare(old: pd.DataFrame, new: pd.DataFrame, later: str = "", steps: list |
     for v in values[:5]:
         bits = []
         used = v["used"]
-        others = [x for x in v["vanished"] if x not in used]
-        n_other = v["n_vanished"] - len(used)
-        if used:
-            bits.append(f"{_quoted(used[:3])}{' and more' if len(used) > 3 else ''} {'is' if len(used) == 1 else 'are'} gone, and a step names {'it' if len(used) == 1 else 'them'}")
+        n_used = v["n_used"]
+        others = v["other_vanished"]
+        n_other = v["n_vanished"] - n_used
+        if n_used:
+            bits.append(f"{_quoted(used[:3])}{' and more' if n_used > 3 else ''} {'is' if n_used == 1 else 'are'} gone, and a step names {'it' if n_used == 1 else 'them'}")
         if n_other:
             bits.append(f"{_quoted(others[:3])}{' and more' if n_other > 3 else ''} {'is' if n_other == 1 else 'are'} gone")
         if v["n_appeared"]:

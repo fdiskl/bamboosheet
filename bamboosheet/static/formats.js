@@ -2,7 +2,8 @@
 // The engine keeps the choice (`set_format`) and sends it back as `format` of each column; the grid writes the cells with `formatValue`.
 import { h } from './util.js';
 import { formatValue } from './numfmt.js';
-import { ctx, call, refresh } from './ctx.js';
+import { mutate } from './api.js';
+import { ctx, refresh } from './ctx.js';
 import { modal, errorBox } from './dialogs.js';
 import * as toast from './toast.js';
 
@@ -25,7 +26,7 @@ export async function setNumberFormat(cols, format, onError) {
   const use = numberCols(cols);
   if (!use.length) { toast.info('A number format works on number columns. Select one first.'); return false; }
   try {
-    await call('set_format', { sheet, cols: use, format });
+    await mutate('set_format', { sheet, cols: use, format });
     await refresh();
     return true;
   } catch (e) {

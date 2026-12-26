@@ -43,12 +43,14 @@ def _fit(ctx: Ctx, allowed: bool = True) -> Fit | None:
     c = ctx.check(fit["col"])
     value = fit["value"]
     series, kind = ctx.series(c), ctx.kind(c)
+    nullable = is_nullable(series.dtype)
     if kind in ("int", "float", "bool") and isinstance(value, (int, float, bool)):
-        code, mask = f"{ctx.ref(c)} == {lit(value)}", series == value
+        raw_code, mask = f"{ctx.ref(c)} == {lit(value)}", (series == value).fillna(False)
     elif kind in ("str", "object", "category"):
-        code, mask = f"{ctx.ref(c)} == {lit(str(value))}", (series == str(value)).fillna(False)
+        raw_code, mask = f"{ctx.ref(c)} == {lit(str(value))}", (series == str(value)).fillna(False)
     else:
-        code, mask = f"{ctx.ref(c)}.astype(str) == {lit(str(value))}", series.astype(str) == str(value)
+        raw_code, mask = f"{ctx.ref(c)}.astype(str) == {lit(str(value))}", (series.astype(str) == str(value)).fillna(False)
+    code = f"({raw_code}).fillna(False)" if nullable else raw_code
     mask = mask.astype(bool)
     if not mask.any():
         raise OpError(f'No row has {ctx.name(c)} = "{value}", so there is nothing to work the numbers out from.')
@@ -244,6 +246,7 @@ def transform(ctx: Ctx) -> Generated:
             why = "has the same value in every row" if how != "robust" else "has no spread between its quartiles"
             notes.append(f"{names(ctx, flat, 4)} {why}{' of the ' + fit.text + ' rows' if fit else ''}, so it was left out (nothing to scale).")
             cols = [i for i in cols if i not in flat]
+            rows = ctx.df.iloc[:, cols][fit.mask] if fit else ctx.df.iloc[:, cols]
         if not cols:
             raise OpError("Every chosen column has the same value in every row: there is nothing to scale.")
     s, one = ctx.s, len(cols) == 1
@@ -285,7 +288,8 @@ def transform(ctx: Ctx) -> Generated:
     elif one:
         target = f"{s}[{lit(new[0])}]"
     else:
-        target = f"{s}[{lit(new)}]" if len(new) <= 6 else f"{s}[[c + {lit('_' + _SUFFIX[how])} for c in {ctx.keys(cols)}]]"
+        plain_names = all(isinstance(ctx.label(i), str) for i in cols) and new == [f"{ctx.label(i)}_{_SUFFIX[how]}" for i in cols]
+        target = f"{s}[{lit(new)}]" if len(new) <= 6 or not plain_names else f"{s}[[c + {lit('_' + _SUFFIX[how])} for c in {ctx.keys(cols)}]]"
     lines.append(f"{target} = {expr}")
     if tail:
         lines.append(f"del {', '.join(tail)}")
@@ -362,7 +366,7 @@ def _as_level(series: pd.Series, value):
             number = float(value.replace(",", "."))
         except ValueError:
             return value
-        return int(number) if number == int(number) and kind == "int" else number
+        return int(number) if np.isfinite(number) and number == int(number) and kind == "int" else number
     if isinstance(value, str) and kind == "bool":
         return {"true": True, "false": False}.get(value.lower(), value)
     return value
@@ -423,10 +427,11 @@ def encode(ctx: Ctx) -> Generated:
             used.update(joined)
             test = f"{ctx.ref(i)} == {var}"
             nullable = is_nullable(series.dtype)
-            body = f"({test}){'.fillna(False)' if nullable else ''}.astype(int)"
+            fill = ".fillna(False)" if nullable else ""
+            body = f"({test}){fill}.astype(int)"
             name_code = f"{lit(prefix)} + {var}" if all(isinstance(v, str) for v in kept) else f"{lit(prefix)} + str({var})"
             if len(kept) == 1:
-                lines.append(f"{s}[{lit(joined[0])}] = {body.replace(var, lit(kept[0]))}")
+                lines.append(f"{s}[{lit(joined[0])}] = ({ctx.ref(i)} == {lit(kept[0])}){fill}.astype(int)")
             else:
                 lines += [f"for {var} in {lit(kept)}:", f"    {s}[{name_code}] = {body}", f"del {var}"]
             made += joined
@@ -452,7 +457,8 @@ def encode(ctx: Ctx) -> Generated:
                 raise OpError(f'"{ctx.name(i)}" has {len(levels):,} different values. Give the order of the levels you care about (order).')
             name = _fresh(ctx, f"{ctx.name(i)}_code", used)
             mapping = "{" + ", ".join(f"{lit(v)}: {k}" for k, v in enumerate(levels)) + "}"
-            lines.append(f"{s}[{lit(name)}] = {ctx.ref(i)}.map({mapping})")
+            src_ref = f'{ctx.ref(i)}.astype("object")' if isinstance(series.dtype, pd.CategoricalDtype) else ctx.ref(i)
+            lines.append(f"{s}[{lit(name)}] = {src_ref}.map({mapping})")
             made.append(name)
             seen = set(pd.unique(series.dropna()).tolist())
             left = [v for v in pd.unique(series.dropna()).tolist() if v not in set(levels)]
@@ -468,7 +474,8 @@ def encode(ctx: Ctx) -> Generated:
         elif how == "frequency":
             name = _fresh(ctx, f"{ctx.name(i)}_freq", used)
             source = f"{s}.loc[{fit.code}, {ctx.key(i)}]" if fit else ctx.ref(i)
-            lines.append(f"{s}[{lit(name)}] = {ctx.ref(i)}.map({source}.value_counts(normalize=True))")
+            src_ref = f'{ctx.ref(i)}.astype("object")' if isinstance(series.dtype, pd.CategoricalDtype) else ctx.ref(i)
+            lines.append(f"{s}[{lit(name)}] = {src_ref}.map({source}.value_counts(normalize=True))")
             made.append(name)
             unseen = series[~series.isin(pd.unique(fitted.dropna()))].dropna() if fit else series.iloc[:0]
             msg = f"{short(ctx.name(i))}: the share of the rows{where} that have the same value"
@@ -486,7 +493,8 @@ def encode(ctx: Ctx) -> Generated:
             lines.append(f'{stats} = {src}.groupby({ctx.key(i)})[{ctx.key(target)}].agg(["sum", "count"])')
             prior = f"{src}[{ctx.key(target)}].mean()"
             k = smoothing if not isinstance(smoothing, float) or smoothing != int(smoothing) else int(smoothing)
-            lines.append(f'{s}[{lit(name)}] = {ctx.ref(i)}.map(({stats}["sum"] + {k} * {prior}) / ({stats}["count"] + {k}))')
+            src_ref = f'{ctx.ref(i)}.astype("object")' if isinstance(series.dtype, pd.CategoricalDtype) else ctx.ref(i)
+            lines.append(f'{s}[{lit(name)}] = {src_ref}.map(({stats}["sum"] + {k} * {prior}) / ({stats}["count"] + {k}))')
             lines.append(f"del {stats}" + (f", {rows_}" if fit else ""))
             made.append(name)
             unseen = series[~series.isin(pd.unique(fitted.dropna()))].dropna() if fit else series.iloc[:0]
@@ -550,7 +558,13 @@ def fill_extended(ctx: Ctx) -> Generated:
         raise OpError("There are no missing values to fill" + (f" in {names(ctx, cols)}." if explicit else "."))
     s = ctx.s
     holes = any(ctx.series(b).isna().any() for b in by)
-    grouping = f"{s}.groupby({ctx.key_arg(by)}{', dropna=False' if holes else ''})" if by else None
+    if by:
+        if holes and any(is_nullable(ctx.series(b).dtype) for b in by):
+            grouping = f"{s}.groupby({s}.groupby({ctx.key_arg(by)}, dropna=False, sort=False).ngroup())"
+        else:
+            grouping = f"{s}.groupby({ctx.key_arg(by)}{', dropna=False' if holes else ''})"
+    else:
+        grouping = None
     lines, notes, filled, flags = [], [], [], []
     used: set[str] = set()
     for i in having:
@@ -568,18 +582,19 @@ def fill_extended(ctx: Ctx) -> Generated:
             continue
         ref = ctx.ref(i)
         key = ctx.key(i)
-        cast = f".astype({lit('Float64')})" if method in ("mean", "median") and kind == "int" and is_nullable(series.dtype) and (by or fit) else ""
+        cast = f".astype({lit('Float64')})" if method in ("mean", "median", "interpolate") and kind == "int" and is_nullable(series.dtype) else ""
         if cast and _inexact(series, None):  # float would change a number that is not blank
             cast = ".astype(object)"
         if fit:
             rows = f"{s}.loc[{fit.code}, {key}]"
             if by:
                 kcol = ctx.key(by[0])
+                kref = f'{ctx.ref(by[0])}.astype("object")' if isinstance(ctx.series(by[0]).dtype, pd.CategoricalDtype) else ctx.ref(by[0])
                 per = f"{s}.loc[{fit.code}].groupby({kcol})[{key}]"
                 stat = f"{per}.{'agg(lambda v: v.mode().get(0, np.nan))' if method == 'mode' else method + '()'}"
-                expr = f"{ref}.fillna({ctx.ref(by[0])}.map({stat}))"
+                expr = f"{ref}.fillna({kref}.map({stat}))"
             else:
-                expr = f"{ref}.fillna({rows}.{'mode()[0]' if method == 'mode' else method + '()'})"
+                expr = f"{ref}.fillna({rows}.{'mode().get(0, np.nan)' if method == 'mode' else method + '()'})"
         elif by:
             g = f"{grouping}[{key}]"
             if method in ("mean", "median"):
@@ -589,15 +604,15 @@ def fill_extended(ctx: Ctx) -> Generated:
             elif method in ("ffill", "bfill"):
                 expr = f"{g}.{method}()"
             else:
-                expr = f'{g}.transform(lambda v: v.interpolate(limit_area="inside"))'
+                expr = f'{g}.transform(lambda v: v{cast}.interpolate(limit_area="inside"))'
         elif method in ("mean", "median"):
             expr = f"{ref}.fillna({ref}.{method}())"
         elif method == "mode":
-            expr = f"{ref}.fillna({ref}.mode()[0])"
+            expr = f"{ref}.fillna({ref}.mode().get(0, np.nan))"
         elif method in ("ffill", "bfill"):
             expr = f"{ref}.{method}()"
         elif method == "interpolate":
-            expr = f'{ref}.interpolate(limit_area="inside")'
+            expr = f'{ref}{cast}.interpolate(limit_area="inside")'
         elif method == "zero":
             expr = f"{ref}.fillna(0)"
         else:
@@ -610,8 +625,8 @@ def fill_extended(ctx: Ctx) -> Generated:
             value = read(series, text, _locale(ctx))
             cast_to, _ = fit_dtype(series.dtype, [value])
             expr = f"{ref}.{cast_to + '.' if cast_to else ''}fillna({value_lit(value)})"
-        if cast:
-            expr = expr.replace(f"{ref}.fillna", f"{ref}{cast}.fillna", 1) if expr.startswith(f"{ref}.fillna") else expr
+        if cast and expr.startswith(f"{ref}.fillna"):
+            expr = expr.replace(f"{ref}.fillna", f"{ref}{cast}.fillna", 1)
         if ctx.get("flag"):
             flag = _fresh(ctx, f"{ctx.name(i)}_missing", used)
             flags.append((i, flag))
@@ -639,7 +654,7 @@ def fill_extended(ctx: Ctx) -> Generated:
                 notes.append(f"{short(ctx.name(i))}: {_count(left, 'row')} {'stays' if left == 1 else 'stay'} blank because {why}.")
     if method in ("mean", "median", "mode") and fit:
         notes.append(f"The {method} comes from the rows where {fit.text} only; it is used for all rows.")
-    if by and holes:
+    if by and holes and not fit:
         notes.append("Rows with a blank group form a group of their own.")
     title = f"Fill missing {'in ' + names(ctx, [i for i, _ in filled]) + ' ' if explicit else ''}with {how}"
     if by:
@@ -665,11 +680,13 @@ def _emulate(ctx: Ctx, i: int, method: str, by: list[int], fit: Fit | None) -> p
             return series.fillna(stat)
         if method == "mode":
             if fit and by:
-                stat = ctx.series(by[0]).map(series[fit.mask].groupby(ctx.series(by[0])[fit.mask]).agg(lambda v: v.mode().get(0, np.nan)))
+                bcol = ctx.series(by[0]).astype("object") if isinstance(ctx.series(by[0]).dtype, pd.CategoricalDtype) else ctx.series(by[0])
+                stat = bcol.map(series[fit.mask].groupby(ctx.series(by[0])[fit.mask], dropna=False).agg(lambda v: v.mode().get(0, np.nan)))
                 return series.fillna(stat)
             if by:
                 return series.fillna(group.transform(lambda v: v.mode().get(0, np.nan)))
-            return series.fillna(series.mode()[0])
+            src = series[fit.mask] if fit else series
+            return series.fillna(src.mode().get(0, np.nan))
         if method in ("ffill", "bfill"):
             return getattr(group, method)() if by else getattr(series, method)()
         if method == "interpolate":
@@ -783,8 +800,9 @@ def relation(ctx: Ctx) -> Generated:
     if numeric_target:
         hit_code = target
     elif classes == 2:  # the share of the rarer class is the target mean
-        positive = target_values.value_counts().index[-1]
-        hit_code = f"({target} == {lit(positive)})"
+        counts = target_values.value_counts()
+        positive = counts[counts > 0].index[-1]
+        hit_code = f"({target} == {lit(positive)}).where({target}.notna())"
         notes.append(f"The target means are the share of rows with {ctx.name(t)} = {positive}.")
     else:
         hit_code = None
@@ -802,7 +820,7 @@ def relation(ctx: Ctx) -> Generated:
               f"    {blank} = {x}.isna()", f"    {both} = ~{blank} & {target}.notna()", f"    {xs}, {ys} = {x}[{both}], {target}[{both}]",
               f'    {note} = ""',
               f"    if {xs}.nunique() < 2 or {ys}.nunique() < 2:", f'        {strength}, {note} = np.nan, "constant"']
-    eta = lambda a, g: f'np.sqrt((({a}.groupby({g}.to_numpy()).transform("mean") - {a}.mean()) ** 2).sum() / (({a} - {a}.mean()) ** 2).sum())'
+    eta = lambda a, g: f'np.sqrt((({a}.groupby({g}.to_numpy(), sort=False).transform("mean") - {a}.mean()) ** 2).sum() / (({a} - {a}.mean()) ** 2).sum())'
     if numeric_target:
         lines += [f'    elif {kind} != "text":', f"        {strength} = abs({xs}.corr({ys}))"]
     else:

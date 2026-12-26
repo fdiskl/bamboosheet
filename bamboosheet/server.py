@@ -43,7 +43,7 @@ def _arg(body: dict, key: str, kind, default=_REQUIRED):
         if default is _REQUIRED:
             raise OpError(f'The request is missing "{key}".')
         return default
-    if not isinstance(v, kind) or (kind is int and isinstance(v, bool)):
+    if not isinstance(v, kind) or (isinstance(v, bool) and (kind is int or (isinstance(kind, tuple) and int in kind))):
         raise OpError(f'"{key}" must be {"a number" if isinstance(kind, tuple) else kind.__name__}.')
     return v
 
@@ -146,7 +146,7 @@ def routes(s: Session) -> dict:
         "disk": lambda b: s.disk(sheet(b)),
         "disk_rows": lambda b: s.disk_rows(sheet(b), _arg(b, "start", int, 0), _arg(b, "stop", int), _arg(b, "c0", int, None), _arg(b, "c1", int, None)),
         "profile": lambda b: s.profile(sheet(b), _cols(b, "cols"), _arg(b, "before_step", int, None)),
-        "join_check": lambda b: s.join_check(b.get("sheet") or (b.get("params") or {}).get("sheet"), _arg(b, "params", dict)),
+        "join_check": lambda b: (lambda p: s.join_check(b.get("sheet") or p.get("sheet"), p))(_arg(b, "params", dict)),
         "overview": lambda b: s.overview(sheet(b)),
         "stats": lambda b: s.stats(*box(b)),
         "copy": lambda b: s.copy(*box(b)),
@@ -253,6 +253,8 @@ class Handler(BaseHTTPRequestHandler):
             return self._fail(404, "Not found.")
         if not self._token_ok():
             return self._fail(403, "Missing or wrong token. Reload the page.")
+        if self.headers.get("Transfer-Encoding"):
+            return self._fail(400, "Transfer-Encoding is not supported.")
         try:
             size = int(self.headers.get("Content-Length") or 0)
         except ValueError:
@@ -260,6 +262,8 @@ class Handler(BaseHTTPRequestHandler):
         if not 0 <= size <= MAX_BODY:
             return self._fail(413, "The request is too large.")
         raw = self.rfile.read(size)
+        if len(raw) != size:
+            return self._fail(400, "Incomplete request body.")
         name = path[len("/api/"):]
         handler = self.server.routes.get(name)
         if handler is None and name != "upload":

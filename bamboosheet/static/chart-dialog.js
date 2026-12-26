@@ -498,8 +498,16 @@ export function openChartDialog(opts = {}) {
         orderCache.set(c, items);
       }
       if (items.tooMany) { paint(items); return; }
-      const seeded = v.orderCol !== c || !v.order.length;
-      if (seeded) { v.orderCol = c; v.order = [...items.seen]; }
+      let seeded = false;
+      if (v.orderCol == null && v.order.length) {
+        // Editing a chart that already had a saved order: preserve it and append any newly seen values.
+        const saved = v.order.filter((x) => items.byValue.has(x));
+        const extra = items.seen.filter((x) => !saved.includes(x));
+        v.orderCol = c;
+        v.order = saved.length ? [...saved, ...extra] : [...items.seen];
+      } else if (v.orderCol !== c || !v.order.length) {
+        v.orderCol = c; v.order = [...items.seen]; seeded = true;
+      }
       paint(items);
       if (seeded) changed();
     };
@@ -1091,7 +1099,7 @@ export function openChartDialog(opts = {}) {
     }
     if (p.kind === 'heatmap' && v.scale_color !== 'linear') p.scale_color = v.scale_color;
     if (use.sort && v.sort && !(use.order && v.orderOn && v.order.length)) p.sort = v.sort;
-    if (use.order && v.orderOn && v.order.length && v.orderCol != null && v.orderCol === orderColumn()) p.order = v.order;
+    if (use.order && v.orderOn && v.order.length && (v.orderCol == null || v.orderCol === orderColumn())) p.order = v.order;
     if (use.stacked === 'bars' && v.kind === 'barh' && v.stacked && v.diverging) p.diverging = true;
     if (use.labelcol && v.label_col != null) p.label_col = v.label_col;
     if (use.names && v.y.length && v.y.length <= 8 && !v.rowMode) {
@@ -1240,7 +1248,8 @@ export function openChartDialog(opts = {}) {
   // the page changes theme: the picture is drawn again, and the old one stays until the new one is there
   const themeWatch = new MutationObserver(() => preview());
   themeWatch.observe(document.documentElement, { attributes: true, attributeFilter: ['data-theme'] });
-  const prevClose = m.onClose; m.onClose = () => { themeWatch.disconnect(); document.removeEventListener('keydown', stepKeys, true); document.removeEventListener('keydown', logKeys, true); prevClose?.(); };
+  let exportTimer = 0;
+  const prevClose = m.onClose; m.onClose = () => { seq++; changed.cancel(); stopProgress(); clearTimeout(exportTimer); themeWatch.disconnect(); document.removeEventListener('keydown', stepKeys, true); document.removeEventListener('keydown', logKeys, true); prevClose?.(); };
 
   function scaleMenu(key, e) {
     showMenu(SCALES.map(([val, label]) => ({ label, checked: v[key] === val, action: () => { v[key] = val; rebuildOptions(); changed.flush(); } })), { x: e.clientX, y: e.clientY });
@@ -1274,7 +1283,7 @@ export function openChartDialog(opts = {}) {
   m.foot.append(h('button', { class: 'btn', onClick: () => m.close() }, 'Cancel'), addBtn);
   buildOptions();
   if (opts.reveal) revealSetting(opts.reveal);
-  if (opts.picture) setTimeout(() => exportIt(), 600);
+  if (opts.picture) exportTimer = setTimeout(() => { if (m.el.isConnected) exportIt(); }, 600);
   if (v.rowMode && v.kind === 'line') loadAxis(startsAsRows);
   if (!axisPending) preview();
 

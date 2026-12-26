@@ -30,8 +30,9 @@ def main(argv=None) -> int:
     session.forget_history()
     try:
         server = make_server(session, args.port)
-    except OSError as e:
-        print(f"bamboosheet: cannot listen on port {args.port}: {e.strerror or e}", file=sys.stderr)
+    except (OSError, OverflowError) as e:
+        session.close()
+        print(f"bamboosheet: cannot listen on port {args.port}: {getattr(e, 'strerror', None) or e}", file=sys.stderr)
         return 1
     print(f"BambooSheet is running at {server.url}  (Ctrl+C to stop)", flush=True)
     if not args.no_browser:

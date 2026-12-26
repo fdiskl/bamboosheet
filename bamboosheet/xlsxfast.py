@@ -25,6 +25,7 @@ _ok: bool | None = None
 _plain = None  # openpyxl's own write_cell, while ours is in its place
 _users = 0  # how many saves use ours now
 _lock = threading.Lock()  # a save and an export may start together
+_here = threading.local()
 
 
 class Raw(list):
@@ -62,10 +63,12 @@ def _works() -> bool:
     """Once per process: does a worksheet of this openpyxl take a row of text, and read back as it should?"""
     global _ok
     if _ok is None:
-        try:
-            _ok = _probe()
-        except Exception:
-            _ok = False
+        with _lock:
+            if _ok is None:
+                try:
+                    _ok = _probe()
+                except Exception:
+                    _ok = False
     return _ok
 
 
@@ -102,9 +105,11 @@ def faster_cells():
         if _users == 1:
             _plain = module.write_cell
             module.write_cell = _quick(_plain)
+    _here.on = getattr(_here, "on", 0) + 1
     try:
         yield True
     finally:
+        _here.on -= 1
         with _lock:
             _users -= 1
             if not _users:
@@ -115,6 +120,8 @@ def _quick(plain):
     from openpyxl.utils.datetime import to_excel
 
     def write_cell(xf, worksheet, cell, styled=None):
+        if not getattr(_here, "on", 0):
+            return plain(xf, worksheet, cell, styled)
         kind, v = cell.data_type, cell._value
         if cell.hyperlink is None:
             t = type(v)
@@ -148,6 +155,8 @@ def column(vals: list, letter: str, rows: list, style: int | None, quoted: set, 
     if not kinds:
         return [""] * len(vals)
     if kinds <= {float, int}:
+        if float in kinds and any(type(v) is float and v - v != 0 for v in vals):
+            return None
         out = [f'<c r="{letter}{r}"{s} t="n"><v>{v:.16g}</v></c>' if v is not None else "" for r, v in zip(rows, vals)]
     elif kinds == {bool}:
         out = [f'<c r="{letter}{r}"{s} t="b"><v>{"1" if v else "0"}</v></c>' if v is not None else "" for r, v in zip(rows, vals)]

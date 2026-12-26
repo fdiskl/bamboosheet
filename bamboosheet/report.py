@@ -136,9 +136,12 @@ def _decimals_seen(arr: np.ndarray) -> int:
 
 
 def _serial(values: pd.Series) -> np.ndarray:
-    """Excel serial numbers (days since 1899-12-30, as floats) of a naive datetime column; NaN for NaT."""
-    days = (values - EPOCH) / pd.Timedelta(days=1)
-    return days.to_numpy(dtype="float64", na_value=np.nan)
+    """Excel serial numbers (days since 1899-12-30, adjusted for Excel's 1900 leap-year bug); NaN for NaT."""
+    if isinstance(values.dtype, pd.DatetimeTZDtype):
+        values = values.dt.tz_localize(None)
+    vals = values.astype("datetime64[us]")
+    days = ((vals - EPOCH) / pd.Timedelta(days=1)).to_numpy(dtype="float64", na_value=np.nan)
+    return np.where((days >= 0) & (days < 61), days - 1, days)
 
 
 class Col:
@@ -207,12 +210,17 @@ class Col:
     def _int(self, s):
         self.kind = "int"
         blank = self._blank(s)
-        try:
-            arr = s.fillna(0).to_numpy(dtype="int64") if blank.any() else s.to_numpy(dtype="int64")
-            big = (arr >= BIG) | (arr <= -BIG)
-        except OverflowError:  # uint64 beyond what int64 holds
+        unsigned_big = s.dtype in (np.dtype("uint64"), pd.UInt64Dtype()) and bool((s.dropna() >= 2**63).any())
+        if unsigned_big:
             arr = s.fillna(0).to_numpy(dtype=object)
             big = np.array([abs(int(v)) >= BIG for v in arr], dtype=bool)
+        else:
+            try:
+                arr = s.fillna(0).to_numpy(dtype="int64") if blank.any() else s.to_numpy(dtype="int64")
+                big = (arr >= BIG) | (arr <= -BIG)
+            except OverflowError:  # uint64 beyond what int64 holds
+                arr = s.fillna(0).to_numpy(dtype=object)
+                big = np.array([abs(int(v)) >= BIG for v in arr], dtype=bool)
         self.arr = arr
         self._replace(blank, None)
         if big.any():
@@ -284,20 +292,22 @@ class Col:
         text = pd.Series(arr, dtype=object).where(~blank, "")
         codes, uniques = pd.factorize(text)  # the checks look at each different text once: a column has far fewer than it has rows
         words = pd.Series(uniques, dtype=object)
-        ctrl = words.str.contains(_ILLEGAL, regex=True).to_numpy()[codes]
+        ctrl_u = words.str.contains(_ILLEGAL, regex=True).to_numpy()
+        ctrl = ctrl_u[codes]
+        cleaned_u = words.str.replace(_ILLEGAL, "", regex=True) if ctrl_u.any() else words
         if ctrl.any():
             self.counts["control"] = int(ctrl.sum())
             self._replace(ctrl, [_ILLEGAL.sub("", arr[i])[:MAX_TEXT] for i in np.flatnonzero(ctrl)])
-        size = words.str.len().to_numpy()
+        size = cleaned_u.str.len().to_numpy()
         if len(text) and int(size.max()) > MAX_TEXT:
             long = (size > MAX_TEXT)[codes]
             self.counts["long"] = int(long.sum())
             fixed = [_ILLEGAL.sub("", arr[i])[:MAX_TEXT] for i in np.flatnonzero(long)]
             self._replace(long, fixed)
-        q = words.str.startswith(QUOTED).to_numpy()[codes]
+        q = cleaned_u.str.startswith(QUOTED).to_numpy()[codes]
         if q.any():
             self.quote = np.flatnonzero(q)
-            self.counts["formula"] = int(words.str.startswith("=").to_numpy()[codes].sum())
+            self.counts["formula"] = int(cleaned_u.str.startswith("=").to_numpy()[codes].sum())
 
     def _object(self, s: pd.Series):
         kind = pd.api.types.infer_dtype(s, skipna=True)
@@ -313,7 +323,10 @@ class Col:
         if kind == "integer":
             if _huge(s):
                 return self._generic(s)
-            return self._int(s.astype("Int64"))
+            try:
+                return self._int(s.astype("Int64"))
+            except (TypeError, ValueError, OverflowError):
+                return self._generic(s)
         if kind in ("floating", "mixed-integer-float", "decimal"):
             try:
                 return self._float(s.map(lambda v: np.nan if pd.isna(v) else float(v)).astype("float64"))
@@ -350,7 +363,7 @@ class Col:
         self.kind = "mixed"
         out, other = [], 0
         for v in s:
-            if v is None or v is pd.NA or v is pd.NaT or (isinstance(v, float) and v != v):
+            if v is None or v is pd.NA or v is pd.NaT or (isinstance(v, (float, np.floating)) and v != v):
                 out.append(None)
             elif isinstance(v, (bool, np.bool_)):
                 out.append(bool(v))
@@ -513,7 +526,7 @@ def _col_notes(sheet: str, c: Col) -> list:
     return n
 
 
-def _plan_sheet(session, name: str, df: pd.DataFrame, view: dict, split: bool, xname: str) -> SheetPlan:
+def _plan_sheet(session, name: str, df: pd.DataFrame, view: dict, split: bool, xname: str, taken: set | None = None) -> SheetPlan:
     plan = SheetPlan(name, df, view)
     plan.plain_index = loaders.row_numbers_only(df)
     cols, plan.index_cols, notes = _columns(df, view)
@@ -543,7 +556,13 @@ def _plan_sheet(session, name: str, df: pd.DataFrame, view: dict, split: bool, x
     for (a, b) in r_parts:
         for cp in c_parts:
             n += 1
-            plan.parts.append(Part(xname if count == 1 else f"{xname} ({n})", a, b, cp))
+            if count == 1:
+                pname = xname
+            else:
+                tail = f" ({n})"
+                base = (xname[:31 - len(tail)].rstrip(" '") or "Sheet") + tail
+                pname = _own_name(base, taken) if taken is not None else base
+            plan.parts.append(Part(pname, a, b, cp))
     if count > 1:
         plan.notes.append(f'The sheet "{name}" is split over {count} worksheets ({", ".join(p.name for p in plan.parts[:3])}'
                           f'{", ..." if count > 3 else ""}), because it is longer or wider than Excel allows.')
@@ -646,7 +665,7 @@ def _label_text(v) -> str:
         return str(t.date()) if t == t.normalize() else str(t)
     if isinstance(v, (pd.Period, pd.Interval)):
         return str(v)
-    if isinstance(v, float) and v == int(v) and abs(v) < 1e15:
+    if isinstance(v, (float, np.floating)) and math.isfinite(v) and abs(v) < 1e15 and v == int(v):
         return str(int(v))
     return str(v)
 
@@ -797,6 +816,8 @@ def _lines(n: Native, ax, frame, ticks, mdates):
     n.kind = "line"
     xs = [np.asarray(ln.get_xdata()) for ln in lines]
     ys = [np.asarray(ln.get_ydata(), dtype="float64") for ln in lines]
+    if sum(len(y) for y in ys) == 0:
+        return None, "it has no data points"
     if sum(len(y) for y in ys) > NATIVE_POINTS:
         return None, f"it has {sum(len(y) for y in ys):,} points, which is more than an Excel chart reads well"
     labels = [str(ln.get_label()) for ln in lines]
@@ -863,6 +884,8 @@ def _points(n: Native, ax, colls, mdates):
         label = c.get_label()
         n.series.append({"name": label if label and not label.startswith("_") else (n.ylabel or f"Series {j + 1}"), "color": color,
                          "x": off[:, 0].tolist(), "y": off[:, 1].tolist()})
+    if total == 0:
+        return None, "it has no data points"
     if total > NATIVE_POINTS:
         return None, f"it has {total:,} points, which is more than an Excel chart reads well"
     if ax.texts:
@@ -879,7 +902,7 @@ def _points(n: Native, ax, colls, mdates):
 
 def _pie(n: Native, ax, wedges, frame):
     n.kind = "pie"
-    fr = [(w.theta2 - w.theta1) % 360 / 360 for w in wedges]
+    fr = [1.0 if abs(abs(w.theta2 - w.theta1) - 360) < 1e-6 else (w.theta2 - w.theta1) % 360 / 360 for w in wedges]
     first = wedges[0]
     # the app draws pies from 12 o'clock, clockwise (the Excel default)
     if abs((first.theta1 % 360) - 90) > 1e-6 and abs((first.theta2 % 360) - 90) > 1e-6:
@@ -888,7 +911,7 @@ def _pie(n: Native, ax, wedges, frame):
     m = len(wedges)
     if len(texts) not in (m, 2 * m):
         return None, "its slices have no names or percentages that could be read back"
-    names = texts[:m]
+    names = texts[::2] if len(texts) == 2 * m else texts
     n.pct_labels = len(texts) == 2 * m
     values = [f * 100 for f in fr]
     if frame is not None and frame.shape[1] == 1 and len(frame) == m:
@@ -960,13 +983,13 @@ def _plan(session, path, sheets, charts, steps, summary, split, render: bool) ->
     same.expose(frames.values())
     names, notes = sheet_names(want, RESERVED)
     taken = {x.lower() for x in names} | {"history"}
-    extras = {k: _own_name(k, taken) for k in RESERVED}
     plans, problems = [], []
     for w, xname in zip(want, names):
-        sp = _plan_sheet(session, w, frames[w], session._shown_view(w) if hasattr(session, "_shown_view") else {}, split, xname)
+        sp = _plan_sheet(session, w, frames[w], session._shown_view(w) if hasattr(session, "_shown_view") else {}, split, xname, taken)
         plans.append(sp)
         notes += sp.notes
         problems += sp.problems
+    extras = {k: _own_name(k, taken) for k in RESERVED}
     chart_plans, chart_notes = ([], [])
     if charts != "none":
         chart_plans, chart_notes = _plan_charts(session, charts, render)
@@ -1007,7 +1030,10 @@ def _plan_charts(session, mode: str, render: bool) -> tuple[list, list]:
                 if fig is not None:
                     cp.size = tuple(float(x) for x in fig.get_size_inches())
                 if mode == "excel" and fig is not None and (params is None or params.get("kind") in NATIVE_CHARTS or params.get("kind") is None):
-                    cp.native, cp.why = _native(fig, ns, params)
+                    try:
+                        cp.native, cp.why = _native(fig, ns, params)
+                    except Exception:
+                        cp.native, cp.why = None, "its numbers could not be turned into an Excel chart"
                 elif mode == "excel":
                     name = {"hist": "a histogram", "box": "a box plot", "heatmap": "a heat map", "area": "an area chart"}.get(params.get("kind"), "this kind of chart") if isinstance(params, dict) else "this kind of chart"
                     cp.why = f"{name} has no Excel chart with the same meaning here"
@@ -1146,11 +1172,25 @@ def save_code(session, plan: Plan, frames: dict) -> str:
     for sp in plan.sheets:
         df, var = sp.frame, sp.sheet
         tz = [j for j, t in enumerate(df.dtypes) if isinstance(t, pd.DatetimeTZDtype)]
-        if tz and var.isidentifier():
+        idx_tz = (not sp.plain_index) and (
+            isinstance(df.index.dtype, pd.DatetimeTZDtype)
+            or (isinstance(df.index, pd.MultiIndex) and any(isinstance(df.index.get_level_values(k).dtype, pd.DatetimeTZDtype) for k in range(df.index.nlevels)))
+        )
+        if (tz or idx_tz) and var.isidentifier():
             lines.append(f"{var}_xlsx = {var}.copy()")
             for j in tz:
-                col = f"{var}_xlsx[{lit(df.columns[j])}]" if df.columns.is_unique else f"{var}_xlsx.iloc[:, {j}]"
-                lines.append(f"{col} = {col}.dt.tz_localize(None)  # Excel has no time zones")
+                if df.columns.is_unique:
+                    col = f"{var}_xlsx[{lit(df.columns[j])}]"
+                    lines.append(f"{col} = {col}.dt.tz_localize(None)  # Excel has no time zones")
+                else:
+                    lines.append(f"{var}_xlsx.isetitem({j}, {var}_xlsx.iloc[:, {j}].dt.tz_localize(None))  # Excel has no time zones")
+            if idx_tz:
+                if isinstance(df.index, pd.MultiIndex):
+                    for k in range(df.index.nlevels):
+                        if isinstance(df.index.get_level_values(k).dtype, pd.DatetimeTZDtype):
+                            lines.append(f"{var}_xlsx.index = {var}_xlsx.index.set_levels({var}_xlsx.index.levels[{k}].tz_localize(None), level={k})")
+                else:
+                    lines.append(f"{var}_xlsx.index = {var}_xlsx.index.tz_localize(None)  # Excel has no time zones")
             var = f"{var}_xlsx"
         for part in sp.parts:
             frame = var
@@ -1180,7 +1220,11 @@ def _write(plan: Plan, overwrite: bool) -> int:
     try:
         try:
             with xlsxfast.faster_cells():
-                build_workbook(plan).save(tmp)
+                wb = build_workbook(plan)
+                try:
+                    wb.save(tmp)
+                finally:
+                    wb.close()
         except OSError as e:
             raise OpError(f"Could not write the file: {e.strerror or e}") from None
         try:
@@ -1221,23 +1265,22 @@ def build_workbook(plan: Plan):
     wb = Workbook(write_only=True)
     wb.properties.creator = "BambooSheet"
     wb.properties.title = "BambooSheet export"
-    taken = {}
-    if plan.summary:
-        taken["Summary"] = wb.create_sheet(plan.extras["Summary"])
+    summary_ws = wb.create_sheet(plan.extras["Summary"]) if plan.summary else None
+    part_ws = {}
     for sp in plan.sheets:
         for part in sp.parts:
-            taken[part.name] = wb.create_sheet(part.name)
+            part_ws[id(part)] = wb.create_sheet(part.name)
     charts_ws = data_ws = None
     if plan.charts:
         charts_ws = wb.create_sheet(plan.extras["Charts"])
         if any(cp.native for cp in plan.charts):
             data_ws = wb.create_sheet(plan.extras["Charts data"])
     steps_ws = wb.create_sheet(plan.extras["Steps"]) if plan.steps else None
-    if plan.summary:
-        _write_summary(taken["Summary"], plan)
+    if summary_ws is not None:
+        _write_summary(summary_ws, plan)
     for sp in plan.sheets:
         for part in sp.parts:
-            _write_part(taken[part.name], sp, part)
+            _write_part(part_ws[id(part)], sp, part)
     if charts_ws is not None:
         blocks = _write_chart_data(data_ws, plan) if data_ws is not None else {}
         _write_charts(charts_ws, plan, data_ws, blocks)
@@ -1258,7 +1301,7 @@ def _write_part(ws, sp: SheetPlan, part: Part):
         asked = max(0, int(sp.view.get("freeze_cols") or 0))
     except (TypeError, ValueError):
         asked = 0
-    freeze = min(len(cols), sp.index_cols + asked)
+    freeze = min(len(cols) - 1, sp.index_cols + asked) if len(cols) > 1 else 0
     ws.freeze_panes = f"{L(freeze + 1)}2" if freeze else "A2"
     ws.auto_filter.ref = f"A1:{L(len(cols))}{n + 1}"
     for i, c in enumerate(cols, 1):
@@ -1345,7 +1388,7 @@ def _highlights(sp: SheetPlan, part: Part, cols: list, n: int):
     if not rules or n < 1:
         return
     by_header = {}
-    for i, c in enumerate(cols, 1):
+    for i, c in enumerate(cols[sp.index_cols:], sp.index_cols + 1):
         by_header.setdefault(c.header, (i, c))
     for r in rules:
         hit = by_header.get(r["col"])
@@ -1369,19 +1412,26 @@ def _highlights(sp: SheetPlan, part: Part, cols: list, n: int):
             elif rule == "contains" and a not in (None, ""):
                 made = FormulaRule(formula=[f'NOT(ISERROR(SEARCH("{_q(a)}",{top})))'], fill=fill)
             elif kind == "number" and rule in ("gt", "lt", "eq", "between"):
-                x, y = float(a), float(b) if b not in (None, "") else None
-                op = {"gt": "greaterThan", "lt": "lessThan", "eq": "equal", "between": "between"}[rule]
-                made = CellIsRule(operator=op, formula=[repr(x)] + ([repr(y)] if rule == "between" else []), fill=fill)
+                x = float(a)
+                y = float(b) if b not in (None, "") else None
+                if math.isfinite(x) and (rule != "between" or (y is not None and math.isfinite(y))):
+                    op = {"gt": "greaterThan", "lt": "lessThan", "eq": "equal", "between": "between"}[rule]
+                    made = CellIsRule(operator=op, formula=[repr(x)] + ([repr(y)] if rule == "between" else []), fill=fill)
             elif kind == "date" and rule in ("gt", "lt", "eq", "between"):
-                x = float((pd.Timestamp(a) - EPOCH) / pd.Timedelta(days=1))
-                y = float((pd.Timestamp(b) - EPOCH) / pd.Timedelta(days=1)) if rule == "between" else None
-                made = {"gt": CellIsRule(operator="greaterThan", formula=[repr(x)], fill=fill),
-                        "lt": CellIsRule(operator="lessThan", formula=[repr(x)], fill=fill),
-                        "eq": FormulaRule(formula=[f"AND({top}>={x!r},{top}<{x + 1!r})"], fill=fill),
-                        "between": FormulaRule(formula=[f"AND({top}>={min(x, y)!r},{top}<{max(x, y) + 1!r})"], fill=fill) if y is not None else None}[rule]
+                ta = pd.Timestamp(a) if a not in (None, "") else pd.NaT
+                tb = pd.Timestamp(b) if rule == "between" and b not in (None, "") else pd.NaT
+                if pd.notna(ta) and (rule != "between" or pd.notna(tb)):
+                    x = float(_serial(pd.Series([ta]))[0])
+                    y = float(_serial(pd.Series([tb]))[0]) if rule == "between" else None
+                    if math.isfinite(x) and (y is None or math.isfinite(y)):
+                        made = {"gt": CellIsRule(operator="greaterThan", formula=[repr(x)], fill=fill),
+                                "lt": CellIsRule(operator="lessThan", formula=[repr(x)], fill=fill),
+                                "eq": FormulaRule(formula=[f"AND({top}>={x!r},{top}<{x + 1!r})"], fill=fill),
+                                "between": FormulaRule(formula=[f"AND({top}>={min(x, y)!r},{top}<{max(x, y) + 1!r})"], fill=fill) if y is not None else None}[rule]
             elif kind == "text" and rule in ("gt", "lt", "eq", "between"):
-                op = {"gt": "greaterThan", "lt": "lessThan", "eq": "equal", "between": "between"}[rule]
-                made = CellIsRule(operator=op, formula=[f'"{_q(a)}"'] + ([f'"{_q(b)}"'] if rule == "between" else []), fill=fill)
+                if a is not None and (rule != "between" or b is not None):
+                    op = {"gt": "greaterThan", "lt": "lessThan", "eq": "equal", "between": "between"}[rule]
+                    made = CellIsRule(operator=op, formula=[f'"{_q(a)}"'] + ([f'"{_q(b)}"'] if rule == "between" else []), fill=fill)
         except (TypeError, ValueError):
             made = None
         if made is None:
@@ -1393,7 +1443,7 @@ def _highlights(sp: SheetPlan, part: Part, cols: list, n: int):
 
 
 def _q(text) -> str:
-    return str(text).replace('"', '""')
+    return _ILLEGAL.sub("", str(text)).replace('"', '""')
 
 
 # -- chart data, charts
@@ -1418,7 +1468,7 @@ def _write_chart_data(ws, plan: Plan) -> dict:
             header = [_text_cell(ws, xname or "category", bold=True)] + [_text_cell(ws, s["name"], bold=True) for s in n.series]
             ws.append(header)
             for i, cat in enumerate(n.categories):
-                ws.append([_text_cell(ws, cat)] + [s["y"][i] if s["y"][i] == s["y"][i] else None for s in n.series])
+                ws.append([_text_cell(ws, cat)] + [s["y"][i] if isinstance(s["y"][i], (int, float)) and math.isfinite(s["y"][i]) else None for s in n.series])
             rows = len(n.categories)
             blocks[k] = {"head": head_row, "rows": rows, "cols": 1 + len(n.series)}
             row = head_row + rows + 2
@@ -1437,12 +1487,14 @@ def _write_chart_data(ws, plan: Plan) -> dict:
                 for s in n.series:
                     if i < len(s["y"]):
                         x = s["x"][i]
-                        if date is not None and x == x:
+                        x_ok = not (isinstance(x, (float, np.floating)) and not math.isfinite(x))
+                        if date is not None and x_ok:
                             c = WriteOnlyCell(ws, value=x)
                             c.number_format = "yyyy-mm-dd"
                             x = c
                         y = s["y"][i]
-                        line += [None if (isinstance(x, float) and x != x) else x, y if y == y else None]
+                        y_ok = isinstance(y, (int, float, np.number)) and math.isfinite(float(y))
+                        line += [x if x_ok else None, y if y_ok else None]
                     else:
                         line += [None, None]
                 ws.append(line)
@@ -1538,7 +1590,7 @@ def _excel_chart(n: Native, ws, blk: dict):
                     s.dPt.append(pt)
         if n.inverted:
             ch.x_axis.scaling.orientation = "maxMin"
-            ch.y_axis.crosses = "max"
+            ch.x_axis.crosses = "max"
         if n.labels:
             ch.dataLabels = DataLabelList()
             ch.dataLabels.showVal = True

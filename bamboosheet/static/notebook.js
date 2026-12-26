@@ -169,8 +169,10 @@ export function enhanceCode(ta, { run, history = false, above = false }) {
       }
       const before = ta.value.slice(lineStart(a), a);
       if (a !== b || before.trim() === '' || !/[\w.\["'(]$/.test(before)) { ta.setRangeText('    ', a, b, 'end'); fire(); return; }
+      const orig = ta.value;
       try {
-        const r = await call('complete', { code: ta.value, pos: a });
+        const r = await call('complete', { code: orig, pos: a });
+        if (document.activeElement !== ta || ta.value !== orig || ta.selectionStart !== a || ta.selectionEnd !== b) return;
         if (!r.items?.length) return;
         if (r.items.length === 1) { ta.setRangeText(r.items[0].text, r.start, a, 'end'); fire(); }
         else {
@@ -313,6 +315,7 @@ export class Notebook {
     if (!state.steps.length && !state.charts.length && !state.saves?.length) add('h:none', 'none', () => h('p', { class: 'nb-empty', text: 'The code for what you do will appear here.' }));
     if (state.steps.length) {
       const many = state.steps.length > 12;   // a long script: a filter in the panel
+      if (!many) this.stepFilter = '';
       add('h:steps', 'steps' + many, () => {
         const head = h('div', { class: 'nb-sec', 'data-help': 'timeline' }, h('span', { text: 'Steps' }));
         if (many) {
@@ -580,11 +583,16 @@ export class Notebook {
       enhanceCode(ta, { run: go });
       ta.addEventListener('keydown', (e) => { if (e.key === 'Escape' && !e.defaultPrevented) { e.preventDefault(); e.stopPropagation(); show(); } });
       ta.focus();
+      let busy = false;
       async function go() {
+        if (busy) return;
+        busy = true;
         err.textContent = '';
-        const st = await run(ta.value);
+        let st;
+        try { st = await run(ta.value); }
+        finally { busy = false; }
         // Failed runs are shown by the toast; the editor stays open with the user's text.
-        if (st) cell._editing = false;
+        if (st) { cell._editing = false; if (wrap.isConnected) show(); }
       }
     };
     show();

@@ -106,22 +106,28 @@ def _dates(vals: pd.Series):
     n_named = sum(bool(_NAMED.fullmatch(x)) and not _ISO.fullmatch(x) and m is None for x, m in zip(stripped, found))
     if n_iso + n_dmy + n_named != len(u) or (n_dmy and n_iso):
         return None  # something else is in the column, or two ways of writing dates are mixed
-    day_first, ambiguous = None, False
+    day_first, ambiguous, strict_fmt = None, False, None
     if n_dmy:
         seps = {m[2] for m in found if m}
-        if seps == {"/"}:
-            first = any(int(m[1]) > 12 for m in found if m)
-            second = any(int(m[3]) > 12 for m in found if m)
-            if first and second:
-                return None
+        if len(seps) > 1:
+            return None
+        sep = next(iter(seps))
+        first = any(int(m[1]) > 12 for m in found if m)
+        second = any(int(m[3]) > 12 for m in found if m)
+        if first and second:
+            return None
+        if sep == "/":
             day_first = True if first else False if second else None
             ambiguous = day_first is None
-        elif "/" in seps:
-            return None
         else:
-            day_first = True
+            day_first = False if second and not first else True
+        if not n_named:
+            strict_fmt = f"%d{sep}%m{sep}%Y" if (day_first is not False) else f"%m{sep}%d{sep}%Y"
     try:
-        got = pd.to_datetime(pd.Series(stripped), format="mixed", dayfirst=bool(day_first), errors="coerce")
+        if strict_fmt is not None:
+            got = pd.to_datetime(pd.Series(stripped), format=strict_fmt, errors="coerce")
+        else:
+            got = pd.to_datetime(pd.Series(stripped), format="mixed", dayfirst=bool(day_first), errors="coerce")
     except (ValueError, TypeError):
         return None
     if got.isna().any():
@@ -254,7 +260,7 @@ def suggest(df: pd.DataFrame, skip=()) -> list[dict]:
         if s.dtype.kind != "f" or seen >= INF_CELLS:
             continue
         seen += len(s)
-        n = same.remember(("messy-inf",), s, lambda s=s: int(np.isinf(s.to_numpy()).sum()))
+        n = same.remember(("messy-inf",), s, lambda s=s: int(np.isinf(s.to_numpy(dtype="float64", na_value=np.nan)).sum()))
         if n:
             found["infinite"].append((j, {"n": n}))
     if any(n != n.strip() or "  " in n for n in names):
@@ -412,7 +418,13 @@ def similar_groups(series: pd.Series, close: bool = True) -> list[dict]:
     """`[{values: [[text, count]...], best, certain, ticked}]`: values that differ only in case, spaces, punctuation or the order of
     words (certain, ticked), and with `close` also spellings that are only a little apart (difflib; below 5,000 distinct values; not
     certain, not ticked). Blank values are left out."""
-    vals = _texts(series) if not (pd.api.types.is_object_dtype(series.dtype) or pd.api.types.is_string_dtype(series.dtype)) else series.dropna()
+    if isinstance(series.dtype, pd.CategoricalDtype):
+        cats = series.cat.categories
+        if not (pd.api.types.is_object_dtype(cats.dtype) or pd.api.types.is_string_dtype(cats.dtype)):
+            return []
+        vals = series.dropna().astype(str)
+    else:
+        vals = _texts(series) if not (pd.api.types.is_object_dtype(series.dtype) or pd.api.types.is_string_dtype(series.dtype)) else series.dropna()
     if vals is None or not len(vals):
         return []
     counts = Counter(map(str, vals.tolist())) if len(vals) < 2_000_000 else Counter(vals.astype(str).value_counts().to_dict())

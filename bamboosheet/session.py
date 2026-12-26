@@ -307,7 +307,7 @@ def _registry(steps) -> dict:
 
 @functools.lru_cache(maxsize=512)
 def _assigns(code: str) -> tuple:
-    """((sheet, column, statement, first line, last line)) of the top-level `sheet["column"] = ...` statements of code."""
+    """((sheet, column, statement, first line, last line)) of top-level `sheet["column"] = ...` and `sheet.insert(pos, "column", ...)` statements."""
     try:
         tree = ast.parse(code)
     except SyntaxError:
@@ -317,6 +317,10 @@ def _assigns(code: str) -> tuple:
         t = n.targets[0] if isinstance(n, ast.Assign) and len(n.targets) == 1 else None
         if isinstance(t, ast.Subscript) and isinstance(t.value, ast.Name) and isinstance(t.slice, ast.Constant) and isinstance(t.slice.value, str):
             out.append((t.value.id, t.slice.value, "\n".join(lines[n.lineno - 1:n.end_lineno]), n.lineno, n.end_lineno))
+        elif (isinstance(n, ast.Expr) and isinstance(n.value, ast.Call) and isinstance(n.value.func, ast.Attribute)
+              and n.value.func.attr == "insert" and isinstance(n.value.func.value, ast.Name)
+              and len(n.value.args) == 3 and isinstance(n.value.args[1], ast.Constant) and isinstance(n.value.args[1].value, str)):
+            out.append((n.value.func.value.id, n.value.args[1].value, "\n".join(lines[n.lineno - 1:n.end_lineno]), n.lineno, n.end_lineno))
     return tuple(out)
 
 
@@ -490,6 +494,8 @@ def _parses(code: str) -> bool:
 
 def _value_kind(v) -> str | None:
     """"number", "text", "date" or "bool" for a variable that is a single value, else None."""
+    if v is pd.NaT or v is pd.NA:
+        return None
     if isinstance(v, (bool, np.bool_)):
         return "bool"
     if isinstance(v, (int, float, np.integer, np.floating)):
@@ -503,6 +509,8 @@ def _value_kind(v) -> str | None:
 
 def _value_text(v) -> str:
     """The value shown in full: a float with all its digits, a date as in ISO."""
+    if v is pd.NaT:
+        return "NaT"
     if isinstance(v, (pd.Timestamp, datetime.date)):
         return v.isoformat()
     return repr(v.item() if isinstance(v, np.generic) else v) if not isinstance(v, str) else v
@@ -1603,7 +1611,7 @@ class Session:
         keys = self._keys(steps)
         # a script being loaded is run from its start, as `python script.py` would: its files and modules may have changed
         i = 0 if self._loading else len(steps)
-        while i and keys[i] not in self._snaps:
+        while i and (keys[i] == b"base" or keys[i] not in self._snaps):
             i -= 1
         ns = self._snaps[keys[i]] if i else self._base
         if i:
@@ -1661,10 +1669,11 @@ class Session:
         self._ns, self.rev = ns, self.rev + 1
         head = doc.head
         self._tip = self._keys(head)[-1]
-        if self._tip in self._snaps:
-            self._snaps.move_to_end(self._tip)
-        else:
-            self._put(self._tip, ns, pin=len(head) == 1)
+        if self._tip != b"base":
+            if self._tip in self._snaps:
+                self._snaps.move_to_end(self._tip)
+            else:
+                self._put(self._tip, ns, pin=len(head) == 1)
         if self._disks:
             self._sweep_disks()
         if save:
@@ -1843,8 +1852,8 @@ class Session:
             self._alive_memo = (self.rev, known)
         return known[sheet]
 
-    def _alive_map(self, ns: dict, reg: dict, sheet: str) -> dict:
-        return live.alive_map(ns, reg, sheet, lambda sh: self._alive_of(ns, reg, sh))
+    def _alive_map(self, ns: dict, reg: dict, sheet: str | None, extra_values=()) -> dict:
+        return live.alive_map(ns, reg, sheet, lambda sh: self._alive_of(ns, reg, sh), extra_values=extra_values)
 
     def _made_by(self, steps=None) -> dict:
         if steps is not None:
@@ -2117,7 +2126,10 @@ class Session:
             if part is not None and not isinstance(part, str):
                 raise OpError('"part" must be text.')
             notes = self._notes_of(sheet)
-            out = rowaxis.row_axis(df, rows, notes, part)
+            try:
+                out = rowaxis.row_axis(df, rows, notes, part)
+            except KeyError:
+                raise OpError(f'There is no part called "{part}".') from None
             return {"rev": self.rev, **out, "marked": self._x_row(sheet, len(df)), "notes": notes}
 
     def _values(self) -> list:
@@ -2314,14 +2326,16 @@ class Session:
             ran = self._exec(ns, code, edit=op in live.INPLACE)
             last = steps[-1] if steps else None
             calc, edited = (), set()
-            if op in live.INPLACE and sheet:
-                self._check_rows(sheet, before, ns, op)
+            if op in live.INPLACE and (sheet or op == "set_value"):
+                if sheet and isinstance(before.get(sheet), pd.DataFrame) and isinstance(ns.get(sheet), pd.DataFrame):
+                    self._check_rows(sheet, before, ns, op)
                 reg = _registry(steps)
+                extra_vals = {label for sh, label in live.changed_values(before, ns) if sh == "$"}
                 lines, edited = live.recalc(sheet, before, ns, reg, self._exec, force=bool(last and last.calc),
-                                            alive=self._alive_map(before, reg, sheet))
+                                            alive=self._alive_map(before, reg, sheet, extra_values=extra_vals))
                 calc = tuple(lines)
                 self._told_recalc(op, before, ns, calc)
-                if op == "insert_rows":
+                if op == "insert_rows" and sheet:
                     self._kept(op, sheet, reg, before, ns)
             elif op in live.REORDER and sheet:
                 reg = _registry(steps)
@@ -2355,6 +2369,10 @@ class Session:
             folds = bool(fold and g.merge and last and last.merge == g.merge and last.id not in self._inputs and not last.off)
             if folds and edited & {key for key, _, _ in last.calc}:
                 folds = False  # the edit typed over a recalculated column: the order of the lines matters
+            if folds and last.calc:
+                now_keys = {key for key, _, _ in calc}
+                if any(set(reads) & edited and key not in now_keys for key, _, reads in last.calc):
+                    folds = False  # a previously recalculated formula did not recalculate after this edit
             if folds:
                 n = last.n + 1
                 merged = live.merge(last.calc, list(calc))
@@ -2633,8 +2651,9 @@ class Session:
             return {}
         out = {}
         for i in range(max(c0, 0), min(c0 + width, df.shape[1])):
-            label = str(df.columns[i])
-            was = before.columns.get_loc(label) if label in map(str, before.columns) and before.columns.is_unique else None
+            orig = df.columns[i]
+            label = str(orig)
+            was = before.columns.get_loc(orig) if orig in before.columns and before.columns.is_unique else None
             if isinstance(was, int) and df.dtypes.iloc[i] == object and pd.api.types.is_numeric_dtype(before.dtypes.iloc[was]):
                 out[label] = str(before.dtypes.iloc[was])
         return out
@@ -2642,7 +2661,7 @@ class Session:
     @staticmethod
     def _op_params(op: str, params: dict | None, ns: dict, steps: tuple) -> dict:
         """The settings an op is built from: the single values of the document, and for delete_value what uses the value."""
-        out = _with_values(params, ns)
+        out = {**(params or {}), "values": live.scalars(ns)} if op in ("delete_value", "rename_value") else _with_values(params, ns)
         if op == "delete_value":
             out["used_by"] = _used_by(str(out.get("name")), _registry(steps))
         return out
@@ -2694,11 +2713,20 @@ class Session:
         made = list(dict.fromkeys(n.id for s in ast.parse(g.code).body if isinstance(s, ast.Assign) for n in s.targets
                                   if isinstance(n, ast.Name) and n.id != "_book"))
         if len(names) > 1 and len(made) == len(names) and made != names and not options.get("name"):  # the same sheets of a workbook keep their names, by position
-            mark = {n: f"__keep{k}__" for k, n in enumerate(made)}
-            code = re.sub(r"(?<![\w\"'])(" + "|".join(map(re.escape, made)) + r")(?![\w\"'])", lambda m: mark[m[1]], g.code)
-            for k, n in enumerate(made):
-                code = code.replace(mark[n], names[k])
-            g = replace(g, code=code, select=names[0])
+            rename_map = dict(zip(made, names))
+            raw = g.code.encode("utf-8")
+            starts = [0]
+            for ln in raw.splitlines(keepends=True):
+                starts.append(starts[-1] + len(ln))
+            spans = []
+            for node in ast.walk(ast.parse(g.code)):
+                if isinstance(node, ast.Name) and node.id in rename_map:
+                    a = starts[node.lineno - 1] + node.col_offset
+                    b = starts[node.end_lineno - 1] + node.end_col_offset
+                    spans.append((a, b, rename_map[node.id].encode("utf-8")))
+            for a, b, rep in sorted(spans, reverse=True):
+                raw = raw[:a] + rep + raw[b:]
+            g = replace(g, code=raw.decode("utf-8"), select=names[0])
         rename = params.get("rename") or {}
         if rename:  # the new file calls columns what the steps do not: written where the file is read, so later steps need not change
             here = names or made
@@ -2786,17 +2814,17 @@ class Session:
                     if k not in have[name] if by_sheet else not any(k in h for h in have.values()):
                         raise OpError(f'The new file has no column "{k}" to rename.')
             sheets = [n for n, pairs in per_sheet.items() if any(k in have[n] for k in pairs)]
+            if sheet_name is not None and (not isinstance(sheet_name, str) or not sheet_name.strip()):
+                raise OpError('"sheet_name" must be the new name of the sheet.')
             if per_sheet:
                 params["rename"] = per_sheet if by_sheet else next(iter(per_sheet.values()))
             out = self.update_step(sid, params, force, _source={"sheets": sheets})
             if sheet_name is not None:
-                if not isinstance(sheet_name, str) or not sheet_name.strip():
-                    raise OpError('"sheet_name" must be the new name of the sheet.')
-                old_name = Path(step.info.params.get("path", "")).stem
+                old_name = next(iter(old)) if len(old) == 1 else Path(step.info.params.get("path", "")).stem
                 try:
                     out = self.add_op("rename_sheet", old_name, {"name": sheet_name})
-                    del self._hist[self._pos - 1]   # the run and the rename are one action: one Undo goes back to before both
-                    self._pos -= 1
+                    hist = self._hist[:self._pos - 1] + [self._hist[self._pos]]
+                    self._pos, self._hist = self._pos - 1, hist   # the run and the rename are one action: one Undo goes back to before both
                 except OpError as e:
                     out["notice"] = f"The sheet keeps the name {old_name}: {e}"
             stat = re.compile(r"\.(median|mean|mode|quantile|std|var|mad)\(|\bpct_change\(|\.rank\(")
@@ -2969,7 +2997,15 @@ class Session:
                     expr = _module("formula").translate_value(typed, frames[sheet], sheet, frames, {k: v for k, v in known.items() if k != name})
                     new = f"{name} = {expr}"
                 else:
-                    new = f"{sheet}[{lit(label)}] = {_module('formula').translate(typed, frames[sheet], sheet, frames, values=known)}"
+                    expr = _module("formula").translate(typed, frames[sheet], sheet, frames, values=known, target=label)
+                    *pre, tail_expr = expr.split("\n")
+                    old_stmt = new_as[slot][0]
+                    if not pre and re.match(rf"^{re.escape(sheet)}\.insert\(", old_stmt):
+                        call = ast.parse(old_stmt).body[0].value
+                        pos_src = ast.get_source_segment(old_stmt, call.args[0]) or "0"
+                        new = f"{sheet}.insert({pos_src}, {lit(label)}, {tail_expr})"
+                    else:
+                        new = "\n".join([*pre, f"{sheet}[{lit(label)}] = {tail_expr}"])
                 a, b = new_as[slot][1:]
                 lines[a - 1] = new
                 lines[a:b] = [None] * (b - a)
@@ -3166,19 +3202,19 @@ class Session:
             steps = doc.steps[:i] + (replace(doc.steps[i], off=off),) + doc.steps[i + 1:]
             return self._reorder(doc, steps, doc.at, i, moved=False)
 
-    def _settle(self) -> Doc:
+    def _settle(self) -> tuple[Doc, dict]:
         """The document with every step run, so each holds the code it would write now (recalculation lines follow the
         steps before them). A step that fails stops it: nothing should be written then."""
         doc = self._doc
         if doc.at == len(doc.steps):
-            return doc
+            return doc, self._ns
         try:
-            steps, _ = self._replay(doc.steps)
+            steps, ns = self._replay(doc.steps)
         except _StepFailed as e:
             raise OpError(f'Step {e.j + 1} ("{doc.steps[e.j].label}") does not run, so nothing was written. {e.detail}') from None
         if steps != doc.steps:
             doc = self._hist[self._pos] = doc.moved(steps, doc.at)
-        return doc
+        return doc, ns
 
     _POSITIONAL = re.compile(r"\.iloc\[|\.index\[|\.iat\[")
     _COMPARE_ROWS = 3_000_000  # above this many rows in the sheets a step touches, do not compare: warn instead
@@ -3331,6 +3367,8 @@ class Session:
         """The first column the file type cannot hold, found by trying them one by one. Only used after a failure."""
         write = {".xlsx": lambda f, b: f.to_excel(b), ".parquet": lambda f, b: f.to_parquet(b),
                  ".json": lambda f, b: f.to_json(b, orient="records")}.get(ext)
+        if write is None:
+            return None, None
         for j, c in enumerate(df.columns):
             try:
                 write(df.iloc[:, [j]], io.StringIO() if ext == ".json" else io.BytesIO())
@@ -3383,6 +3421,8 @@ class Session:
                 os.close(fd)
                 shutil.copyfile(p, aside)
         except OSError:
+            if aside:
+                Path(aside).unlink(missing_ok=True)
             aside = None
         try:
             from . import xlsxfast
@@ -3574,7 +3614,8 @@ class Session:
         if xr is not None:
             bp["x_row"] = new[xr]
         if not isinstance(bp.get("notes"), dict):
-            notes = self._notes_of(original)
+            with self._lock:
+                notes = self._notes_of(original)
             if notes:
                 bp["notes"] = notes
         head = d.skip + int(bool(d.header))
@@ -3886,6 +3927,9 @@ class Session:
                 self.title = p.name
                 self._forget_modules()
                 self._script, self._base, self._edited = None, base, None
+                self._views.clear()
+                self._xrows.clear()
+                self._failed.clear()
             out = self._commit(doc.with_head(steps), ns, gens[0].select, _import_notice(report))
             out["ambiguous_dates"] = report.get("ambiguous_dates", [])
             return out
@@ -3943,7 +3987,7 @@ class Session:
             df = self._ns[sheet]
             if have and have[0] == key:
                 if start:
-                    have[1].ensure_started()
+                    self._start_disk(have[1])
                 return have[1], len(df)
             columns, dtypes, loaded = list(df.columns), list(df.dtypes), len(df)
         _, p, opts = src
@@ -3952,7 +3996,7 @@ class Session:
                 have = self._disks.get(sheet)
                 if have and have[0] == key:
                     if start:
-                        have[1].ensure_started()
+                        self._start_disk(have[1])
                     return have[1], loaded
             ext = p.suffix.lower()
             if ext in loaders.TEXT:
@@ -3971,6 +4015,10 @@ class Session:
 
             d.work = work
             with self._lock:
+                cur_src = self._disk_source(sheet)
+                if isinstance(cur_src, str) or self._disk_key(sheet, cur_src) != key:
+                    d.close()
+                    raise OpError(cur_src if isinstance(cur_src, str) else "The sheet changed while opening the file.")
                 old = self._disks.get(sheet)
                 if old:
                     old[1].close()
@@ -4028,7 +4076,11 @@ class Session:
         counted = part["chosen"] or self._excel_counted(p, read)   # asked first: a count that ends in between is then seen only by the next answer
         total = self._excel_total(p, read) if not part["chosen"] else None  # starts the count, which the page asks about again
         info = found.get(name)
-        out = {"available": True, "kind": "excel", "path": str(p), "bytes": p.stat().st_size, "loaded": part["loaded"],
+        try:
+            fsize = p.stat().st_size
+        except OSError:
+            return {"available": False, "why": "The file is no longer at its path."}
+        out = {"available": True, "kind": "excel", "path": str(p), "bytes": fsize, "loaded": part["loaded"],
                "rows": total, "rows_known": part["loaded"], "done": counted, "chosen": part["chosen"],
                "touched": part["touched"], "first": part["first"], "estimate_gb": None, "changed": False,
                "seconds": round(info.seconds(), 1) if info else None}
@@ -4073,7 +4125,7 @@ class Session:
                 raise OpError("The head rows to keep must be a whole number.")
             if rows is not None and not isinstance(rows, dict):
                 raise OpError("The rows to load are {from, to, every, where}.")
-            new = {k: v for k, v in opts.items() if k not in ("nrows", "rows", "keep_rows", "all")}
+            new = {k: v for k, v in opts.items() if k not in ("nrows", "rows", "keep_rows", "all", "columns")}
             if columns is not None:
                 new["columns"] = list(columns)
             elif not all and "columns" in opts:
@@ -4082,9 +4134,17 @@ class Session:
             if not all:
                 if not sel and not keep_rows and not rows and columns is None:
                     raise OpError("Say what to load: all, rows or columns.")
-                plain = not sel.get("every", 1) > 1 and not sel.get("where") and not sel.get("from")
-                if plain and sel.get("to"):
-                    new["nrows"] = int(sel["to"])
+                try:
+                    every_v = int(sel.get("every") or 1)
+                    lo_v = int(sel.get("from") or 0)
+                    hi_v = int(sel["to"]) if sel.get("to") is not None else None
+                except (TypeError, ValueError):
+                    raise OpError("The rows to load must be whole numbers.") from None
+                if every_v < 1 or lo_v < 0 or (hi_v is not None and hi_v <= lo_v):
+                    raise OpError('The rows must go from 0 up, "to" must be above "from", and "every" at least 1.')
+                plain = every_v == 1 and not sel.get("where") and not lo_v
+                if plain and hi_v is not None:
+                    new["nrows"] = hi_v
                 elif sel:
                     new["rows"] = sel
                     if keep_rows:
@@ -4093,14 +4153,20 @@ class Session:
                     new["nrows"] = opts["nrows"]
             if estimate:
                 return self._load_estimate(p, new, sel if not all else {})
-            return self.update_step(step.id, {"path": str(p), "options": new}, force)
+            rename = step.info.params.get("rename")
+            upd = {"path": str(p), "options": new, **({"rename": copy.deepcopy(rename)} if rename else {})}
+            return self.update_step(step.id, upd, force)
 
     def _load_estimate(self, p: Path, opts: dict, sel: dict) -> dict:
+        try:
+            fsize = p.stat().st_size
+        except OSError as e:
+            raise OpError(f"Cannot read {p}: {e.strerror or e}") from None
         est = loaders.estimate(p)
         free = memory.available()
         gb = 1 << 30
         if est is None:  # a small file: about four times its size
-            est = loaders.Estimate(None, None, p.stat().st_size * 4)
+            est = loaders.Estimate(None, None, fsize * 4)
         total = est.rows
         d = self._disks_for(p)
         if d is not None and d.done:
@@ -4112,13 +4178,18 @@ class Session:
         if opts.get("nrows"):
             count = min(total or opts["nrows"], int(opts["nrows"]))
         if sel:
-            lo, hi, every = int(sel.get("from") or 0), sel.get("to"), int(sel.get("every") or 1)
-            top = min(total, int(hi)) if hi is not None and total else int(hi) if hi is not None else total
+            try:
+                lo, hi, every = int(sel.get("from") or 0), sel.get("to"), int(sel.get("every") or 1)
+                top = min(total, int(hi)) if hi is not None and total else int(hi) if hi is not None else total
+            except (TypeError, ValueError):
+                raise OpError("The rows to load must be whole numbers.") from None
+            if every < 1:
+                raise OpError('"every" must be at least 1.')
             count = max(0, (top - lo + every - 1) // every) if top is not None else None
         rows_read = count if exact and total else None
         need, peak = est.need(opts.get("columns"), rows_read), est.peak(opts.get("columns"), rows_read)
         reads = min(1.0, (int(sel["to"]) / total) if sel.get("to") and total else 1.0)
-        seconds = round(p.stat().st_size * reads / disk.rate(len(est.columns or []) > 500), 1)
+        seconds = round(fsize * reads / disk.rate(len(est.columns or []) > 500), 1)
         if p.suffix.lower() == ".xlsx":  # Excel is read at about 13 MB of sheet text a second, whatever the disk
             sheets = xlsxbig.facts(p) or {}
             first = next(iter(sheets.values()), None)
@@ -4166,10 +4237,12 @@ class Session:
                 lo, hi = d.row_pos(first), d.size
             else:
                 last = None if from_row is None else from_row
+                if last is not None and last < loaded:
+                    return end()
                 if last is not None and not wait_for(lambda: d.n > last):
                     return end() if not stopped() else {"found": False, "done": False, "stopped": True}
                 lo = d.row_pos(loaded) if wait_for(lambda: d.n > loaded) else d.size
-                k = None if last is None else last // d.stride + 1
+                k = None if last is None else max(0, last // d.stride + 1)
                 hi = d.size if k is None or (k >= len(d.offsets) and d.done) else d.offsets[k] if k < len(d.offsets) else d.covered
             seen, memo = -1, {}
             for pos in d.hits(text, lo, hi, step, stopped):
@@ -4418,25 +4491,30 @@ class Session:
     def _recalculated(self) -> dict:
         """After a recovery of a document that had steps after its marker: their recalculation lines may lack formulas that
         were added before them. Work out every live formula again, and add one step with the lines where a column is behind."""
-        try:
-            ns, reg = _clone(self._ns), _registry(self._doc.head)
-            keys = {}
-            for (sheet, label), text in reg.items():
-                df = ns.get(sheet)
-                if isinstance(df, pd.DataFrame) and [str(c) for c in df.columns].count(label) == 1:
+        ns, reg = _clone(self._ns), _registry(self._doc.head)
+        keys = {}
+        for (sheet, label), text in reg.items():
+            df = ns.get(sheet)
+            if isinstance(df, pd.DataFrame) and [str(c) for c in df.columns].count(label) == 1:
+                try:
                     keys[(sheet, label)] = (text, live.evaluate(ns, sheet, text, label)[1])
-            lines = []
-            for sheet, label in live.order(keys):
+                except Exception:
+                    continue
+        lines = []
+        for sheet, label in live.order(keys):
+            try:
                 expr, _, value = live.evaluate(ns, sheet, keys[(sheet, label)][0], label)
                 df = ns[sheet]
-                if not live._same(value, df.iloc[:, [str(c) for c in df.columns].index(label)]):
-                    line = f"{sheet}[{lit(label)}] = {expr}"
+                pos = [str(c) for c in df.columns].index(label)
+                if not live._same(value, df.iloc[:, pos]):
+                    *pre, tail_expr = expr.split("\n")
+                    line = "\n".join([*pre, f"{sheet}[{lit(df.columns[pos])}] = {tail_expr}"])
                     self._exec(ns, line)
                     lines.append(line)
-            if lines:
-                return self.add_code("# Recalculate formulas\n" + "\n".join(lines))
-        except Exception:
-            pass
+            except Exception:
+                continue
+        if lines:
+            return self.add_code("# Recalculate formulas\n" + "\n".join(lines))
         return self.state()
 
     def _figure_charts(self, drawn: list) -> tuple:
@@ -4648,9 +4726,10 @@ class Session:
                 if flat is None:
                     job.flat = grid.find_cells(df, text, lambda: self._finding is not job)
                     if job.flat is not None:
-                        self._finds[key] = job.flat
-                        while len(self._finds) > 6:
-                            self._finds.popitem(last=False)
+                        with self._lock:
+                            self._finds[key] = job.flat
+                            while len(self._finds) > 6:
+                                self._finds.popitem(last=False)
             finally:
                 job.done.set()
         flat = job.flat
@@ -4681,7 +4760,7 @@ class Session:
             raise OpError("The unit is px, cm or in.")
         if text not in cls._TEXT:
             raise OpError('The text size is "small", "normal" or "large".')
-        if not (w == w and h == h) or min(w, h) <= 0:
+        if not (math.isfinite(w) and math.isfinite(h)) or min(w, h) <= 0:
             raise OpError("The width and the height must be more than zero.")
         if unit == "px":
             if min(w, h) < 50:
@@ -4732,6 +4811,10 @@ class Session:
             code, ours, resize = (chart.code, chart.params is not None, None) if chart else (None, True, None)
             if params is not None or (chart and chart.params is not None):
                 base = copy.deepcopy(params if params is not None else chart.params)
+                if not isinstance(base.get("notes"), dict) and isinstance(base.get("sheet"), str):
+                    notes = self._notes_of(base["sheet"])
+                    if notes:
+                        base["notes"] = notes
                 if lay:
                     base["width"], base["height"] = lay["inches"]  # the templates choose their ticks and labels by the size
                 try:
@@ -4843,30 +4926,45 @@ class Session:
 
     def script(self, doc: Doc | None = None, folder=None, loads: dict | None = None) -> str:
         with self._lock:
-            d = doc or self._settle()
+            if doc is not None:
+                d, ns = doc, self._ns
+            else:
+                d, ns = self._settle()
             parts = self._cells(d, folder, loads)
             text = "\n\n".join(parts) + "\n"
-            views = self._saved_views() if d is self._doc else {}
+            views = self._saved_views(ns) if d is self._doc else {}
             text += "\n" + "\n".join(f"# view {k} {json.dumps(v)}" for k, v in views.items()) + "\n" if views else ""
-            xrows = self._saved_xrows() if d is self._doc else {}
+            xrows = self._saved_xrows(ns) if d is self._doc else {}
             return text + ("\n" + "\n".join(f"# xrow {k} {v}" for k, v in xrows.items()) + "\n" if xrows else "")
 
-    def _saved_xrows(self) -> dict:
-        return {k: r for k, r in self._xrows.items() if re.fullmatch(r"\w+", k) and isinstance(self._ns.get(k), pd.DataFrame) and r < len(self._ns[k])}
+    def _saved_xrows(self, ns: dict | None = None) -> dict:
+        ns = self._ns if ns is None else ns
+        return {k: r for k, r in self._xrows.items() if re.fullmatch(r"\w+", k) and isinstance(ns.get(k), pd.DataFrame) and r < len(ns[k])}
 
-    def _saved_views(self) -> dict:
+    def _saved_views(self, ns: dict | None = None) -> dict:
         """The views worth keeping: of sheets that exist, not empty. ASCII-only JSON, so a line stays one line."""
-        views = {k: self._shown_view(k) for k in self._views}
-        return {k: v for k, v in views.items() if v}
+        ns = self._ns if ns is None else ns
+        views = {}
+        for k, view in self._views.items():
+            df = ns.get(k)
+            if not view or not isinstance(df, pd.DataFrame):
+                continue
+            gone = _view_labels(view) - {str(c) for c in df.columns}
+            shown = _relabel(view, {}, gone) if gone else view
+            if shown:
+                views[k] = shown
+        return views
 
     def notebook(self, folder=None, loads: dict | None = None) -> dict:
         with self._lock:
-            cells = self._cells(self._settle(), folder, loads)
+            d, ns = self._settle()
+            cells = self._cells(d, folder, loads)
+            views, xrows = self._saved_views(ns), self._saved_xrows(ns)
             return {
                 "cells": [{"cell_type": "code", "execution_count": None, "metadata": {}, "outputs": [], "source": c.splitlines(True)} for c in cells],
                 "metadata": {"kernelspec": {"display_name": "Python 3", "language": "python", "name": "python3"}, "language_info": {"name": "python"},
-                             "bamboosheet": {"format": 1, **({"views": self._saved_views()} if self._saved_views() else {}),
-                                                  **({"xrows": self._saved_xrows()} if self._saved_xrows() else {})}},
+                             "bamboosheet": {"format": 1, **({"views": views} if views else {}),
+                                                  **({"xrows": xrows} if xrows else {})}},
                 "nbformat": 4,
                 "nbformat_minor": 4,
             }
@@ -4889,9 +4987,13 @@ class Session:
                 raise OpError(f"{p.name} is a folder." if p.is_dir() else f"The folder {p.parent} does not exist.")
             if p.exists() and not overwrite:
                 raise Exists(f"{p.name} already exists.")
+            self._settle()  # check all steps before writing any data files
             loads, files = ({}, []) if not with_data else self._data_files(p, overwrite, keep_data)
             text = self.export("ipynb" if p.suffix.lower() == ".ipynb" else "py", p.parent, loads)["text"]
-            p.write_text(text, encoding="utf-8", newline="\n")  # \n on every system
+            try:
+                p.write_text(text, encoding="utf-8", newline="\n")  # \n on every system
+            except OSError as e:
+                raise OpError(f"Could not save {p.name}: {e.strerror or e}") from None
             self._saved = self._doc
             if p.suffix.lower() == ".py" and p.parent.resolve() == self.cwd:  # elsewhere its paths are not the ones of the document
                 was = self._edited
@@ -4965,8 +5067,10 @@ class Session:
             return {"name": None, "changed": False}
         if data is None or data == old.data or not data.strip():  # empty: most likely in the middle of being saved
             return {"name": old.path.name, "changed": False}
+        hist, pos = self._hist, self._pos
+        cur = hist[min(pos, len(hist) - 1)]
         return {"name": old.path.name, "changed": True, "version": hashlib.sha1(data).hexdigest(),
-                "newer": _signature(old.doc) != _signature(self._doc)}  # steps were changed here too: loading replaces them
+                "newer": _signature(old.doc) != _signature(cur)}  # steps were changed here too: loading replaces them
 
     def editor_reload(self) -> dict:
         """Load the script as it was saved in the code editor. One undo brings back the document from before."""

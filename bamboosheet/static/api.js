@@ -22,6 +22,13 @@ async function post(name, init) {
 
 // The column lists the page already holds, by sheet, so that the engine need not send a 35,000 entry list again.
 const held = new Map();   // sheet name -> { key, columns }
+const byKey = new Map();  // columns_key -> columns (recent keys, so an in-flight read never misses)
+
+function rememberKey(key, columns) {
+  byKey.delete(key);
+  byKey.set(key, columns);
+  if (byKey.size > 32) byKey.delete(byKey.keys().next().value);
+}
 
 function withKnown(body) {
   if (!held.size || !body || typeof body !== 'object' || Array.isArray(body)) return body;
@@ -37,10 +44,13 @@ function fillColumns(data) {
     if (!sh || typeof sh.name !== 'string') continue;
     live.add(sh.name);
     if (sh.columns_key == null) { held.delete(sh.name); continue; }
-    if (Array.isArray(sh.columns)) held.set(sh.name, { key: sh.columns_key, columns: sh.columns });
-    else {
+    if (Array.isArray(sh.columns)) {
+      held.set(sh.name, { key: sh.columns_key, columns: sh.columns });
+      rememberKey(sh.columns_key, sh.columns);
+    } else {
       const h = held.get(sh.name);
       if (h && h.key === sh.columns_key) sh.columns = h.columns;
+      else if (byKey.has(sh.columns_key)) sh.columns = byKey.get(sh.columns_key);
     }
   }
   for (const n of [...held.keys()]) if (!live.has(n)) held.delete(n);

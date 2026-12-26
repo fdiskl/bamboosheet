@@ -59,7 +59,7 @@ def _columns(ns: dict, prefix: str, partial: str, quote: str) -> list:
         seen.add(name)
         labels += [str(c) for c in frames[name].columns]
     labels = list(dict.fromkeys(labels))
-    return [{"text": t.replace("\\", "\\\\").replace(quote, "\\" + quote), "kind": "column"} for t in _match(labels, partial)[:LIMIT]]
+    return [{"text": t.replace("\\", "\\\\").replace(quote, "\\" + quote).replace("\r", "\\r").replace("\n", "\\n"), "kind": "column"} for t in _match(labels, partial)[:LIMIT]]
 
 
 def _chain_start(line: str, dot: int) -> int:
@@ -68,11 +68,24 @@ def _chain_start(line: str, dot: int) -> int:
     while i > 0:
         c = line[i - 1]
         if c == "]":
-            depth, j = 0, i - 1
+            depth, j, q = 0, i - 1, None
             while j >= 0:
-                depth += (line[j] == "]") - (line[j] == "[")
-                if depth == 0:
-                    break
+                ch = line[j]
+                if q:
+                    if ch == q:
+                        bs, k = 0, j - 1
+                        while k >= 0 and line[k] == "\\":
+                            bs, k = bs + 1, k - 1
+                        if bs % 2 == 0:
+                            q = None
+                elif ch in ('"', "'"):
+                    q = ch
+                elif ch == "]":
+                    depth += 1
+                elif ch == "[":
+                    depth -= 1
+                    if depth == 0:
+                        break
                 j -= 1
             if j < 0:
                 break
@@ -99,17 +112,28 @@ def _resolve(node, ns: dict):
         return getattr(builtins, node.id)
     if isinstance(node, ast.Attribute):
         obj = _resolve(node.value, ns)
+        if type(obj).__getattribute__ is not object.__getattribute__ and type(obj).__module__.split(".")[0] not in _SAFE:
+            raise AttributeError(node.attr)
         if isinstance(obj, pd.DataFrame) and node.attr in obj.columns and _static(obj, node.attr) is None:
             return obj[node.attr]
         found = _static(obj, node.attr)
         if found is None:
             raise AttributeError(node.attr)
-        if isinstance(found, property) and str(getattr(found.fget, "__module__", "")).split(".")[0] not in _SAFE:
-            raise AttributeError(node.attr)
+        if isinstance(found, property):
+            if str(getattr(found.fget, "__module__", "")).split(".")[0] not in _SAFE:
+                raise AttributeError(node.attr)
+        elif hasattr(type(found), "__get__") and not isinstance(found, (
+            types.FunctionType, types.MethodType, classmethod, staticmethod,
+            types.BuiltinFunctionType, types.WrapperDescriptorType,
+            types.MethodDescriptorType, types.MemberDescriptorType, types.GetSetDescriptorType,
+        )):
+            mod = str(getattr(getattr(found, "func", found), "__module__", "")).split(".")[0]
+            if mod not in _SAFE:
+                raise AttributeError(node.attr)
         return getattr(obj, node.attr)
     if isinstance(node, ast.Subscript):
         obj = _resolve(node.value, ns)
-        if isinstance(obj, (pd.DataFrame, pd.Series, dict, list, tuple)):
+        if type(obj) in (pd.DataFrame, pd.Series, dict, list, tuple):
             return obj[ast.literal_eval(node.slice)]
     raise ValueError("not a simple chain")
 

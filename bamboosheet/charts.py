@@ -8,9 +8,11 @@ from dataclasses import dataclass
 import numpy as np
 import pandas as pd
 
+import io
 import keyword
 import re
 import textwrap
+import tokenize
 
 from .codegen import Generated, OpError, lit
 from . import rowaxis
@@ -234,7 +236,7 @@ def panel_figure(chart: "Chart", params: dict, frames: dict[str, pd.DataFrame]) 
     sharex = c.share in ("both", "x") and not categories_x
     sharey = c.share in ("both", "y") and not categories_y
     if c.panel_by is not None:
-        key, text = c.key(c.panel_by), c.ckind(c.panel_by) == "text"
+        key, text = c.key(c.panel_by), c.ckind(c.panel_by) == "text" and not isinstance(c.series(c.panel_by).dtype, pd.CategoricalDtype)
         blank = bool(c.series(c.panel_by).isna().any())
         source = f"{first}.fillna({{{key}: \"(blank)\"}})" if blank and text else first
         drop = ", dropna=False" if blank and not text else ""
@@ -243,6 +245,10 @@ def panel_figure(chart: "Chart", params: dict, frames: dict[str, pd.DataFrame]) 
         shown = '"(blank)" if pd.isna(title) else title' if blank and not text else "title"
     else:
         every = list(c.ys)
+        if c.agg != "count":
+            for i in every:
+                if c.ckind(i) != "bool":
+                    c.need_numbers(i)
         head = f"for ax, column in zip(axes.flat, {c.keys(every)}):"
         c.ys, c.var = [every[0]], {every[0]: "column"}
         shown = "column"
@@ -404,10 +410,11 @@ def collisions(code: str, frames: dict[str, pd.DataFrame], holder: dict | None =
     before = matplotlib.get_backend()
     if before.lower() != "agg":
         plt.switch_backend("agg")
+    before_nums = set(plt.get_fignums())
     fig = None
     try:
         ns = {"pd": pd, "np": np, "plt": plt, **frames}
-        with warnings.catch_warnings():
+        with warnings.catch_warnings(), plt.rc_context():
             warnings.simplefilter("ignore")
             exec(code, ns)  # noqa: S102
             fig = next(v for v in ns.values() if isinstance(v, matplotlib.figure.Figure))  # a sheet may be called "fig"
@@ -418,6 +425,8 @@ def collisions(code: str, frames: dict[str, pd.DataFrame], holder: dict | None =
     except Exception:
         return None
     finally:
+        for num in set(plt.get_fignums()) - before_nums:
+            plt.close(num)
         if fig is not None:
             plt.close(fig)
         if before.lower() != "agg":
@@ -547,6 +556,13 @@ def assign_code(sheet: str, parts: list[tuple[object, str]]) -> str:
     if all(isinstance(k, str) and k.isidentifier() and not keyword.iskeyword(k) for k, _ in parts):
         return wrap(f"{sheet}.assign(", [f"{k}={v}" for k, v in parts], ")")
     return wrap(f"{sheet}.assign(**{{", [f"{lit(k)}: {v}" for k, v in parts], "})")
+
+
+def assign_lines(target: str, sheet: str, parts: list[tuple[object, str]]) -> list[str]:
+    """Statements assigning `target` as a copy of `sheet` with columns replaced (handles non-string column labels)."""
+    if all(isinstance(k, str) for k, _ in parts):
+        return [f"{target} = {assign_code(sheet, parts)}"]
+    return [f"{target} = {sheet}.copy()", *(f"{target}[{lit(k)}] = {v}" for k, v in parts)]
 
 
 def upper(text: str) -> str:
@@ -1187,7 +1203,7 @@ class Chart:
             parts = [(self.df.columns[i], text) for i, text in fixes.items()]
             base = self.src  # the sheet, or its rows without the totals
             self.src = "clean" if any("np.inf" in t for _, t in parts) else "numbers"
-            self.prelude = [*self.prelude, f"{self.src} = {assign_code(base, parts)}"]
+            self.prelude = [*self.prelude, *assign_lines(self.src, base, parts)]
         self.check_rows()
 
     def find_totals(self) -> None:
@@ -1221,7 +1237,8 @@ class Chart:
             keep = ~self.series(self.x).isin(names)
             if not keep.any():
                 raise OpError("Every row is a total, so there is nothing left to draw. Untick \"Leave out a row or column that is a total\".")
-            test = f"{self.s}[{key}] != {lit(names[0])}" if len(names) == 1 else f"~{self.s}[{key}].isin({lit(names)})"
+            has_na = bool(self.series(self.x).isna().any())
+            test = f"{self.s}[{key}] != {lit(names[0])}" if len(names) == 1 and not has_na else f"~{self.s}[{key}].isin({lit(names)})"
             self.df = self.df[keep.to_numpy()]
             self.prelude = [*self.prelude, f"rows = {self.s}[{test}]"]
             self.src = "rows"
@@ -1273,6 +1290,8 @@ class Chart:
             if self.group is not None:
                 raise OpError(f'A pie chart cannot be split by "{self.name(self.group)}". Remove the split, or use a bar chart.')
             for i in self.ys:
+                if self.agg != "count":
+                    self.need_numbers(i)
                 values = self.series(i)
                 if self.agg != "count" and values.min() < 0:
                     raise OpError(f'A pie chart cannot show negative values, and "{self.name(i)}" has some. Try a bar chart instead.')
@@ -1883,7 +1902,7 @@ def check_errors(c: Chart) -> None:
     }.get(e, f"error bars: {ERROR_TEXT.get(e, '')}")
 
 
-def tabulate(c: Chart) -> Table:
+def tabulate(c: Chart, allow_short_dates: bool = True) -> Table:
     s, x, ys, g, agg = c.src, c.x, c.ys, c.group, c.agg
     if g is not None and x is None:
         raise OpError("Choose a column for the x axis to go with the group.")
@@ -1989,7 +2008,8 @@ def tabulate(c: Chart) -> Table:
     gaps = missing_periods(c) if categories and c.kind != "pie" and c.top is None and c.sort is None and c.errors != "column" else 0
     if gaps:  # months without rows keep their place on the axis
         freq = {"month": "M", "quarter": "Q"}[c.x_by]
-        lines.append(f'data = data.reindex(pd.period_range(data.index[0], data.index[-1], freq="{freq}").astype(str))')
+        reindex = f'data = data.reindex(pd.period_range(data.index[0], data.index[-1], freq="{freq}").astype(str))'
+        lines.append(f"if len(data): {reindex}" if c.panel else reindex)
         bars += gaps
     ordered = False
     if not c.many():
@@ -2028,7 +2048,7 @@ def tabulate(c: Chart) -> Table:
     if dates and categories:
         short, full = date_format(c.xseries())
         quarter = '.to_period("Q")' if "%q" in full else ""
-        if short_dates(c) and short != full:  # the year only where it changes: Jan 2024, Feb, Mar ... Jan 2025
+        if allow_short_dates and short_dates(c) and short != full:  # the year only where it changes: Jan 2024, Feb, Mar ... Jan 2025
             lines += ["years = data.index.year",
                       f'data.index = np.where(years != np.r_[0, years[:-1]], data.index.strftime("{full}"), data.index.strftime("{short}"))']
         else:
@@ -2246,7 +2266,7 @@ def bar_points(c: Chart, t: Table, horizontal: bool, stacked: bool) -> list[str]
     drawn = sum(int(np.minimum(z, POINTS_PER_GROUP).sum()) for z in sizes)
     sample = f".sample(frac=1, random_state=0).groupby({x}).head({POINTS_PER_GROUP})" if drawn < seen else ""
     lookup = "{name: i for i, name in enumerate(data.index)}"
-    where = f"rows[{x}]{t.labels}.map({lookup})"
+    where = f"pts[{x}]{t.labels}.map({lookup})"
     spread, out = 0.25, ["rng = np.random.default_rng(0)"]
 
     def scatter(at: str, values: str) -> str:
@@ -2254,17 +2274,17 @@ def bar_points(c: Chart, t: Table, horizontal: bool, stacked: bool) -> list[str]
 
     if c.group is None and len(c.ys) == 1:
         y = c.key(c.ys[0])
-        out += [f"rows = {src}.dropna(subset=[{x}, {y}]){sample}", f"at = {where}",
-                scatter(f"at + rng.uniform(-{spread}, {spread}, len(rows))", f"rows[{y}]")]
+        out += [f"pts = {src}.dropna(subset=[{x}, {y}]){sample}", f"at = {where}",
+                scatter(f"at + rng.uniform(-{spread}, {spread}, len(pts))", f"pts[{y}]")]
     else:
         if c.group is None:
             count, y, group = len(c.ys), "y", None
-            out += [f"for j, y in enumerate({c.keys(c.ys)}):", f"    rows = {src}.dropna(subset=[{x}, y]){sample}"]
+            out += [f"for j, y in enumerate({c.keys(c.ys)}):", f"    pts = {src}.dropna(subset=[{x}, y]){sample}"]
         else:
             count, y, group = c.distinct(c.group), c.key(c.ys[0]), c.key(c.group)
-            out += ["for j, group in enumerate(data.columns):", f"    rows = {src}[{src}[{group}] == group].dropna(subset=[{x}, {y}]){sample}"]
+            out += ["for j, group in enumerate(data.columns):", f"    pts = {src}[{src}[{group}] == group].dropna(subset=[{x}, {y}]){sample}"]
         out += [f"    at = {where} + (j - {(count - 1) / 2:g}) * 0.8 / {count}",
-                "    " + scatter(f"at + rng.uniform(-{spread / count:.3g}, {spread / count:.3g}, len(rows))", f"rows[{y}]")]
+                "    " + scatter(f"at + rng.uniform(-{spread / count:.3g}, {spread / count:.3g}, len(pts))", f"pts[{y}]")]
     c.more.append(f"The dots are the {seen:,} values behind the bars" + (f": a random sample of {drawn:,}, at most {POINTS_PER_GROUP:,} for each bar." if sample else "."))
     return out
 
@@ -2332,10 +2352,37 @@ def rotation_lines(c: Chart, auto: bool = False) -> list[str]:
     return [TILT] if auto else []
 
 
+def _table_ns(c: Chart) -> dict:
+    """Namespace for running a table's lines in-process (binds panel prelude names too)."""
+    ns = {"pd": pd, "np": np, c.src: c.df}
+    if c.panel:
+        ns[c.whole_src] = c.df
+        if c.panel_by is None and c.ys:
+            ns["column"] = c.df.columns[c.ys[0]]
+        for ln in c.prelude:
+            if ln.startswith(("order = ", "groups = ")):
+                exec(ln, ns)  # noqa: S102
+    return ns
+
+
+def _rename_ident(line: str, old: str, new: str) -> str:
+    """Replace Python identifier `old` with `new` without touching string literals or comments."""
+    out: list[str] = []
+    pos = 0
+    for tok in tokenize.generate_tokens(io.StringIO(line).readline):
+        if tok.type == tokenize.NAME and tok.string == old:
+            start, end = tok.start[1], tok.end[1]
+            out.append(line[pos:start])
+            out.append(new)
+            pos = end
+    out.append(line[pos:])
+    return "".join(out)
+
+
 def mixed_signs(c: Chart, t: Table) -> bool:
     """Does a column of the table hold numbers above and below 0? Found by running its lines once; False when that fails."""
     try:
-        ns = {"pd": pd, "np": np, c.src: c.df}
+        ns = _table_ns(c)
         exec("\n".join(l for l in t.lines if not l.startswith(("err", "lo", "hi"))), ns)  # noqa: S102
         values = np.asarray(pd.DataFrame(ns["data"]), dtype="float64")
         return bool(((values > 0).any(axis=0) & (values < 0).any(axis=0)).any())
@@ -2346,7 +2393,7 @@ def mixed_signs(c: Chart, t: Table) -> bool:
 def drawn_extent(c: Chart, t: Table, stacked: bool, from_zero: bool) -> tuple[float, float] | None:
     """(lowest, highest) of the numbers the table draws, found by running its lines once. None when that fails."""
     try:
-        ns = {"pd": pd, "np": np, c.src: c.df}
+        ns = _table_ns(c)
         exec("\n".join(l for l in t.lines if not l.startswith(("err", "lo", "hi"))), ns)  # noqa: S102
         data = ns["data"]
         if stacked:
@@ -2379,7 +2426,7 @@ def y2_colors(c: Chart, used: int) -> str:
 def y2_values(c: Chart, lines: list[str], frame: str) -> np.ndarray:
     """The numbers drawn on the right axis (found by running the lines that make them), or the raw numbers of the columns."""
     try:
-        ns = {"pd": pd, "np": np, c.src: c.df}
+        ns = _table_ns(c)
         exec("\n".join(lines), ns)  # noqa: S102
         return np.asarray(ns[frame], dtype="float64").reshape(-1)
     except Exception:
@@ -2413,21 +2460,28 @@ def y2_scale(c: Chart, values: np.ndarray) -> list[str]:
     return out
 
 
-def second_axis(c: Chart, t: Table, k: str, used: int) -> list[str]:
-    """Bar and line charts: the columns of `y2` summarised in the same way as the first ones, drawn against a twin axis on the right
-    (as a line over bars, or as lines)."""
+def second_axis_prep(c: Chart, k: str) -> tuple[list[str], Table]:
+    """Compute and align `data2` before category labels on `data.index` are wrapped."""
+    allow_short = short_dates(c)
     saved = (c.ys, c.top, c.sort, c.errors, c.agg)
     c.ys, c.top, c.sort, c.errors, c.agg = c.y2, None, None, None, c.agg_y2
     try:
-        t2 = tabulate(c)
+        t2 = tabulate(c, allow_short_dates=allow_short)
     finally:
         c.ys, c.top, c.sort, c.errors, c.agg = saved
-    prep = [re.sub(r"\bdata\b", "data2", ln) for ln in t2.lines]
+    prep = [_rename_ident(ln, "data", "data2") for ln in t2.lines]
     if k == "bar":  # the categories of the bars, in their order
         prep.append("data2 = data2.reindex(data.index)")
     prep.append('data2 = data2.add_suffix(" (right)")' if t2.frame else 'data2.name = f"{data2.name} (right)"')
+    return prep, t2
+
+
+def second_axis(c: Chart, t: Table, k: str, used: int, prebuilt: tuple[list[str], Table] | None = None) -> list[str]:
+    """Bar and line charts: the columns of `y2` summarised in the same way as the first ones, drawn against a twin axis on the right
+    (as a line over bars, or as lines)."""
+    prep, t2 = prebuilt if prebuilt is not None else second_axis_prep(c, k)
     color = y2_colors(c, used)
-    lines = prep + ["ax2 = ax.twinx()"]
+    lines = ([] if prebuilt is not None else prep) + ["ax2 = ax.twinx()"]
     marker = c.marker if c.marker is not None else (c.distinct(c.x) <= 40 or c.errors is not None)
     style = ", marker=" + lit("o") + ", markersize=4" if marker else ""
     width = f", linewidth={c.line_width:g}" if c.line_width else ""
@@ -2549,9 +2603,13 @@ def category_chart(c: Chart) -> list[str]:
         lines += bar_points(c, t, k == "barh", stacked)
     lines += tidy_legend(c, t) if n > 1 and not many and c.show_legend else []
     lines += renamed(c, t) if not many else []
+    prebuilt_y2 = None
     if many:  # thousands of lines: one call, thin and see-through so that the crowd shows its shape
         lines.append(f"ax.plot(data.index, data, color={color}, linewidth={c.line_width or 0.5:g}, alpha={c.alpha or 0.4:g})")
     else:
+        if c.y2 and k == "bar":  # align data2 to data.index before wrapping inserts newlines into data.index
+            prebuilt_y2 = second_axis_prep(c, k)
+            lines += prebuilt_y2[0]
         if k in ("bar", "barh") and not many and not c.panel:
             wrap_category_names(c, lines, k == "barh", t.bars)
         if diverging:
@@ -2559,7 +2617,7 @@ def category_chart(c: Chart) -> list[str]:
         else:
             lines.append(f"data.plot.{k}({', '.join(args)})")
     if c.y2:
-        lines += second_axis(c, t, k, n)
+        lines += second_axis(c, t, k, n, prebuilt=prebuilt_y2)
     if t.err and k == "line" and not c.labels:
         lines += x_room(c) + ["ax.margins(y=0.1)"]
     if c.labels and k in ("bar", "barh", "line"):
@@ -2703,9 +2761,10 @@ def time_chart(c: Chart) -> list[str]:
     alpha = f", alpha={c.alpha or 0.4:g}" if many else (f", alpha={c.alpha:g}" if c.alpha is not None else "")
     style = f", linestyle={lit(c.line_style)}" if c.line_style and k == "line" else ""
     if many:
-        draw = {"scatter": "scatter", "line": "plot", "area": "plot"}[k]
-        extra = ", s=4" if k == "scatter" else f", linewidth={width:g}"
-        lines.append(f"ax.{draw}({when_name}, data, color={c.colors(1)}{extra}{alpha})")
+        if k == "scatter":
+            lines.append(f'ax.plot({when_name}, data, linestyle="none", marker="o", markersize=2, color={c.colors(1)}{alpha})')
+        else:
+            lines.append(f"ax.plot({when_name}, data, color={c.colors(1)}, linewidth={width:g}{alpha})")
     else:
         keys = [c.key(i) for i in ys]
         dots = ", s=10" if len(when_ok) > 2000 else ""
@@ -3000,13 +3059,15 @@ def color_norm(c: Chart, finite: np.ndarray, z: str, pcts: tuple[int, int]) -> t
         bad = int((finite <= 0).sum())
         if bad:
             c.more.append(f"{bad:,} value{'s' if bad != 1 else ''} of 0 or below cannot be shown on a logarithmic colour scale (left blank).")
-        return ([f"low, high = np.nanpercentile({z}[{z} > 0], {list(pcts)})"],
+        return ([f"low, high = np.nanpercentile({z}[{z} > 0], {list(pcts)})",
+                 "if low == high: low, high = low / 2, high * 2"],
                 'norm=plt.matplotlib.colors.LogNorm(vmin=low, vmax=high), cmap="viridis"')
     thresh = c.threshold(finite)
     lines = [f"low, high = np.nanpercentile({z}, {list(pcts)})"]
     if both:
-        lines.append("limit = max(abs(low), abs(high))")
+        lines.append("limit = max(abs(low), abs(high)) or 1.0")
         return lines, f'norm=plt.matplotlib.colors.SymLogNorm(linthresh={thresh:g}, vmin=-limit, vmax=limit), cmap="RdBu_r"'
+    lines.append("if low == high: low, high = low - 1, high + 1")
     return lines, f'norm=plt.matplotlib.colors.SymLogNorm(linthresh={thresh:g}, vmin=low, vmax=high), cmap="viridis"'
 
 
@@ -3015,7 +3076,7 @@ def table_numbers(c: Chart, t: "Table") -> np.ndarray | None:
     if c.many() or (len(c.df) > 200_000 and all(v == "linear" for v in c.scale.values())):
         return None
     try:
-        ns = {"pd": pd, "np": np, c.src: c.df}
+        ns = _table_ns(c)
         exec("\n".join(l for l in t.lines if not l.startswith(("err", "lo", "hi"))), ns)  # noqa: S102
         return np.asarray(ns["data"], dtype="float64").ravel()
     except Exception:
@@ -3076,6 +3137,7 @@ def profile(c: Chart) -> list[str]:
         lines += thinned(c, across, "profile.shape[-1]")
     else:
         lines.append(f'ax.set_xticks(range(profile.shape[-1]), {across}, rotation=45, ha="right")')
+    c.numbers = {"y": np.concatenate([nums(c.series(i))[rows] for i in ys])}
     lines += c.finish("column", "value", grid="y", big=c.magnitude(ys), ref="profile", scalable=("y",))
     return lines
 
@@ -3324,11 +3386,12 @@ def diverging_bars(c: Chart, color: str, percent: bool) -> list[str]:
     shown = '"{abs(v):.0f}%"' if percent else '"{abs(v):,.0f}"'
     return [
         "half = len(data.columns) // 2",
-        "left = data.iloc[:, :half].sum(axis=1) + (data.iloc[:, half] / 2 if len(data.columns) % 2 else 0)",
+        "left = data.iloc[:, :half].sum(axis=1) + (data.iloc[:, half].fillna(0) / 2 if len(data.columns) % 2 else 0)",
         "start = -left",
         f"for name, color in zip(data, {colors}):",
-        "    ax.barh(data.index, data[name], left=start, color=color, height=0.8, label=name)",
-        "    start = start + data[name]",
+        "    vals = data[name].fillna(0)",
+        "    ax.barh(data.index, vals, left=start, color=color, height=0.8, label=name)",
+        "    start = start + vals",
         'ax.axvline(0, color="0.3", linewidth=0.8)',
         f"ax.xaxis.set_major_formatter(lambda v, pos: f{shown})",
     ]
@@ -3471,8 +3534,10 @@ def scatter(c: Chart) -> list[str]:
     lines += both_axes(legend) if c.y2 else legend
     c.numbers = {"x": nums(c.series(c.x)),
                  "y": np.concatenate([nums(c.series(i)) for i in c.ys])}
+    is_date = c.ckind(c.x) == "date"
     lines += c.finish(c.name(c.x), c.name(c.ys[0]) if len(c.ys) == 1 else None, grid="both",
-                      ref=c.ref(c.ys[0]))
+                      ref=c.ref(c.ys[0]), dates=is_date,
+                      scalable=("y",) if is_date else ("x", "y"))
     lines += rotation_lines(c)
     return lines
 
@@ -3491,7 +3556,7 @@ def point_labels(c: Chart, s: str) -> list[str]:
     c.more.append(f'Each of the {points:,} points is labelled with "{name}"' + (" (the first value column only)." if len(c.ys) > 1 else "."))
     size = f", fontsize={max(c.pt - 2, 6):g}"
     return [f"for name, x, y in zip({s}[{c.key(c.label_col)}].astype(\"string\").fillna(\"\"), {s}[{c.key(c.x)}], {s}[{c.key(y)}]):",
-            "    if x == x and y == y:",
+            "    if pd.notna(x) and pd.notna(y):",
             f'        ax.annotate(name, (x, y), xytext=(4, 4), textcoords="offset points"{size})']
 
 
@@ -3574,37 +3639,41 @@ def trend_line(c: Chart) -> list[str]:
             keep = [keep]
         style = f'color={color}, linestyle="--"'
         if lx and ly:
-            return keep + [
+            body = [
                 f"slope, intercept = np.polyfit(np.log(fit[{x}]), np.log(fit[{y}]), 1)",
                 f"r2 = np.corrcoef(np.log(fit[{x}]), np.log(fit[{y}]))[0, 1] ** 2",
                 MINUS,
                 f"xs = np.geomspace(fit[{x}].min(), fit[{x}].max(), 50)",
                 f'ax.plot(xs, np.exp(intercept) * xs**slope, {style}, label=f"y = {{np.exp(intercept):.3g}} x^{{slope_text}} (R² of the logged values = {{r2 if r2 < 0.99 else np.floor(r2 * 1000) / 1000:.3g}})")',
             ]
-        if ly:
-            return keep + [
+        elif ly:
+            body = [
                 f"slope, intercept = np.polyfit(fit[{x}], np.log(fit[{y}]), 1)",
                 f"r2 = np.corrcoef(fit[{x}], np.log(fit[{y}]))[0, 1] ** 2",
                 MINUS,
                 f"xs = np.linspace(fit[{x}].min(), fit[{x}].max(), 50)",
                 f'ax.plot(xs, np.exp(intercept + slope * xs), {style}, label=f"y = {{np.exp(intercept):.3g}} e^({{slope_text}}x) (R² of the logged values = {{r2 if r2 < 0.99 else np.floor(r2 * 1000) / 1000:.3g}})")',
             ]
-        if lx:
-            return keep + [
+        elif lx:
+            body = [
                 f"slope, intercept = np.polyfit(np.log(fit[{x}]), fit[{y}], 1)",
                 f"r2 = np.corrcoef(np.log(fit[{x}]), fit[{y}])[0, 1] ** 2",
                 f"xs = np.geomspace(fit[{x}].min(), fit[{x}].max(), 50)",
                 'sign = "+" if slope >= 0 else "−"',
                 f'ax.plot(xs, intercept + slope * np.log(xs), {style}, label=f"y = {{intercept:.3g}} {{sign}} {{abs(slope):.3g}} ln x (R² of the logged values = {{r2 if r2 < 0.99 else np.floor(r2 * 1000) / 1000:.3g}})")',
             ]
-        return keep + [
-            f"slope, intercept = np.polyfit(fit[{x}], fit[{y}], 1)",
-            f"r2 = fit[{x}].corr(fit[{y}]) ** 2",
-            MINUS,
-            f"xs = np.array([fit[{x}].min(), fit[{x}].max()])",
-            'sign = "+" if intercept >= 0 else "−"',
-            f'ax.plot(xs, slope * xs + intercept, {style}, label=f"y = {{slope_text}}x {{sign}} {{abs(intercept):.3g}} (R² = {{r2 if r2 < 0.99 else np.floor(r2 * 1000) / 1000:.3g}})")',
-        ]
+        else:
+            body = [
+                f"slope, intercept = np.polyfit(fit[{x}], fit[{y}], 1)",
+                f"r2 = fit[{x}].corr(fit[{y}]) ** 2",
+                MINUS,
+                f"xs = np.array([fit[{x}].min(), fit[{x}].max()])",
+                'sign = "+" if intercept >= 0 else "−"',
+                f'ax.plot(xs, slope * xs + intercept, {style}, label=f"y = {{slope_text}}x {{sign}} {{abs(intercept):.3g}} (R² = {{r2 if r2 < 0.99 else np.floor(r2 * 1000) / 1000:.3g}})")',
+            ]
+        if c.panel:
+            return keep + [f"if len(fit) >= 2 and fit[{x}].nunique() >= 2:", *("    " + ln for ln in body)]
+        return keep + body
 
     if len(ys) == 1:
         return fit(c.key(ys[0]), xkey, lit("gray"))
@@ -3640,7 +3709,10 @@ def hist(c: Chart) -> list[str]:
         if not (c.numbers["x"] > 0).any():
             raise OpError("None of the values is above 0, so a logarithmic scale cannot show them. Try the symmetric log scale (symlog), which handles zero and negative values.")
         every = f"{s}[{c.key(ys[0])}]" if c.group is not None else f"pd.concat([{s}[y] for y in {c.keys(ys)}])" if len(ys) > 1 else c.ref(ys[0])
-        lines += [f"values = {every}.dropna()", f"edges = np.geomspace(values[values > 0].min(), values.max(), {(c.bins or 10) + 1})"]
+        lines += [f"values = {every}.dropna()",
+                  "lo, hi = values[values > 0].min(), values.max()",
+                  "if lo == hi: lo, hi = lo / 2, hi * 2",
+                  f"edges = np.geomspace(lo, hi, {(c.bins or 10) + 1})"]
         bins = "bins=edges, "
     if c.group is not None:
         by, n, colors = fold_groups(c, c.group, lines)
@@ -3821,6 +3893,9 @@ def value_matrix(c: Chart) -> list[str]:
             c.more.append(f"The colours run from {shown_low:.3g} to {shown_high:.3g} (1st to 99th percentile of the values); "
                           f"values beyond (lowest {lo:.3g}, highest {hi:.3g}) have the end colour.")
             cut = ', extend="both"'
+    seen_finite = seen[np.isfinite(seen)]
+    if not seen_finite.size:
+        seen_finite = arr[np.isfinite(arr)]
     del arr
     code = c.columns_code(ids)
     clean = ".replace([np.inf, -np.inf], np.nan)" if c.block_inf else ""
@@ -3829,7 +3904,7 @@ def value_matrix(c: Chart) -> list[str]:
     sample = f".iloc[::{a_}, ::{b_}]" if cells > 4_000_000 else ""
     lines = [f"matrix = {code}{c.floats(ids)}{clean}"]
     if c.scale_color != "linear":
-        more, args = color_norm(c, seen[np.isfinite(seen)], "matrix", (1, 99))
+        more, args = color_norm(c, seen_finite, "matrix", (1, 99))
         lines += more + [f'im = ax.imshow(matrix, aspect="auto", {args})']
     elif fixed:
         lines.append('im = ax.imshow(matrix, aspect="auto", cmap="RdBu_r", vmin=-1, vmax=1)')
@@ -3847,7 +3922,7 @@ def value_matrix(c: Chart) -> list[str]:
         longest = max((c.text_width(str(c.df.columns[i])) for i in ids), default=0)
         if 0.7 * longest > 0.25 * c.height and col_w >= 0.45:  # long names under few columns: broken into lines, upright, instead of a slanted stripe that eats the picture
             chars = max(int(col_w * 72 / (0.62 * c.pt)), 6)
-            lines.append(f"ax.set_xticks(range(matrix.shape[1]), matrix.columns.str.wrap({chars}))")
+            lines.append(f"ax.set_xticks(range(matrix.shape[1]), matrix.columns.astype(str).str.wrap({chars}))")
         elif 0.7 * longest > 0.25 * c.height:  # no room beside each other: smaller, and as upright as the plot allows
             lines.append('ax.set_xticks(range(matrix.shape[1]), matrix.columns, rotation=90)')
         else:
@@ -3872,7 +3947,7 @@ def value_matrix(c: Chart) -> list[str]:
         written = fit >= 4
         lines += (["for (i, j), v in np.ndenumerate(matrix.to_numpy()):",
                   "    if v == v:",
-                  "        r, g, b, _ = im.cmap(im.norm(v))",
+                  "        r, g, b = np.asarray(im.cmap(im.norm(v))).reshape(-1)[:3]",
                   f'        ax.text(j, i, f"{{v:,.3g}}", ha="center", va="center", color="white" if 0.299 * r + 0.587 * g + 0.114 * b < 0.5 else "black"{size})'] if written else [])
         if not written:
             c.more.append("The numbers are not written in the cells: they would be too small to read.")
@@ -3928,7 +4003,7 @@ def heatmap(c: Chart) -> list[str]:
         if turn == 90:
             lines[2] = 'ax.set_xticks(range(len(corr)), corr.columns, rotation=90)'
         if wrap and any(a != b for a, b in zip(names, wrapped)):
-            lines[3] = f"ax.set_yticks(range(len(corr)), corr.columns.str.wrap(12))"
+            lines[3] = f"ax.set_yticks(range(len(corr)), corr.columns.astype(str).str.wrap(12))"
         if size != c.pt:
             c.late.append(f"ax.tick_params(labelsize={size})")
         if sx > 1 or sy > 1:

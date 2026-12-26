@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import contextlib
 import datetime
+import re
 import threading
 import zipfile
 
@@ -26,9 +27,9 @@ from . import xlsxfast
 CHUNK = 20_000  # rows made into text at a time, at most
 CELLS = 400_000  # cells made into text at a time: a wide frame takes fewer rows per block
 _ILLEGAL = None
-_SURROGATE = None
+_SURROGATE = re.compile("[\ud800-\udfff]")
 _ok: bool | None = None
-_lock = threading.Lock()
+_lock = threading.RLock()
 _MAX_TEXT = 32_767  # what a cell holds; pandas cuts longer text and warns, so those frames are left to it
 _NA = (type(None), type(pd.NA), type(pd.NaT))
 _EPOCH_DAYS = 25_569  # days from 1899-12-30 (Excel's day 0) to 1970-01-01
@@ -96,17 +97,19 @@ def _head(name, text_formulas: bool):
 
 def _check_text(v: str, text_formulas: bool):
     """Text that openpyxl treats as more than text (an error value, a formula) or refuses (control characters) is left to it."""
-    global _ILLEGAL, _SURROGATE
+    global _ILLEGAL
     if _ILLEGAL is None:
-        from openpyxl.cell.cell import ILLEGAL_CHARACTERS_RE
-        import re
-        _ILLEGAL, _SURROGATE = ILLEGAL_CHARACTERS_RE, re.compile("[\ud800-\udfff]")
+        with _lock:
+            if _ILLEGAL is None:
+                from openpyxl.cell.cell import ILLEGAL_CHARACTERS_RE
+                _ILLEGAL = ILLEGAL_CHARACTERS_RE
     if v in xlsxfast._ERRORS or len(v) > _MAX_TEXT or _ILLEGAL.search(v) or _SURROGATE.search(v) or (len(v) > 1 and v[0] == "=" and not text_formulas):
         raise Fallback
 
 
 def _plan(df: pd.DataFrame, index: bool, text_formulas: bool) -> list[_Col]:
-    if not len(df) or not df.shape[1] or isinstance(df.columns, pd.MultiIndex) or df.index.nlevels != 1:
+    if not len(df) or not df.shape[1] or isinstance(df.columns, pd.MultiIndex) or df.index.nlevels != 1 \
+            or len(df) + 1 > 1_048_576 or df.shape[1] + int(index) > 16_384:
         raise Fallback
     cols = []
     if index:

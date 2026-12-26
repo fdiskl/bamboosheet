@@ -37,14 +37,14 @@ def show(df=None, *, name=None, block=True, port=0, open_browser=True, **frames)
     from .server import make_server
     from .session import Session
 
-    given = {}
+    given = []
     if df is not None:
-        given[name or _caller_name(df) or "df"] = df
-    given.update(frames)
+        given.append((name or _caller_name(df) or "df", df))
+    given.extend(frames.items())
     if not given:
         raise ValueError("Pass at least one DataFrame, e.g. bamboosheet.show(df).")
     session, used = Session(), []
-    for key, value in given.items():
+    for key, value in given:
         if isinstance(value, pd.Series):
             value = value.to_frame()
         if not isinstance(value, pd.DataFrame):

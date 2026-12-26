@@ -180,7 +180,10 @@ def _generic(a, kind: str, slow: bool) -> dict:
     s = pd.Series(a)
     out = {"blanks": int(s.isna().sum())}
     if kind == "date":
-        out["min"], out["max"] = _stamp(s.min()), _stamp(s.max())
+        try:
+            out["min"], out["max"] = _stamp(s.min()), _stamp(s.max())
+        except (TypeError, ValueError):
+            pass
     if slow:
         try:
             out["distinct"] = int(s.nunique())
@@ -195,7 +198,7 @@ def _generic(a, kind: str, slow: bool) -> dict:
 
 
 def _stamp(v):
-    return None if v is None or v is pd.NaT or v != v else grid.stamp(v)
+    return None if v is None or v is pd.NA or v is pd.NaT or v != v else grid.stamp(v)
 
 
 def _token(a):
@@ -257,13 +260,13 @@ class Frame:
     def _take(self, j: int, facts: dict, slow: bool):
         with self.mutex:
             self.facts[j] = {**(self.facts[j] or {}), **facts}
-            self.fast[j] = True
-            self.slow[j] = self.slow[j] or slow
             for s in STATS:
                 v = facts.get(s)
                 if v is None:
                     continue
                 self.keys[s][j] = self._sortable(v)
+            self.fast[j] = True
+            self.slow[j] = self.slow[j] or slow
 
     @staticmethod
     def _sortable(v) -> float:
@@ -297,7 +300,11 @@ class Frame:
                 for r, (j, _) in enumerate(part):
                     self._store(j, _pairs(stats, r, (*FAST, *(SLOW if slow else ()))), slow)
         for j, _ in rest:
-            self._store(j, _generic(self.arrays[j], self.types[j], slow), slow)
+            try:
+                facts = _generic(self.arrays[j], self.types[j], slow)
+            except Exception:
+                facts = {}
+            self._store(j, facts, slow)
 
     def _store(self, j: int, facts: dict, slow: bool):
         with self.mutex:
@@ -328,7 +335,8 @@ class Frame:
     def complete(self, stat: str | None) -> bool:
         if stat in (None, "c", "name", "type"):
             return True
-        return bool(self.slow.all() if stat in SLOW else self.fast.all())
+        with self.mutex:
+            return bool(self.slow.all() if stat in SLOW else self.fast.all())
 
     # -- the table
 
@@ -345,7 +353,8 @@ class Frame:
             rank[key] = np.arange(self.n)
             k = rank[among]
             return among[np.argsort(-k if desc else k, kind="stable")]
-        k = self.keys[sort][among]
+        with self.mutex:
+            k = self.keys[sort][among].copy()
         k = np.where(np.isnan(k), np.nan, -k if desc else k)
         return among[np.lexsort((among, k))]  # blank last either way, ties in the order of the sheet
 
@@ -484,9 +493,12 @@ def _pairs_above(x: np.ndarray, limit: float, filled: np.ndarray) -> list:
     z2 = z * z
     found = []
     with np.errstate(all="ignore"):
+        sd = np.sqrt(z2.sum(0))
         if full:
-            sd = np.sqrt(z2.sum(0))
             z = z / np.where(sd > 0, sd, np.nan)
+        else:
+            z = np.where(sd > 0, z / sd, 0.0)
+            z2 = z * z
         for i0 in range(0, k, BLOCK):
             i1 = min(i0 + BLOCK, k)
             if full:
@@ -495,9 +507,10 @@ def _pairs_above(x: np.ndarray, limit: float, filled: np.ndarray) -> list:
                 zi, mi, zj, mj = z[:, i0:i1], m[:, i0:i1], z[:, i0:], m[:, i0:]
                 cnt = mi.T @ mj
                 sx, sy = zi.T @ mj, mi.T @ zj
-                vx, vy = z2[:, i0:i1].T @ mj - sx * sx / cnt, mi.T @ z2[:, i0:] - sy * sy / cnt
+                s2x, s2y = z2[:, i0:i1].T @ mj, mi.T @ z2[:, i0:]
+                vx, vy = s2x - sx * sx / cnt, s2y - sy * sy / cnt
                 r = (zi.T @ zj - sx * sy / cnt) / np.sqrt(vx * vy)
-                r = np.where((vx > 1e-12) & (vy > 1e-12), r, np.nan)
+                r = np.where((vx > 1e-12 * np.maximum(s2x, 1e-30)) & (vy > 1e-12 * np.maximum(s2y, 1e-30)), r, np.nan)
             low = np.minimum(filled[i0:i1, None], filled[None, i0:])
             hit = (np.abs(r) >= limit - 1e-12) & (cnt >= np.maximum(MIN_PAIR_ROWS, 0.5 * low))
             hit &= np.arange(i0, k)[None, :] > np.arange(i0, i1)[:, None]  # each pair once

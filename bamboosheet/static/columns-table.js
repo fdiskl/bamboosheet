@@ -195,7 +195,8 @@ export function openColumnsTable({ goTo, chart, rule }) {
     reset(); cur = 0; scroller.scrollTop = 0; paintSort(); size(); paintRows(); paintCount();
   }
 
-  find.addEventListener('input', debounce(() => { search = find.value.trim(); requery(); }, 200));
+  const onFind = debounce(() => { search = find.value.trim(); requery(); }, 200);
+  find.addEventListener('input', onFind);
   kindSel.addEventListener('change', () => { kind = kindSel.value; requery(); });
   scroller.addEventListener('scroll', () => paintRows(), { passive: true });
   find.addEventListener('keydown', (e) => { if (e.key === 'ArrowDown') { e.preventDefault(); scroller.focus(); } });
@@ -240,5 +241,5 @@ export function openColumnsTable({ goTo, chart, rule }) {
   if (rule) { ruleSel.value = rule; applyRule(rule); }
   find.focus();
   const prev = m.onClose;
-  m.onClose = () => { gen++; for (const t of timers) clearTimeout(t); prev?.(); };
+  m.onClose = () => { gen++; onFind.cancel(); for (const t of timers) clearTimeout(t); prev?.(); };
 }

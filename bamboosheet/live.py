@@ -54,11 +54,18 @@ def extend(reg: dict, step) -> None:
     info = getattr(step, "info", None)
     if info and info.op == "rename_column" and info.fcol:
         reg.pop((info.sheet, info.fcol), None)  # the new key comes with the marker lines of the step
+    if info and info.op == "tidy_names" and info.sheet and info.moved:
+        for old, _ in info.moved:
+            reg.pop((info.sheet, old), None)
+    if info and info.op == "delete_sheet" and info.sheet:
+        for key in [k for k in reg if k[0] == info.sheet]:
+            del reg[key]
     if info and info.op in ("rename_value", "delete_value") and isinstance(info.params, dict):
         for key in [k for k in reg if k[1] == "$" + str(info.params.get("name"))]:
             del reg[key]
     if info and info.made and info.made != info.sheet and info.op in ("rename_sheet", "duplicate_sheet"):
-        moved = {(info.made, label): text for (sh, label), text in reg.items() if sh == info.sheet}
+        moved = {(info.made, label): text for (sh, label), text in reg.items()
+                 if sh == info.sheet and (info.op == "rename_sheet" or not label.startswith("$"))}
         if info.op == "rename_sheet":
             for key in [k for k in reg if k[0] == info.sheet]:
                 del reg[key]
@@ -152,9 +159,9 @@ def rewrite(text: str, owner: str, col: tuple | None = None, sheet: tuple | None
 
 
 def rewrite_value(text: str, old: str, new: str) -> str:
-    """The formula with a value renamed: `$old` and `old` outside quotes and brackets."""
+    """The formula with a value renamed: `$old` outside quotes and brackets."""
     parts = re.split(r'("(?:[^"]|"")*"|\[(?:[^\[\]]|\[[^\[\]]*\]|\]\])*\])', text)
-    return "".join(p if k % 2 else re.sub(rf"(?<![\w.])(\$?){re.escape(old)}(?![\w(])", lambda m: m[1] + new, p) for k, p in enumerate(parts))
+    return "".join(p if k % 2 else re.sub(rf"(?<![\w.])\${re.escape(old)}(?!\w)", "$" + new, p) for k, p in enumerate(parts))
 
 
 def rename_lines(reg: dict, col: tuple | None = None, sheet: tuple | None = None, value: tuple | None = None, cols: list | None = None) -> list:
@@ -406,7 +413,7 @@ def _cyclic(reg: dict) -> set:
     reads = {}
     for (sh, label), text in reg.items():
         outside = re.split(r'("(?:[^"]|"")*"|\[(?:[^\[\]]|\[[^\[\]]*\]|\]\])*\])', text)
-        words = {w for k, p in enumerate(outside) for w in (re.findall(r"\$?[^\W\d]\w*", p) if k % 2 == 0 else [p[1:-1]])}
+        words = {w for k, p in enumerate(outside) for w in (re.findall(r"\$?[^\W\d]\w*", p) if k % 2 == 0 else ([p[1:-1]] if p.startswith("[") else []))}
         reads[(sh, label)] = {k for k in reg if k != (sh, label) and (
             (k[1].startswith("$") and (k[1] in words or k[1][1:] in words)) or (k[0] == sh and not k[1].startswith("$") and k[1] in words))}
         if label.startswith("$") and (label in words or label[1:] in words):
@@ -665,12 +672,12 @@ def order(items: dict) -> list:
     return out
 
 
-def _sheets_reading(reg: dict, sheet: str) -> set:
-    """The sheet and every sheet with a formula that mentions it, directly or through another such sheet."""
-    sheets, grew = {sheet}, True
+def _sheets_reading(reg: dict, sheet: str | None, extra_values=()) -> set:
+    """The sheet and every sheet with a formula that mentions it (or any of `extra_values`), directly or through another sheet."""
+    sheets, extra, grew = ({sheet} if sheet else set()), set(extra_values), True
     while grew:
         grew = False
-        names = {label[1:] for (sh, label) in reg if label.startswith("$") and sh in sheets}  # a formula may use a value of these sheets
+        names = extra | {label[1:] for (sh, label) in reg if label.startswith("$") and sh in sheets}  # a formula may use a value of these sheets
         for (sh, _), text in reg.items():
             if sh not in sheets and any(re.search(rf"\b{re.escape(s)}\b", text) for s in (*sheets, *names)):
                 sheets.add(sh)
@@ -678,11 +685,11 @@ def _sheets_reading(reg: dict, sheet: str) -> set:
     return sheets
 
 
-def alive_map(ns: dict, reg: dict, sheet: str, of=None) -> dict:
+def alive_map(ns: dict, reg: dict, sheet: str | None, of=None, extra_values=()) -> dict:
     """(sheet, label) -> (text, keys read, code) for the live formulas of the sheet and of the sheets that read it.
     `of(sheet)` may answer from a cache instead of evaluating."""
     of = of or (lambda sh: live(ns, reg, sh))
-    out = {(sh, label): v for sh in _sheets_reading(reg, sheet) for label, v in of(sh).items()}
+    out = {(sh, label): v for sh in _sheets_reading(reg, sheet, extra_values) for label, v in of(sh).items()}
     if any(label.startswith("$") for _, label in reg):
         out.update(live_values(ns, reg))
     return _without_circles(out)
@@ -746,22 +753,27 @@ def reflow(sheet0: str, after: dict, alive: dict) -> list:
     return []
 
 
-def recalc(sheet: str, before: dict, after: dict, reg: dict, run, force: bool = False, alive: dict | None = None, prev=None):
+def recalc(sheet: str | None, before: dict, after: dict, reg: dict, run, force: bool = False, alive: dict | None = None, prev=None):
     """Recompute live formulas, in any sheet, that read changed columns, in `after`.
     Returns (lines, {(sheet, label)} edited by the op).
 
     lines: [((sheet, label), assignment line, keys read)] already executed on `after` through run(ns, code).
     """
-    old, new = before.get(sheet), after.get(sheet)
-    if not isinstance(old, pd.DataFrame) or not isinstance(new, pd.DataFrame):
+    old = before.get(sheet) if sheet else None
+    new = after.get(sheet) if sheet else None
+    has_df = isinstance(old, pd.DataFrame) and isinstance(new, pd.DataFrame)
+    changed_vals = changed_values(before, after)
+    if not has_df and not changed_vals:
         return [], set()
+    extra_vals = {label for sh, label in changed_vals if sh == "$"}
     if alive is None:
-        alive = alive_map(before, reg, sheet)
+        alive = alive_map(before, reg, sheet if has_df else None, extra_values=extra_vals)
     if not alive and not force:
         return [], set()
-    edited = {(sheet, label) for label in changed(old, new)} | changed_values(before, after)
-    moved, lines, homes = set(edited), [], value_sheets(reg)
-    rows = len(old) != len(new) or not old.index.equals(new.index)
+    rows = has_df and (len(old) != len(new) or not old.index.equals(new.index))
+    col_changed = {(sheet, label) for label in changed(old, new)} if has_df else set()
+    edited = changed_vals if rows else (col_changed | changed_vals)
+    moved, lines, homes = col_changed | changed_vals, [], value_sheets(reg)
     from .formula import depends_on_other_rows
     for key in order(alive):
         text, reads, _ = alive[key]

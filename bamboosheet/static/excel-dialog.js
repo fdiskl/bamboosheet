@@ -108,6 +108,7 @@ export function openExcelDialog({ reveal } = {}) {
   }
   name.focus(); name.select();
   if (reveal) revealSetting(more, m.el, reveal, { summary: 'A summary page', split: 'Split sheets that are too long' }[reveal] || reveal);
-  setTimeout(check, 400);
+  const initTimer = setTimeout(check, 400);
+  m.cleanup.push(() => { seq++; later.cancel(); clearTimeout(initTimer); });
   return m;
 }

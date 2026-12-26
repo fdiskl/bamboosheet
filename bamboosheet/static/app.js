@@ -1,6 +1,6 @@
 // Wires the pieces together: toolbar, grid, formula bar, tabs, status bar, code panel.
 import { h, add, clear, icon, fmtInt, fmtStat, debounce, isTyping, download, sortWords, filterText, fmtExact, fmtStatus, modKey, isMac } from './util.js';
-import { call, onBusy, whenIdle } from './api.js';
+import { call, mutate, onBusy, whenIdle } from './api.js';
 import { ctx, on, applyState, setSheet, sheetInfo, runOp, mutation, uploadFile, refresh } from './ctx.js';
 import * as toast from './toast.js';
 import { Grid } from './grid.js';
@@ -8,7 +8,7 @@ import { FormulaBar } from './formula.js';
 import { Notebook } from './notebook.js';
 import { openColumnsTable } from './columns-table.js';
 import { initSuggestions, openSuggestions, openSimilarValues, suggestionCount } from './suggest.js';
-import { openOpDialog, openFileDialog, saveDialog, confirmDialog, modal, hasDialog, openOverview, pasteDialog } from './dialogs.js';
+import { openOpDialog, openFileDialog, saveDialog, confirmDialog, modal, hasDialog, openOverview, pasteDialog, largeDialog } from './dialogs.js';
 import { openHighlightDialog } from './highlight.js';
 import { openChartDialog } from './chart-dialog.js';
 import { openImportDialog } from './import-dialog.js';
@@ -191,7 +191,7 @@ const rowLabel = (r) => grid.rowDetail(r);
 // The row that holds the positions: the engine keeps the mark with the sheet.
 async function markXRow(r) {
   try {
-    await call('set_x_row', { sheet: ctx.sheetName, row: r });
+    await mutate('set_x_row', { sheet: ctx.sheetName, row: r });
     await refresh();
     toast.info(r == null ? 'No row is the x axis now.' : `Row ${grid.rowDetail(r)} is the x axis. Charts of rows use it.`);
   } catch (e) { toast.error(e.message); }
@@ -338,12 +338,13 @@ async function addRow() {
 }
 
 async function copyRemote({ r0, r1, c0, c1 }) {
-  if (several()) { needOne('Copy'); return; }
+  if (several()) { needOne('Copy'); return false; }
   try {
     const r = await call('copy', { sheet: ctx.sheetName, row0: r0, row1: r1, col0: c0, col1: c1 });
     await navigator.clipboard.writeText(r.text);
     toast.info(`Copied ${fmtInt((r1 - r0 + 1) * (c1 - c0 + 1))} cells`);
-  } catch (e) { toast.error(e.message?.includes('Clipboard') || e.name === 'NotAllowedError' ? 'The browser blocked clipboard access.' : e.message); }
+    return true;
+  } catch (e) { toast.error(e.message?.includes('Clipboard') || e.name === 'NotAllowedError' ? 'The browser blocked clipboard access.' : e.message); return false; }
 }
 
 async function pasteBlock(rows, range) {
@@ -1080,7 +1081,7 @@ function syncRowNums() {
 
 const busyLine = h('div', { class: 'busy-line', role: 'status', hidden: true },
   h('span', { class: 'spin' }), h('span', { text: 'Still working…' }),
-  h('button', { class: 'btn small', onClick: async (e) => { e.target.disabled = true; try { await call('stop'); } catch (err) { toast.error(err.message); } e.target.disabled = false; } }, icon('stop', 11), ' Stop'));
+  h('button', { class: 'btn small', onClick: async (e) => { const btn = e.currentTarget; btn.disabled = true; try { await call('stop'); } catch (err) { toast.error(err.message); } btn.disabled = false; } }, icon('stop', 11), ' Stop'));
 document.body.append(busyLine);
 onBusy((on) => { busyLine.hidden = !on; });
 
@@ -1108,7 +1109,7 @@ document.addEventListener('dragover', (e) => { if (hasFiles(e)) e.preventDefault
 document.addEventListener('drop', async (e) => {
   if (!hasFiles(e)) return;
   e.preventDefault(); dragDepth = 0; dropVeil.hidden = true;
-  for (const f of e.dataTransfer.files) await uploadFile(f, (x) => openImportDialog({ path: x.body.path, reason: x.message }));
+  for (const f of e.dataTransfer.files) await uploadFile(f, (x) => (x.body?.large ? largeDialog(x, x.body.path, false) : openImportDialog({ path: x.body.path, reason: x.message })));
 });
 
 // Chart and Save work on the sheet as it is at the marker: when the marker is not at the end, that is said first.
@@ -1119,7 +1120,7 @@ function atEndFirst(what, action) {
   const m = modal({ title: what === 'Save' ? 'Save the sheet as it is now?' : 'Add a chart here?', width: 460 });
   m.body.append(h('p', { class: 'plain', text: `The marker is after step ${nb.cursor} of ${n}, so the ${n - nb.cursor} step${n - nb.cursor === 1 ? '' : 's'} after it are not applied.` + (what === 'Save' ? ' The file would hold the sheet as it looks here.' : ' The chart would use the sheet as it looks here, and be placed here.') }));
   m.foot.append(h('button', { class: 'btn', onClick: () => { m.close(); action(); } }, what + ' here'),
-    h('button', { class: 'btn primary', onClick: async () => { m.close(); await nb.goto(n); action(); } }, 'Go to the end and continue'));
+    h('button', { class: 'btn primary', onClick: async () => { m.close(); const st = await nb.goto(n); if (st && !st.stopped) action(); } }, 'Go to the end and continue'));
   m.foot.lastChild.focus();
 }
 

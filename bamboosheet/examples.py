@@ -158,12 +158,12 @@ def _number_pieces(ref: str, values: list, name: str, whole: bool) -> list[Piece
         out.append(Piece(f"{ref}.astype(str)", 1.0, name, outs))
         for width in range(2, 11):
             out.append(Piece(f"{ref}.astype(str).str.zfill({width})", 3.0, f"{name} with zeros in front up to {width} digits", [None if o is None else o.zfill(width) for o in outs]))
-        out.append(Piece(f'{ref}.map("{{:,}}".format)', 3.0, f"{name} with thousands separators", [None if v is None else f"{int(v):,}" for v in values]))
+        out.append(Piece(f'{ref}.map("{{:,}}".format, na_action="ignore")', 3.0, f"{name} with thousands separators", [None if v is None else f"{int(v):,}" for v in values]))
         for digits in (1, 2):
-            out.append(Piece(f'{ref}.map("{{:.{digits}f}}".format)', 3.0, f"{name} with {digits} decimals", [None if v is None else f"{v:.{digits}f}" for v in values]))
+            out.append(Piece(f'{ref}.map("{{:.{digits}f}}".format, na_action="ignore")', 3.0, f"{name} with {digits} decimals", [None if v is None else f"{v:.{digits}f}" for v in values]))
         for sign in _CURRENCIES:
             fmt = f"{sign}{{:,}}"
-            out.append(Piece(f'{ref}.map("{fmt}".format)', 3.0, f"{name} as {sign} amount", [None if v is None else fmt.format(int(v)) for v in values]))
+            out.append(Piece(f'{ref}.map("{fmt}".format, na_action="ignore")', 3.0, f"{name} as {sign} amount", [None if v is None else fmt.format(int(v)) for v in values]))
         return out
     out.append(Piece(f"{ref}.astype(str)", 1.5, name, [None if v is None else str(float(v)) for v in values]))
     for digits in range(0, 5):
@@ -253,10 +253,18 @@ def _label_of(df: pd.DataFrame, i: int) -> str | None:
     return label
 
 
-def _source_pieces(df: pd.DataFrame, rows: list[int], skip: int, sheet: str, target: str = "") -> list[Piece]:
+def _is_na(v) -> bool:
+    """Scalar-safe NA check: lists, dicts and arrays are not missing values."""
+    if isinstance(v, (list, tuple, dict, set, np.ndarray)):
+        return False
+    return bool(pd.isna(v))
+
+
+def _source_pieces(df: pd.DataFrame, rows: list[int], skip: int, sheet: str, target: str = "", dups=None) -> list[Piece]:
     out = []
     taken = df.iloc[rows]
-    dups = df.columns.duplicated(keep=False)
+    if dups is None:
+        dups = df.columns.duplicated(keep=False)
     for i in range(df.shape[1]):
         if i == skip or dups[i] or isinstance(df.columns[i], tuple):
             continue
@@ -269,7 +277,7 @@ def _source_pieces(df: pd.DataFrame, rows: list[int], skip: int, sheet: str, tar
         name = str(label)
         raw = taken.iloc[:, i]
         if kind == "text":
-            values = [None if pd.isna(v) else str(v) for v in raw]
+            values = [None if _is_na(v) else str(v) for v in raw]
             if all(v is None for v in values):
                 continue
             base = ref if isinstance(dtype, pd.StringDtype) else f'{ref}.astype("str")'
@@ -378,7 +386,7 @@ def _tiny(piece: Piece, last: str) -> tuple[str, float]:
 def _cells(df: pd.DataFrame, rows: list[int], skip: int) -> str:
     """The text of the cells in the example rows (lower case): a constant that is found there is probably not a constant."""
     taken = df.iloc[rows, [i for i in range(df.shape[1]) if i != skip]]
-    return "\n".join(str(v).lower() for v in taken.to_numpy().ravel() if not pd.isna(v))
+    return "\n".join(str(v).lower() for v in taken.to_numpy().ravel() if not _is_na(v))
 
 
 def _constant_cost(text: str, cells: str) -> float:
@@ -429,10 +437,12 @@ def infer(df: pd.DataFrame, target_col: int, examples: list[dict], sheet: str) -
     rows = list(seen)
     targets = [seen[r] for r in rows]
     work, at = df, target_col
+    full_dups = df.columns.duplicated(keep=False)
+    work_dups = full_dups
     if df.shape[1] > MAX_SOURCES * 2:
         keep = _sources(df, target_col)
-        work, at = df.iloc[:, keep], keep.index(target_col)
-    pieces = _source_pieces(work, rows, at, sheet, targets[0])
+        work, at, work_dups = df.iloc[:, keep], keep.index(target_col), full_dups[keep]
+    pieces = _source_pieces(work, rows, at, sheet, targets[0], dups=work_dups)
     cells = _cells(work, rows, at)
     rules = _search(pieces, targets, cells)
     narrowed = f" Looked at the {work.shape[1] - 1} nearest columns only." if work is not df else ""
@@ -449,7 +459,9 @@ def infer(df: pd.DataFrame, target_col: int, examples: list[dict], sheet: str) -
             with warnings.catch_warnings():
                 warnings.simplefilter("ignore")
                 out = eval(expr, {"pd": pd, "np": np, sheet: sub})
-            got = [None if pd.isna(v) else str(v) for v in out]
+            if not isinstance(out, pd.Series) or len(out) != len(sub):
+                continue
+            got = [None if _is_na(v) else str(v) for v in out]
         except Exception:  # a rule that does not run on the real columns is no rule
             continue
         if any(got[where[r]] != t for r, t in zip(rows, targets)):

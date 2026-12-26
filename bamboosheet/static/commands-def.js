@@ -164,9 +164,9 @@ export function defineAppCommands(d) {
   // ---- column menu -----------------------------------------------------------------------------------------------
   const fmtOf = (a) => d.grid.getFormat(pick(a));
   define([
-    { id: 'col.sort_asc', menu: 'col', name: (a) => sortWords(a.s.columns[pick(a)]?.kind)[0], help: 'sort_asc', run: (a) => runOp('sort', { by: [{ col: pick(a), asc: true }] }),
+    { id: 'col.sort_asc', menu: 'col', name: (a) => sortWords(a.s?.columns[pick(a)]?.kind)[0], help: 'sort_asc', run: (a) => runOp('sort', { by: [{ col: pick(a), asc: true }] }),
       words: 'sort a to z, sort ascending, smallest to largest, oldest first, low to high, order this column, sort the column' },
-    { id: 'col.sort_desc', menu: 'col', name: (a) => sortWords(a.s.columns[pick(a)]?.kind)[1], help: 'sort_desc', run: (a) => runOp('sort', { by: [{ col: pick(a), asc: false }] }),
+    { id: 'col.sort_desc', menu: 'col', name: (a) => sortWords(a.s?.columns[pick(a)]?.kind)[1], help: 'sort_desc', run: (a) => runOp('sort', { by: [{ col: pick(a), asc: false }] }),
       words: 'sort z to a, sort descending, largest to smallest, newest first, high to low, reverse order' },
     { id: 'col.filter', menu: 'col', name: 'Filter…', help: 'filter', sc: 'filter', run: (a) => openOpDialog('filter', { col: pick(a) }), searchable: false,
       words: 'filter this column, filter rows by this column, keep rows where this column' },
@@ -234,14 +234,14 @@ export function defineAppCommands(d) {
     { id: 'row.chart', menu: 'row', name: (a) => (nRows(a) > 1 ? 'Chart these rows' : 'Chart this row'), help: 'chart_row', sub: 'drawn across the number columns', plain: true, show: () => d.wideSheet(),
       needs: () => (d.wideSheet() ? '' : 'Needs a sheet with many number columns, where each row is a measurement.'), run: (a) => { const rows = []; for (const x of a.ranges) for (let r = x.r0; r <= x.r1 && rows.length < 500; r++) rows.push(r); d.openChartDialog({ rows }); },
       words: 'chart this row, chart rows, plot a row, row as a line, measurement across columns, spectrum, curve of a row' },
-    { id: 'row.x_axis', menu: 'row', name: (a) => (d.grid.xRow() === lastRange(a).r0 && a.ranges.length === 1 && nRows(a) === 1 ? 'Stop using as x axis' : 'Use as x axis'), help: 'x_row', sub: 'the positions the other rows are drawn against', plain: true, show: () => d.wideSheet(),
-      needs: (a) => (d.wideSheet() ? (oneRange(a) || (nRows(a) > 1 ? 'Select one row.' : '')) : 'Needs a sheet with many number columns.'), run: (a) => d.markXRow(d.grid.xRow() === lastRange(a).r0 ? null : lastRange(a).r0),
+    { id: 'row.x_axis', menu: 'row', name: (a) => (d.grid.xRow() === lastRange(a)?.r0 && a.ranges.length === 1 && nRows(a) === 1 ? 'Stop using as x axis' : 'Use as x axis'), help: 'x_row', sub: 'the positions the other rows are drawn against', plain: true, show: () => d.wideSheet(),
+      needs: (a) => (d.wideSheet() ? (oneRange(a) || (nRows(a) > 1 ? 'Select one row.' : '')) : 'Needs a sheet with many number columns.'), run: (a) => d.markXRow(d.grid.xRow() === lastRange(a)?.r0 ? null : lastRange(a)?.r0),
       words: 'use as x axis, x axis row, positions row, wavelength row, axis values, horizontal axis from a row' },
     { id: 'row.delete', menu: 'row', sep: true, name: (a) => (nRows(a) > 1 ? `Delete ${nRows(a)} rows` : 'Delete row'), help: 'delete_row', danger: true,
       run: async (a) => { for (const x of [...a.ranges].sort((p, q) => q.r0 - p.r0)) if (!(await runOp('delete_rows', { row0: x.r0, row1: x.r1 }))) return; },
       words: 'delete row, delete rows, remove row, remove rows, drop rows, get rid of a row' },
     { id: 'cell.copy', menu: 'cell', name: 'Copy', help: 'copy', sc: 'copy', needs: oneRange, run: () => d.copyRemote(d.grid.selRange()), searchable: false, words: 'copy, copy cells, ctrl c' },
-    { id: 'cell.cut', menu: 'cell', name: 'Cut', help: 'cut', sc: 'copy:1', needs: oneRange, run: () => { d.copyRemote(d.grid.selRange()); d.clearRange(d.grid.selRanges()); }, words: 'cut, cut cells, move cells, ctrl x' },
+    { id: 'cell.cut', menu: 'cell', name: 'Cut', help: 'cut', sc: 'copy:1', needs: oneRange, run: async () => { if (await d.copyRemote(d.grid.selRange())) d.clearRange(d.grid.selRanges()); }, words: 'cut, cut cells, move cells, ctrl x' },
     { id: 'cell.fill_down', menu: 'cell', name: 'Fill down', help: 'fill_down', sc: 'fill-down', run: () => d.fillDown(d.grid.selRanges()), words: 'fill down, copy down, repeat the value above, drag down, ctrl d, fill the cells below, same value below' },
     { id: 'cell.clear', menu: 'cell', name: 'Clear', help: 'clear', sc: 'clear', run: () => d.clearRange(d.grid.selRanges()), words: 'clear, clear cells, empty the cells, delete contents, erase, clear contents, delete key' },
     { id: 'cell.edit', common: false, menu: 'cell', sep: true, name: 'Edit cell', help: 'edit_cell', sc: 'edit', run: () => { d.grid.focus(); d.grid.beginEdit(null); }, words: 'edit cell, change a cell, type in a cell, f2, edit the value, edit formula' },
@@ -283,8 +283,8 @@ export function defineAppCommands(d) {
 
   // ---- sheets (tabs), the bottom bar, the steps -------------------------------------------------------------------
   define([
-    { id: 'sheet.rename', menu: 'tab', name: 'Rename…', sheet: false, run: () => openOpDialog('rename_sheet'), about: 'Gives the sheet another name. Formulas and steps follow it.', words: 'rename sheet, rename tab, sheet name, change the name of the sheet' },
-    { id: 'sheet.duplicate', menu: 'tab', name: 'Duplicate…', sheet: false, run: () => openOpDialog('duplicate_sheet'), about: 'Makes a copy of the sheet.', words: 'duplicate sheet, copy sheet, copy tab, clone sheet, make a copy of the sheet' },
+    { id: 'sheet.rename', menu: 'tab', name: 'Rename…', run: () => openOpDialog('rename_sheet'), about: 'Gives the sheet another name. Formulas and steps follow it.', words: 'rename sheet, rename tab, sheet name, change the name of the sheet' },
+    { id: 'sheet.duplicate', menu: 'tab', name: 'Duplicate…', run: () => openOpDialog('duplicate_sheet'), about: 'Makes a copy of the sheet.', words: 'duplicate sheet, copy sheet, copy tab, clone sheet, make a copy of the sheet' },
     { id: 'sheet.delete', menu: 'tab', name: 'Delete sheet', danger: true, sheet: false, needs: (a) => (a.s ? '' : 'There is no sheet.'), about: 'Removes the sheet. You can undo it.',
       run: async (a) => { const nm = a.sheet || a.s?.name; if (await d.confirmDialog('Delete sheet', `Delete the sheet "${nm}"? You can undo this.`, 'Delete', true)) runOp('delete_sheet', {}, { sheet: nm }); },
       words: 'delete sheet, remove sheet, remove tab, drop sheet, close sheet' },
@@ -381,6 +381,7 @@ export function defineAppCommands(d) {
   let settingCmds = null;
   provide(() => (settingCmds?.length ? settingCmds : (settingCmds = dialogSettings().map((x) => ({
     id: `setting.${x.op}.${x.key}`, name: `${x.title}: ${x.name}`, settingName: x.name, where: `${x.title} window › More options`, common: false, setting: true,
+    needs: ['join', 'lookup', 'stack', 'compare'].includes(x.op) ? second : undefined,
     words: [SETTING_WORDS[x.key] || '', x.title.toLowerCase(), 'setting, option'].filter(Boolean).join(', '),
     about: x.help || `A setting of “${x.title}”. It waits in More options; the search opens the window with it shown.`,
     run: (a) => openOpDialog(x.op, { reveal: x.key, cols: a.cols }),
@@ -443,7 +444,7 @@ export function defineAppCommands(d) {
   })));
 
   provide(() => (ctx.functions || []).map((f) => ({
-    id: 'fx.' + f.name, where: 'Formula in Add column', name: `${f.name}(${f.args || ''})`, about: f.help ? f.help[0].toUpperCase() + f.help.slice(1) : '', fn_family: true, sheet: false, dynamic: true,
+    id: 'fx.' + f.name, where: 'Formula in Add column', name: `${f.name}(${f.args || ''})`, about: f.help ? f.help[0].toUpperCase() + f.help.slice(1) : '', fn_family: true, dynamic: true,
     words: [f.name.toLowerCase(), f.name.toLowerCase() + ' formula', 'formula', 'function', f.help || ''].join(', '),
     run: (a) => d.formulaColumn(f, a),
   })));
