@@ -435,17 +435,33 @@ async function loadEditorChanges(r) {
   if (editorLoading) return null;
   editorLoading = true;
   syncEditorBtn.disabled = true;
+  renderEditorLoading(r);
+  let loaded = false;
   try {
     const st = await mutation('editor_reload', {});
     if (st) {
+      loaded = true;
       editorSkipped = editorAutoFailed = null;
       renderEditorBar({ changed: false });
       if (!st.notice) toast.info(`Loaded the changes from ${r.name}`);
     }
     return st;
-  } finally { editorLoading = false; syncEditorBtn.disabled = false; }
+  } finally {
+    editorLoading = false;
+    syncEditorBtn.disabled = false;
+    if (!loaded) renderEditorBar(r);
+  }
+}
+function renderEditorLoading(r) {
+  editorBar.dataset.key = 'loading:' + r.version;
+  clear(editorBar);
+  editorBar.hidden = false;
+  editorBar.classList.add('loading');
+  editorBar.append(h('span', { class: 'spin' }),
+    h('span', { class: 'stale-text', text: `Loading changes from ${r.name}…` }));
 }
 function renderEditorBar(r) {
+  editorBar.classList.remove('loading');
   const key = r.changed && r.version !== editorSkipped ? r.version + r.newer : '';
   if (editorBar.dataset.key === key) return;  // the buttons keep the focus
   editorBar.dataset.key = key;
@@ -1109,7 +1125,7 @@ const busyLine = h('div', { class: 'busy-line', role: 'status', hidden: true },
   h('span', { class: 'spin' }), h('span', { text: 'Still working…' }),
   h('button', { class: 'btn small', onClick: async (e) => { const btn = e.currentTarget; btn.disabled = true; try { await call('stop'); } catch (err) { toast.error(err.message); } btn.disabled = false; } }, icon('stop', 11), ' Stop'));
 document.body.append(busyLine);
-onBusy((on) => { busyLine.hidden = !on; });
+onBusy((on) => { busyLine.hidden = !on || editorLoading; });
 
 function shortcutsDialog() {
   const m = modal({ title: 'Keyboard shortcuts', width: 560 });
