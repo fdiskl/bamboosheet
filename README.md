@@ -17,10 +17,24 @@ pip install bamboosheet
 bamboosheet
 ```
 
+With [uv](https://docs.astral.sh/uv/), install the app as a tool:
+
+```sh
+uv tool install bamboosheet
+bamboosheet
+```
+
 To install the latest development version from GitHub instead:
 
 ```sh
 pip install git+https://github.com/fdiskl/bamboosheet
+bamboosheet
+```
+
+Or, with uv:
+
+```sh
+uv tool install git+https://github.com/fdiskl/bamboosheet
 bamboosheet
 ```
 
