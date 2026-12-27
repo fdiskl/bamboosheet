@@ -1015,10 +1015,10 @@ export class Grid {
       });
       return;
     }
-    this.setSel(e.shiftKey ? this.sel.ar : r, e.shiftKey ? this.sel.ac : c, r, c);
+    this.setSel(e.shiftKey ? this.sel.ar : r, e.shiftKey ? this.sel.ac : c, r, c, true, e.shiftKey && this.extra.length ? 'keep' : 'reset');
     this.startDrag((ev) => {
       const q = this.bodyPoint(ev, true);
-      this.setSel(this.sel.ar, this.sel.ac, Math.min(q.r, this.rows - 1), Math.min(q.c, this.nCols - 1));
+      this.setSel(this.sel.ar, this.sel.ac, Math.min(q.r, this.rows - 1), Math.min(q.c, this.nCols - 1), true, e.shiftKey && this.extra.length ? 'keep' : 'reset');
     });
   }
 
@@ -1091,10 +1091,10 @@ export class Grid {
     // A column that is already the whole selection can be dragged to another place.
     if (!e.shiftKey && !this.extra.length && this.fullCol(this.selRange(), c) && this.nCols > 1) { this.startMove(e, c); return; }
     const anchor = e.shiftKey ? this.sel.ac : c;
-    this.setSel(0, anchor, last, c, 'col');
+    this.setSel(0, anchor, last, c, 'col', e.shiftKey && this.extra.length ? 'keep' : 'reset');
     this.startDrag((ev) => {
       const q = this.bodyPoint(ev, true);
-      this.setSel(0, anchor, last, Math.min(q.c, this.nCols - 1), 'col');
+      this.setSel(0, anchor, last, Math.min(q.c, this.nCols - 1), 'col', e.shiftKey && this.extra.length ? 'keep' : 'reset');
     });
   }
 
@@ -1141,10 +1141,10 @@ export class Grid {
       return;
     }
     const anchor = e.shiftKey ? this.sel.ar : r;
-    this.setSel(anchor, 0, r, lastC, 'row');
+    this.setSel(anchor, 0, r, lastC, 'row', e.shiftKey && this.extra.length ? 'keep' : 'reset');
     this.startDrag((ev) => {
       const q = this.bodyPoint(ev, true);
-      this.setSel(anchor, 0, clamp(q.r, 0, this.rows - 1), lastC, 'row');
+      this.setSel(anchor, 0, clamp(q.r, 0, this.rows - 1), lastC, 'row', e.shiftKey && this.extra.length ? 'keep' : 'reset');
     });
   }
 
@@ -1299,7 +1299,8 @@ export class Grid {
       e.preventDefault();
       const rr = shift ? s.fr : s.ar, cc = shift ? s.fc : s.ac;
       const nr = clamp(rr + dr, 0, this.rows - 1), nc = clamp(cc + dc, 0, this.nCols - 1);
-      if (shift) this.setSel(s.ar, s.ac, nr, nc); else this.setSel(nr, nc, nr, nc);
+      if (shift) this.setSel(s.ar, s.ac, nr, nc, true, this.extra.length ? 'keep' : 'reset');
+      else this.setSel(nr, nc, nr, nc);
     };
     if (e.altKey && key === 'ArrowDown') { e.preventDefault(); this.reveal(null, s.ac); const el = this.headEls.get(s.ac); if (el) this.cb.popover(s.ac, el); return; }
     const page = Math.max(1, Math.floor(this.bodyH / ROW_H) - 1);

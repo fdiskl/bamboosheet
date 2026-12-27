@@ -675,6 +675,25 @@ def test_more_selection_keys(app):
     assert app.sel == (3, 2, 1199, 2)
     page.keyboard.press("Control+Shift+ArrowRight")
     assert app.sel == (3, 2, 1199, 6)
+    # Shift+arrow extends the newest range without dropping ranges already made with Ctrl+click.
+    page.evaluate("__grid.select(3, 2)")
+    page.keyboard.press("Control+Shift+ArrowDown")
+    page.evaluate("__grid.setSel(6, 4, 6, 4, true, 'add')")
+    page.keyboard.press("Shift+ArrowRight")
+    ranges = page.evaluate("__grid.selRanges()")
+    assert [(r["r0"], r["c0"], r["r1"], r["c1"]) for r in ranges] == [
+        (3, 2, 1199, 2),
+        (6, 4, 6, 5),
+    ]
+    # Rows use the same Ctrl+click then Shift+arrow pattern.
+    page.evaluate("__grid.setSel(9, 1, 9, 1, true, 'add')")
+    page.keyboard.press("Shift+ArrowDown")
+    ranges = page.evaluate("__grid.selRanges()")
+    assert [(r["r0"], r["c0"], r["r1"], r["c1"]) for r in ranges] == [
+        (3, 2, 1199, 2),
+        (6, 4, 6, 5),
+        (9, 1, 10, 1),
+    ]
     page.keyboard.press("Control+a")
     assert app.sel == (0, 0, 1199, 6)
     # Ctrl+Space with several ranges keeps them as columns
