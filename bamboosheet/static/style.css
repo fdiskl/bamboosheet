@@ -482,6 +482,7 @@ body:has(> .backdrop) .toasts { top: 8px; bottom: auto; max-width: min(360px, 92
 .find-count.none { color: var(--pink-text); }
 .stale-text { color: var(--ink); }
 #editorbar button { flex: none; white-space: nowrap; }
+#editorbar.loading { background: var(--hover); color: var(--ink); }
 .bar.stale { background: var(--hover); }
 
 /* theme button */
