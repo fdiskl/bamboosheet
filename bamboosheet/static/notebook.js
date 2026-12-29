@@ -4,6 +4,14 @@ import { ctx, mutation, call, on } from './ctx.js';
 import { showMenu } from './menus.js';
 import * as toast from './toast.js';
 import { openExportDialog } from './export-dialog.js';
+import { highlightFormula } from './formula.js';
+
+const FX_MARK = /^(# fx ([\p{L}_][\p{L}\p{N}_]*) )("(?:\\.|[^"\\])*"|[\p{L}_][\p{L}\p{N}_]*)( )(=[\s\S]*|frozen\s*)$/u;
+
+function fxColumns(sheetName) {
+  const sheet = ctx?.state?.sheets?.find((s) => s.name === sheetName);
+  return sheet?.columns || [];
+}
 
 const KW = new Set(['False', 'None', 'True', 'and', 'as', 'assert', 'break', 'class', 'continue', 'def', 'del', 'elif', 'else', 'except',
   'finally', 'for', 'from', 'global', 'if', 'import', 'in', 'is', 'lambda', 'nonlocal', 'not', 'or', 'pass', 'raise', 'return', 'try', 'while', 'with', 'yield']);
@@ -19,7 +27,22 @@ export function highlight(code) {
   TOKEN.lastIndex = 0;
   let m;
   while (TOKEN.lastIndex < code.length && (m = TOKEN.exec(code))) {
-    if (m[1]) span('t-com', m[1]);
+    if (m[1]) {
+      const fx = FX_MARK.exec(m[1]);
+      if (fx) {
+        span('t-fx-prefix', fx[1] + fx[3] + fx[4]);
+        if (fx[5].startsWith('=')) {
+          const wrap = document.createElement('span');
+          wrap.className = 't-fx-formula';
+          wrap.append(highlightFormula(fx[5], { columns: fxColumns(fx[2]) }));
+          frag.append(wrap);
+        } else {
+          span('t-fx-frozen', fx[5]);
+        }
+      } else {
+        span('t-com', m[1]);
+      }
+    }
     else if (m[2]) span('t-str', m[2]);
     else if (m[3]) span('t-num', m[3]);
     else if (m[4]) {

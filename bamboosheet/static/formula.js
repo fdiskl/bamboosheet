@@ -3,25 +3,53 @@ import { h, clear, debounce, fmtInt, formulaName } from './util.js';
 import { ctx, sheetInfo, call } from './ctx.js';
 import { dateShown } from './values.js';
 
-// A formula in colour: columns, $values, functions, numbers and texts. Only the text under the formula bar is coloured.
-export function highlightFormula(text) {
+// A formula in colour: columns, sheet-qualified refs, $values, functions, booleans, numbers, strings and operators.
+// Pass opts.columns (or an array/Set of column names or { label } objects) to highlight bare columns for a specific sheet.
+function columnSet(opts) {
+  const src = Array.isArray(opts) || opts instanceof Set ? opts : opts?.columns;
+  const cols = src === undefined ? (sheetInfo()?.columns || []) : (src || []);
+  const have = new Set();
+  for (const c of cols) {
+    const label = typeof c === 'string' ? c : c?.label;
+    if (label) have.add(label.toLowerCase());
+  }
+  return have;
+}
+
+export function highlightFormula(text, opts) {
   const frag = document.createDocumentFragment();
   if (!text.trimStart().startsWith('=')) { frag.append(document.createTextNode(text)); return frag; }
-  const have = new Set((sheetInfo()?.columns || []).map((c) => c.label.toLowerCase()));
-  const re = /("(?:[^"]|"")*"?)|(\$[A-Za-z_][A-Za-z0-9_]*)|(\[[^\]\n]*\]?)|(\b\d[\d_]*(?:\.\d+)?(?:[eE][+-]?\d+)?\b)|([A-Za-z_][A-Za-z0-9_]*)|([\s\S])/g;
+  const have = columnSet(opts);
+  const re = /("(?:[^"]|"")*"?)|(\$[A-Za-z_][A-Za-z0-9_]*)|([A-Za-z_][A-Za-z0-9_]*)(\[[^\]\n]*\]?)|([A-Za-z_][A-Za-z0-9_]*)\.(?!\d)([A-Za-z_][A-Za-z0-9_]*)|(\[[^\]\n]*\]?)|(\b\d[\d_]*(?:\.\d+)?(?:[eE][+-]?\d+)?\b)|(<>|!=|<=|>=|[+\-*/^&=<>:,()])|([A-Za-z_][A-Za-z0-9_]*)|([\s\S])/g;
   let plain = '', m;
   const flush = () => { if (plain) { frag.append(document.createTextNode(plain)); plain = ''; } };
   const span = (cls, t) => { flush(); const s = document.createElement('span'); s.className = cls; s.textContent = t; frag.append(s); };
   while ((m = re.exec(text))) {
     if (m[1]) span('t-str', m[1]);
     else if (m[2]) span('f-val', m[2]);
-    else if (m[3]) span('f-col', m[3]);
-    else if (m[4]) span('t-num', m[4]);
-    else if (m[5]) {
-      if (text[re.lastIndex] === '(') span('t-fn', m[5]);
-      else if (have.has(m[5].toLowerCase())) span('f-col', m[5]);
-      else plain += m[5];
-    } else plain += m[6];
+    else if (m[3]) {
+      span('f-sheet', m[3]);
+      span('f-col', m[4]);
+    } else if (m[5]) {
+      if (text[re.lastIndex] === '(') {
+        plain += m[5];
+        span('f-op', '.');
+        span('t-fn', m[6]);
+      } else {
+        span('f-sheet', m[5]);
+        span('f-op', '.');
+        span('f-col', m[6]);
+      }
+    } else if (m[7]) span('f-col', m[7]);
+    else if (m[8]) span('t-num', m[8]);
+    else if (m[9]) span('f-op', m[9]);
+    else if (m[10]) {
+      const w = m[10];
+      if (text[re.lastIndex] === '(') span('t-fn', w);
+      else if (w.toUpperCase() === 'TRUE' || w.toUpperCase() === 'FALSE') span('t-kw', w);
+      else if (have.has(w.toLowerCase())) span('f-col', w);
+      else plain += w;
+    } else plain += m[11];
   }
   flush();
   return frag;
