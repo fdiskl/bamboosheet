@@ -246,6 +246,68 @@ function shortLabel(s) {
 // A step of code with more than one statement can be cut into several.
 const splittable = (s) => !s.params && (s.code || '').split('\n').filter((l) => l.trim() && !l.trim().startsWith('#')).length > 1;
 
+const FX_OPS = new Set(['set_column', 'add_column', 'set_value']);
+const FX_COL = /^# fx (\w+) ("(?:\\.|[^"\\])*")\s*(=.*)$/;
+const FX_VAL = /^# fx (\w+) ([A-Za-z_]\w*)\s*(=.*)$/;
+const ASSIGN_COL = /^(\w+)\s*\[([^\]]+)\]\s*=(?!=)/;
+const INSERT_COL = /^(\w+)\.insert\(\s*[^,]+,\s*("(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*')\s*,/;
+const ASSIGN_NAME = /^([A-Za-z_]\w*)\s*=(?!=)/;
+
+// Parse a pure formula-setting step into { key, sheet, target, isValue, formula }, or null if it should not be collapsed.
+function formulaTarget(s) {
+  if (!s || s.error || s.status === 'failed' || s.status === 'off') return null;
+  if (s.op && !FX_OPS.has(s.op)) return null;
+  const lines = (s.code || '').split('\n').map((l) => l.trim()).filter(Boolean);
+  const fxLines = lines.filter((l) => l.startsWith('# fx '));
+  if (fxLines.length !== 1) return null;
+  const fx = fxLines[0];
+  let sheet, target, isValue, formula;
+  let m = FX_COL.exec(fx);
+  if (m) {
+    try { target = JSON.parse(m[2]); } catch { return null; }
+    if (typeof target !== 'string') return null;
+    sheet = m[1]; isValue = false; formula = m[3].trim();
+  } else {
+    m = FX_VAL.exec(fx);
+    if (!m) return null;
+    sheet = m[1]; target = m[2]; isValue = true; formula = m[3].trim();
+  }
+  const body = lines.filter((l) => !l.startsWith('#'));
+  if (!body.length) return null;
+  let matched = false;
+  for (const line of body) {
+    if (isValue) {
+      const am = ASSIGN_NAME.exec(line);
+      if (!am) return null;
+      if (am[1] === target) matched = true;
+      else if (!am[1].startsWith('_')) return null;
+    } else {
+      const cm = ASSIGN_COL.exec(line);
+      if (cm) {
+        let col = null;
+        try { col = JSON.parse(cm[2].trim().replace(/^'(.*)'$/, (_, x) => '"' + x.replace(/"/g, '\\"') + '"')); } catch { return null; }
+        if (cm[1] === sheet && col === target) matched = true;
+        else return null;
+        continue;
+      }
+      const im = INSERT_COL.exec(line);
+      if (im) {
+        let col = null;
+        try { col = JSON.parse(im[2].trim().replace(/^'(.*)'$/, (_, x) => '"' + x.replace(/"/g, '\\"') + '"')); } catch { return null; }
+        if (im[1] === sheet && col === target) matched = true;
+        else return null;
+        continue;
+      }
+      const am = ASSIGN_NAME.exec(line);
+      if (am && am[1].startsWith('_')) continue;
+      return null;
+    }
+  }
+  if (!matched) return null;
+  const key = `${sheet}\u0000${isValue ? 'v' : 'c'}\u0000${target}`;
+  return { key, sheet, target, isValue, formula };
+}
+
 export class Notebook {
   constructor(root) {
     this.root = root;
@@ -255,6 +317,7 @@ export class Notebook {
     root.append(this.list, h('div', { class: 'nb-foot' }, this.input, h('div', { class: 'nb-foot-row' }, this.run)));
     this.els = new Map(); this.inline = null;
     this.known = null; this.state = null; this.cursor = 0; this.atEnd = true;
+    this.expandedHistory = new Set(); this.stepGroup = new Map();
     enhanceCode(this.input, { run: () => this.runInput(), history: true, above: true });
     this.input.addEventListener('input', () => this.grow(this.input, 12));
     on('state', ({ state }) => this.update(state));
@@ -284,17 +347,22 @@ export class Notebook {
   // Steps whose label or code does not contain the words typed are hidden, and the gaps between them with them.
   applyFilter(state = this.state) {
     const words = (this.stepFilter || '').trim().toLowerCase().split(/\s+/).filter(Boolean);
+    let visibleSteps = 0, totalSteps = 0;
     for (const [k, e] of this.els) {
       if (k.startsWith('g:')) e.el.hidden = words.length > 0;
       else if (k.startsWith('s:')) {
-        const st = state?.steps.find((x) => 's:' + x.id === k);
-        const t = st ? (st.label + ' ' + st.code).toLowerCase() : '';
-        e.el.hidden = !words.every((w) => t.includes(w));
+        totalSteps += 1;
+        const id = Number(k.slice(2));
+        const grp = this.stepGroup.get(id);
+        const members = grp ? grp.map((x) => x.step) : [state?.steps.find((x) => x.id === id)].filter(Boolean);
+        const t = members.map((st) => (st.label + ' ' + st.code)).join(' ').toLowerCase();
+        const hide = !words.every((w) => t.includes(w));
+        e.el.hidden = hide;
+        if (!hide) visibleSteps += 1;
       }
     }
-    const hidden = words.length && state ? state.steps.filter((x) => this.els.get('s:' + x.id)?.el.hidden).length : 0;
     let note = this.list.querySelector('.step-find-note');
-    if (hidden && hidden === state.steps.length) {
+    if (words.length && totalSteps && !visibleSteps) {
       if (!note) { note = h('p', { class: 'nb-empty step-find-note', text: 'No step matches.' }); this.list.querySelector('.nb-sec')?.after(note); }
     } else note?.remove();
   }
@@ -334,12 +402,44 @@ export class Notebook {
     const atEnd = state.at_end ?? cursor >= n;
     this.cursor = cursor; this.atEnd = atEnd;
     this.list.classList.toggle('tl-away', !atEnd);
+    this.stepGroup.clear();
+    // Group consecutive pure formula-setting steps targeting the same (sheet, column_or_value).
+    const runs = [];
     state.steps.forEach((s, i) => {
-      // the gap before step i is where the marker can be put; the one that holds the marker is drawn as the marker
-      if (i === cursor) add('m', 'marker:' + atEnd + ':' + n, () => this.markerEl()); else add('g:' + i, 'gap', () => this.gapEl(i));
+      const ft = formulaTarget(s);
+      const prev = runs[runs.length - 1];
+      if (ft && prev && prev.target && prev.target.key === ft.key) prev.entries.push({ step: s, index: i, formula: ft.formula });
+      else runs.push({ target: ft, entries: [{ step: s, index: i, formula: ft?.formula || '' }] });
+    });
+    runs.forEach((run) => {
+      const entries = run.entries;
+      const firstIdx = entries[0].index;
+      const latest = entries[entries.length - 1];
+      const s = latest.step;
+      const i = latest.index;
+      const isRun = entries.length >= 2;
+      const groupKey = 'fh:' + entries[0].step.id;
+      if (isRun) for (const en of entries) this.stepGroup.set(en.step.id, entries);
+      const cursorInside = isRun && cursor > firstIdx && cursor <= i;
+      const expanded = isRun && (this.expandedHistory.has(groupKey) || cursorInside);
+      // Place the marker or gap before the card (and keep it visible if cursor sits inside the run).
+      if (i === cursor || cursorInside || firstIdx === cursor) add('m', 'marker:' + atEnd + ':' + n, () => this.markerEl());
+      else add('g:' + firstIdx, 'gap', () => this.gapEl(firstIdx));
       const before = this.els.has('s:' + s.id);
       const status = s.status || 'done';
-      const e = add('s:' + s.id, [s.label, s.code, s.output, s.op, JSON.stringify(s.params), status, s.error, ctx.effects.get(s.id)?.text, ctx.effects.get(s.id)?.warn?.join('|')].join('\u0001'), () => this.stepCell(s, status));
+      const hist = isRun ? {
+        key: groupKey,
+        count: entries.length,
+        earlier: entries.slice(0, -1).map((en, idx) => ({ ...en, version: idx + 1 })),
+        expanded,
+        cursorInside,
+        activeIndex: cursor - 1,
+      } : null;
+      const histSig = hist ? [
+        hist.key, hist.count, hist.expanded, hist.cursorInside, hist.activeIndex,
+        ...hist.earlier.map((en) => [en.step.id, en.formula, en.step.code, en.step.status || 'done'].join('\u0002')),
+      ].join('\u0003') : '';
+      const e = add('s:' + s.id, [s.label, s.code, s.output, s.op, JSON.stringify(s.params), status, s.error, ctx.effects.get(s.id)?.text, ctx.effects.get(s.id)?.warn?.join('|'), histSig].join('\u0001'), () => this.stepCell(s, status, hist));
       e.el.dataset.i = i; e.el.setAttribute('aria-posinset', i + 1); e.el.setAttribute('aria-setsize', n);
       e.el.querySelector('.tl-dot')?.setAttribute('aria-current', i === cursor - 1 ? 'step' : 'false');
       if (!before && this.known && !this.known.has('s:' + s.id)) fresh.push(e.el);
@@ -382,7 +482,15 @@ export class Notebook {
 
   // Go to a step in the panel: scroll to it and let it flash.
   showStep(id) {
-    const el = this.els.get('s:' + id)?.el;
+    let el = this.els.get('s:' + id)?.el;
+    if (!el) {
+      const grp = this.stepGroup.get(id);
+      if (grp?.length) {
+        this.expandedHistory.add('fh:' + grp[0].step.id);
+        this.update(this.state);
+        el = this.list.querySelector(`.fx-hist-item[data-id="${id}"]`) || this.els.get('s:' + grp[grp.length - 1].step.id)?.el;
+      }
+    }
     if (!el) return;
     el.scrollIntoView({ block: 'center', behavior: matchMedia('(prefers-reduced-motion: reduce)').matches ? 'auto' : 'smooth' });
     el.classList.add('flash'); setTimeout(() => el.classList.remove('flash'), 1400);
@@ -525,7 +633,7 @@ export class Notebook {
     ctx.commands.showMenu('step', this.stepArgs(s), where);
   }
 
-  stepCell(s, status = 'done') {
+  stepCell(s, status = 'done', hist = null) {
     const code = h('div', { class: 'code-wrap' });
     const label = h('button', { class: 'cell-label tl-go', title: 'Go to just after this step', 'aria-label': 'Go to just after this step: ' + s.label,
       onClick: () => this.goto(this.stepIndex(s.id) + 1),
@@ -537,7 +645,7 @@ export class Notebook {
     // the dot is for a pointer: the label next to it is the same thing for a keyboard and a screen reader
     const dot = h('button', { class: 'tl-dot', 'data-help': 'step_dot', onContextmenu: ctxMenu, title: 'Go to just after this step', tabindex: -1, 'aria-hidden': 'true', onClick: () => this.goto(this.stepIndex(s.id) + 1) });
     const grip = h('span', { class: 'tl-sgrip', title: 'Drag to move this step', 'aria-hidden': 'true', onPointerdown: (e) => this.dragStep(e, s) }, '\u22ee\u22ee');
-    const el = h('div', { class: 'nc step st-' + status, role: 'listitem', 'data-id': s.id },
+    const el = h('div', { class: 'nc step st-' + status + (hist ? ' has-fx-hist' : ''), role: 'listitem', 'data-id': s.id },
       dot,
       h('div', { class: 'cell-head' }, grip, label,
         h('span', { class: 'cell-tools' },
@@ -558,6 +666,46 @@ export class Notebook {
     if (s.output) el.append(h('pre', { class: 'out', text: s.output }));
     const fx = ctx.effects.get(s.id);
     if (fx?.text) el.append(h('div', { class: 'fx-line' + (fx.warn.length ? ' warn' : ''), 'data-fx': '', text: fx.warn.length ? `${fx.text}. ${fx.warn.join(' ')}` : fx.text }));
+    if (hist) {
+      const earlierN = hist.earlier.length;
+      const toggle = h('button', {
+        class: 'fx-hist-toggle',
+        type: 'button',
+        'aria-expanded': String(hist.expanded),
+        title: hist.expanded ? 'Hide earlier formula versions' : `Show ${earlierN} earlier ${earlierN === 1 ? 'version' : 'versions'}`,
+        onClick: () => {
+          if (this.expandedHistory.has(hist.key)) this.expandedHistory.delete(hist.key);
+          else this.expandedHistory.add(hist.key);
+          if (this.state) this.update(this.state);
+        },
+      },
+        icon('chevron', 11),
+        h('span', { text: `History (${hist.count})` }),
+        h('span', { class: 'fx-hist-sub', text: `${earlierN} earlier` }));
+      const bar = h('div', { class: 'fx-hist-bar' }, toggle);
+      el.append(bar);
+      if (hist.expanded) {
+        const list = h('div', { class: 'fx-hist-list', role: 'list', 'aria-label': 'Earlier formula versions' });
+        for (const en of [...hist.earlier].reverse()) {
+          const isCur = en.index === hist.activeIndex;
+          const es = en.step;
+          const item = h('div', { class: 'fx-hist-item' + (isCur ? ' is-current' : ''), role: 'listitem', 'data-id': es.id, 'aria-current': isCur ? 'step' : 'false' },
+            h('div', { class: 'fx-hist-item-head' },
+              h('span', { class: 'fx-hist-ver', text: `#${en.version}` }),
+              isCur ? h('span', { class: 'fx-hist-cur', text: 'Current' }) : null,
+              h('span', { class: 'fx-hist-formula', text: en.formula, title: es.code }),
+              h('span', { class: 'fx-hist-actions' },
+                h('button', { class: 'tbtn txt', type: 'button', title: 'Go to just after this version', onClick: () => this.goto(en.index + 1) }, 'Jump'),
+                es.op && es.params && this.canEdit?.(es)
+                  ? h('button', { class: 'tbtn txt', type: 'button', title: 'Edit this version', onClick: () => this.editStep?.(es) }, 'Edit')
+                  : null,
+                h('button', { class: 'tbtn txt', type: 'button', title: 'Step actions', 'aria-label': `Step menu for version #${en.version}`, 'aria-haspopup': 'menu', onClick: (e) => this.stepMenu(es, e.currentTarget) }, '\u22ef'))),
+            codeBlock(es.code, 'fx-hist-code'));
+          list.append(item);
+        }
+        el.append(list);
+      }
+    }
     return el;
   }
 
