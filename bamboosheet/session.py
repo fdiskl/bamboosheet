@@ -5032,7 +5032,7 @@ class Session:
         if old and data is not None:
             if _signature(old.doc) == _signature(self._doc):
                 return {"path": str(old.path)}  # nothing new here: the file stays as it is, also with changes that were not loaded yet
-            if data == old.data and not old.keep and (old.base is None or any(d is old.base for d in self._hist[: self._pos + 1])):
+            if not old.keep and (old.base is None or any(d is old.base for d in self._hist[: self._pos + 1])):
                 try:
                     return self.save_script(str(old.path), overwrite=True, with_data=True, keep_data=True)
                 except Exists as e:  # a data file was changed, or is the person's own: all goes under a new name
