@@ -36,7 +36,7 @@ def test_the_script_is_saved_next_to_the_data_and_opened(s, tmp_path, opened):
     assert p.read_text() == s.script() and not s.state()["unsaved"]
 
 
-def test_our_own_script_is_updated_but_a_changed_one_is_kept(s, tmp_path, opened):
+def test_our_own_script_is_updated_in_place_without_creating_a_new_file(s, tmp_path, opened):
     s.open_editor()
     s.add_code("c = sales * 2")
     s.open_editor()
@@ -47,7 +47,9 @@ def test_our_own_script_is_updated_but_a_changed_one_is_kept(s, tmp_path, opened
     assert opened[-1] == p and p.read_text() == "mine" and s.editor_check()["changed"]
     s.add_code("d = 1")
     out = s.open_editor()
-    assert opened[-1] == tmp_path / "sales_2.py" and p.read_text() == "mine" and out["kept"] == "sales.py"
+    assert opened[-1] == p and out["path"] == str(p) and "kept" not in out
+    assert "d = 1" in p.read_text()
+    assert [f.name for f in sorted(tmp_path.glob("*.py"))] == ["sales.py"]
 
 
 def test_a_script_that_was_there_before_is_kept(s, tmp_path, opened):
