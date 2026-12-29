@@ -818,3 +818,94 @@ def merge(old: tuple, new: list) -> tuple:
     by_key = {key: (key, line, reads) for key, line, reads in (*old, *new)}
     ranked = order({k: (None, set(v[2])) for k, v in by_key.items()})
     return tuple(by_key[k] for k in ranked)
+
+
+def _find_assignments(code: str) -> dict[tuple[str, str], str]:
+    """Return {(sheet, col_label): rhs_source} for top-level `sheet["col"] = expr` assignments."""
+    try:
+        tree = ast.parse(code)
+    except SyntaxError:
+        return {}
+    found: dict[tuple[str, str], str] = {}
+    for stmt in tree.body:
+        if not isinstance(stmt, ast.Assign) or len(stmt.targets) != 1:
+            continue
+        target = stmt.targets[0]
+        if (
+            isinstance(target, ast.Subscript)
+            and isinstance(target.value, ast.Name)
+            and isinstance(target.slice, ast.Constant)
+            and isinstance(target.slice.value, str)
+        ):
+            src = ast.get_source_segment(code, stmt.value)
+            if src:
+                found[(target.value.id, target.slice.value)] = src
+    return found
+
+
+def sync_marker(code: str, ns: dict) -> str:
+    """Update stale `# fx sheet "col" =OLD` markers by decompiling matching `sheet["col"] = expr` code.
+
+    Only replaces a marker when:
+    - It is not `frozen` and is a column marker (JSON-quoted label).
+    - The old formula no longer matches the current column in `ns`.
+    - `decompile()` produces a formula that translates and evaluates to the exact same column values.
+    """
+    if "# fx " not in code:
+        return code
+    from .decompile import decompile
+
+    assigns = _find_assignments(code)
+    if not assigns:
+        return code
+    frames = _tables(ns)
+    frame_names = set(frames)
+    lines = code.split("\n")
+    changed_any = False
+
+    for idx, line in enumerate(lines):
+        m = _MARK.match(line)
+        if not m:
+            continue
+        sheet = m[1]
+        try:
+            label, end = json.JSONDecoder().raw_decode(m[2])
+        except ValueError:
+            continue
+        if not isinstance(label, str):
+            continue
+        rest = m[2][end:].strip()
+        if rest == FROZEN or not rest.startswith("="):
+            continue
+        rhs = assigns.get((sheet, label))
+        if not rhs:
+            continue
+        df = frames.get(sheet)
+        if df is None:
+            continue
+        pos = _positions(df)
+        if label not in pos:
+            continue
+        actual = df.iloc[:, pos[label]]
+        # Leave the marker alone if the existing formula still matches the column exactly.
+        try:
+            _, _, old_val = evaluate(ns, sheet, rest, label)
+            if _same(old_val, actual):
+                continue
+        except Exception:
+            pass
+        candidate = decompile(rhs, sheet, frames=frame_names)
+        if not candidate:
+            continue
+        try:
+            _, _, new_val = evaluate(ns, sheet, candidate, label)
+            if not _same(new_val, actual):
+                continue
+        except Exception:
+            continue
+        new_line = marker(sheet, label, candidate)
+        if new_line != line:
+            lines[idx] = new_line
+            changed_any = True
+
+    return "\n".join(lines) if changed_any else code

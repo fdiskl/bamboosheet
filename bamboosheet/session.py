@@ -1631,6 +1631,10 @@ class Session:
             try:
                 before = ns
                 ns, step = self._run_step(ns, step, reg, last.pop(step.id, None))
+                if self._loading and "# fx " in step.code:
+                    synced = live.sync_marker(step.code, ns)
+                    if synced != step.code:
+                        step = replace(step, code=synced)
                 if step.info and step.info.op in COUNTED_LABELS and step.info.params is not None:
                     step = self._recounted(step, before)
             except Stopped:
