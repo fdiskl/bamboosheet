@@ -1,0 +1,1593 @@
+namespace bamboosheet
+
+/// User-facing error with a clear sentence (equivalent to Python `OpError`).
+pub struct OpError {
+    pub message: str,
+    pub status: u16,
+    pub extra: Option<Json>,
+}
+
+pub fn op_err(msg: str) -> OpError {
+    OpError { message: msg.clone(), status: 400, extra: .None }
+}
+
+pub fn conflict_err(msg: str, move extra: Json) -> OpError {
+    OpError { message: msg.clone(), status: 409, extra: .Some(extra) }
+}
+
+/// Logical kind of a column as consumed by the BambooSheet frontend.
+@derive(Copy, std.Eq)
+pub enum ColKind {
+    Number,
+    Int,
+    Text,
+    Bool,
+    Date,
+    Category,
+    Other,
+}
+
+pub fn col_kind_name(k: ColKind) -> str {
+    match k {
+        .Number => "number",
+        .Int => "number",
+        .Text => "text",
+        .Bool => "bool",
+        .Date => "date",
+        .Category => "category",
+        .Other => "other",
+    }
+}
+
+pub fn col_kind_dtype(k: ColKind) -> str {
+    match k {
+        .Number => "float64",
+        .Int => "int64",
+        .Text => "str",
+        .Bool => "bool",
+        .Date => "datetime64[us]",
+        .Category => "category",
+        .Other => "object",
+    }
+}
+
+/// Typed cell value.
+pub enum Cell {
+    Null,
+    Int(i64),
+    Num(f64),
+    Bool(bool),
+    Text(str),
+    Date(str),
+}
+
+pub fn cell_is_null(c: Cell) -> bool {
+    match c {
+        .Null => true,
+        .Num(f) => is_nan_f64(f),
+        _ => false,
+    }
+}
+
+pub fn cell_to_f64(c: Cell) -> Option<f64> {
+    match c {
+        .Int(n) => .Some(n.to_f64()),
+        .Num(f) => if is_nan_f64(f) { .None } else { .Some(f) },
+        .Bool(b) => .Some(if b { 1.0 } else { 0.0 }),
+        .Text(s) => parse_loose_f64(s),
+        _ => .None,
+    }
+}
+
+pub fn cell_to_text(c: Cell) -> str {
+    match c {
+        .Null => "",
+        .Int(n) => std.text.show(n),
+        .Num(f) => format_f64_plain(f),
+        .Bool(b) => if b { "true" } else { "false" },
+        .Text(s) => s.clone(),
+        .Date(s) => s.clone(),
+    }
+}
+
+pub fn cell_write_json(c: Cell, limit: u64, mut out: std.bytes.Bytes) {
+    match c {
+        .Null => out.push_str("null"),
+        .Int(n) => {
+            if n >= -9007199254740992 && n <= 9007199254740992 {
+                out.push_i64(n)
+            } else {
+                out.push_byte('"')
+                out.push_i64(n)
+                out.push_byte('"')
+            }
+        }
+        .Num(f) => json_push_f64(mut out, f),
+        .Bool(b) => out.push_str(if b { "true" } else { "false" }),
+        .Text(s) => {
+            if limit > 0 && s.len() > limit {
+                out.push_str("{\"text\":")
+                json_push_str(mut out, truncate_utf8(s, limit))
+                out.push_str(",\"long\":true,\"cut\":true}")
+            } else {
+                json_push_str(mut out, s)
+            }
+        }
+        .Date(s) => json_push_str(mut out, s),
+    }
+}
+
+pub fn cell_to_json(c: Cell, limit: u64) -> Json {
+    match c {
+        .Null => Json.Null,
+        .Int(n) => {
+            if n >= -9007199254740992 && n <= 9007199254740992 {
+                Json.Int(n)
+            } else {
+                Json.Str(std.text.show(n))
+            }
+        }
+        .Num(f) => {
+            if is_nan_f64(f) {
+                Json.Null
+            } else if f == 1.0 / 0.0 {
+                Json.Str("inf")
+            } else if f == -1.0 / 0.0 {
+                Json.Str("-inf")
+            } else {
+                Json.Num(f)
+            }
+        }
+        .Bool(b) => Json.Bool(b),
+        .Text(s) => {
+            if limit > 0 && s.len() > limit {
+                let b = jb()
+                b.str("text", truncate_utf8(s, limit))
+                b.bool("long", true)
+                b.bool("cut", true)
+                b.build()
+            } else {
+                Json.Str(s.clone())
+            }
+        }
+        .Date(s) => Json.Str(s.clone()),
+    }
+}
+
+pub fn cell_eq(a: Cell, b: Cell) -> bool {
+    match (a, b) {
+        (.Null, .Null) => true,
+        (.Int(x), .Int(y)) => x == y,
+        (.Int(x), .Num(y)) => x.to_f64() == y,
+        (.Num(x), .Int(y)) => x == y.to_f64(),
+        (.Num(x), .Num(y)) => (is_nan_f64(x) && is_nan_f64(y)) || x == y,
+        (.Bool(x), .Bool(y)) => x == y,
+        (.Text(x), .Text(y)) => x == y,
+        (.Date(x), .Date(y)) => x == y,
+        _ => cell_to_text(a) == cell_to_text(b) && !cell_is_null(a) && !cell_is_null(b),
+    }
+}
+
+pub fn cell_cmp(a: Cell, b: Cell) -> std.Ordering {
+    let an = cell_is_null(a)
+    let bn = cell_is_null(b)
+    if an && bn { return .Equal }
+    if an { return .Greater }
+    if bn { return .Less }
+    match (cell_to_f64(a), cell_to_f64(b)) {
+        (.Some(x), .Some(y)) => {
+            if is_nan_f64(x) && is_nan_f64(y) { return .Equal }
+            if is_nan_f64(x) { return .Greater }
+            if is_nan_f64(y) { return .Less }
+            if x < y { .Less } else if x > y { .Greater } else { .Equal }
+        }
+        _ => {
+            let sa = cell_to_text(a)
+            let sb = cell_to_text(b)
+            if sa < sb { .Less } else if sa > sb { .Greater } else { .Equal }
+        }
+    }
+}
+
+pub fn truncate_utf8(s: str, limit: u64) -> str {
+    if s.len() <= limit { return s.clone() }
+    let end = s.floor_char_boundary(limit)
+    s[0..end].clone()
+}
+
+pub fn parse_loose_f64(raw: str) -> Option<f64> {
+    let t = raw.trim()
+    if t.is_empty() { return .None }
+    let cleaned = t.replace(",", "")
+    let v = std.num.parse_f64(cleaned) catch { _ => { return .None } }
+    .Some(v)
+}
+
+priv fn is_digit_at(t: str, i: u64) -> bool {
+    let c = t.byte(i)
+    c >= '0' && c <= '9'
+}
+
+pub fn parse_iso_date(raw: str) -> bool {
+    let t = raw.trim()
+    if t.len() < 10 { return false }
+    if !(is_digit_at(t, 0) && is_digit_at(t, 1) && is_digit_at(t, 2) && is_digit_at(t, 3) && t.byte(4) == '-' && is_digit_at(t, 5) && is_digit_at(t, 6) && t.byte(7) == '-' && is_digit_at(t, 8) && is_digit_at(t, 9)) {
+        return false
+    }
+    if t.len() == 10 { return true }
+    let sep = t.byte(10)
+    sep == ' ' || sep == 'T'
+}
+
+pub fn parse_cell_str(raw: str) -> Cell {
+    let t = raw.trim()
+    if t.is_empty() { return .Null }
+    let low = std.text.ascii_lower_str(t)
+    if low == "nan" || low == "null" || low == "none" || low == "na" || low == "n/a" || low == "nat" {
+        return .Null
+    }
+    if low == "true" { return .Bool(true) }
+    if low == "false" { return .Bool(false) }
+    if parse_iso_date(t) { return .Date(t) }
+    let iv = std.num.parse_i64(t) catch { _ => {
+        let fv = std.num.parse_f64(t) catch { _ => { return .Text(raw.clone()) } }
+        return .Num(fv)
+    } }
+    .Int(iv)
+}
+
+/// Filter chip displayed above a sheet in the UI.
+pub struct FilterChip {
+    pub id: i64,
+    pub label: str,
+    pub col: Option<u64>,
+}
+
+/// Columnar storage of one spreadsheet column.
+pub struct Column {
+    pub name: str,
+    pub kind: ColKind,
+    pub dtype: str,
+    pub formula: Option<str>,
+    pub was_formula: Option<str>,
+    pub format: Option<str>,
+    pub cells: Vec<Cell>,
+    pub cached_profile: Option<str> = .None,
+}
+
+pub fn infer_column_kind(cells: [Cell]) -> ColKind {
+    let n_int: u64 = 0
+    let n_num: u64 = 0
+    let n_bool: u64 = 0
+    let n_date: u64 = 0
+    let n_text: u64 = 0
+    let seen: u64 = 0
+    let limit = std.num.min(cells.len, 2000)
+    let i: u64 = 0
+    while i < limit {
+        match cells[i] {
+            .Null => {}
+            .Int(_) => { n_int += 1; seen += 1 }
+            .Num(f) => { if !is_nan_f64(f) { n_num += 1; seen += 1 } }
+            .Bool(_) => { n_bool += 1; seen += 1 }
+            .Date(_) => { n_date += 1; seen += 1 }
+            .Text(_) => { n_text += 1; seen += 1 }
+        }
+        i += 1
+    }
+    if seen == 0 { return .Text }
+    if n_text > 0 { return .Text }
+    if n_date == seen { return .Date }
+    if n_bool == seen { return .Bool }
+    if n_int + n_num == seen {
+        if n_num == 0 { return .Int }
+        return .Number
+    }
+    .Text
+}
+
+pub fn Column.from_strings(name: str, values: [str]) -> Column {
+    let cells: Vec<Cell> = Vec.with_capacity(values.len)
+    let i: u64 = 0
+    while i < values.len {
+        cells.push(parse_cell_str(values[i]))
+        i += 1
+    }
+    let kind = infer_column_kind(cells.view_of())
+    // Normalize Int -> Num if column has mixed int/float
+    if kind == .Number {
+        let j: u64 = 0
+        while j < cells.len() {
+            match cells[j] {
+                .Int(v) => cells[j] = .Num(v.to_f64()),
+                _ => {}
+            }
+            j += 1
+        }
+    }
+    Column {
+        name: name.clone(),
+        kind,
+        dtype: col_kind_dtype(kind),
+        formula: .None,
+        was_formula: .None,
+        format: .None,
+        cells,
+    }
+}
+
+pub fn Column.recompute_kind(mut col: Column) {
+    let kind = infer_column_kind(col.cells.view_of())
+    col.kind = kind
+    col.dtype = col_kind_dtype(kind)
+}
+
+/// A named spreadsheet table (equivalent to a pandas DataFrame).
+pub struct DataFrame {
+    pub name: str,
+    pub columns: Vec<Column>,
+    pub nrows: u64,
+    pub filters: Vec<FilterChip>,
+    pub view: Json,
+    pub x_row: Option<i64>,
+    pub source_path: Option<str>,
+    pub rev: u64,
+}
+
+pub fn DataFrame.empty(name: str) -> DataFrame {
+    DataFrame {
+        name: name.clone(),
+        columns: [],
+        nrows: 0,
+        filters: [],
+        view: Json.Obj([]),
+        x_row: .None,
+        source_path: .None,
+        rev: 1,
+    }
+}
+
+pub fn DataFrame.find_col(df: DataFrame, name: str) -> Option<u64> {
+    let i: u64 = 0
+    while i < df.columns.len() {
+        if df.columns[i].name == name {
+            return .Some(i)
+        }
+        i += 1
+    }
+    .None
+}
+
+pub fn DataFrame.col_index_from_json(df: DataFrame, v: Json) -> Option<u64> {
+    match v {
+        .Int(n) => {
+            if n >= 0 && n.to_u64() < df.columns.len() { .Some(n.to_u64()) } else { .None }
+        }
+        .Str(s) => df.find_col(s),
+        _ => .None,
+    }
+}
+
+pub fn DataFrame.unique_col_name(df: DataFrame, base: str) -> str {
+    let clean = if base.trim().is_empty() { "column" } else { base.clone() }
+    if df.find_col(clean) is .None {
+        return clean
+    }
+    let k: u64 = 2
+    loop {
+        let cand = "${clean}_${k}"
+        if df.find_col(cand) is .None {
+            return cand
+        }
+        k += 1
+        continue
+    }
+}
+
+@overflow(wrap)
+pub fn DataFrame.columns_key(df: DataFrame) -> str {
+    let h: u64 = 14695981039346656037
+    for c in df.columns {
+        let nb: [u8] = c.name
+        let i: u64 = 0
+        while i < nb.len {
+            h = (h ^ nb[i].to_u64()) * 1099511628211
+            i += 1
+        }
+        h = (h ^ c.dtype.len()) * 1099511628211
+    }
+    let hex = std.text.show(h & 0xffffff)
+    "${hex}.${df.rev}"
+}
+
+pub fn cell_kind_bucket(c: Cell) -> u8 {
+    match c {
+        .Null => 0,
+        .Int(_) => 1,
+        .Num(f) => if is_nan_f64(f) { 0 } else { 2 },
+        .Bool(_) => 3,
+        .Date(_) => 4,
+        .Text(_) => 5,
+    }
+}
+
+pub fn DataFrame.write_columns_json(df: DataFrame, mut out: std.bytes.Bytes) {
+    out.push_byte('[')
+    let i: u64 = 0
+    while i < df.columns.len() {
+        if i > 0 { out.push_byte(',') }
+        let c = df.columns[i]
+        out.push_str("{\"name\":")
+        json_push_str(mut out, c.name)
+        out.push_str(",\"kind\":")
+        json_push_str(mut out, col_kind_name(c.kind))
+        out.push_str(",\"dtype\":")
+        json_push_str(mut out, c.dtype)
+        if c.formula is .Some(f) {
+            out.push_str(",\"formula\":")
+            json_push_str(mut out, f)
+        }
+        if c.was_formula is .Some(wf) {
+            out.push_str(",\"was_formula\":")
+            json_push_str(mut out, wf)
+        }
+        if c.format is .Some(fm) {
+            out.push_str(",\"format\":")
+            json_push_str(mut out, fm)
+        }
+        out.push_byte('}')
+        i += 1
+    }
+    out.push_byte(']')
+}
+
+pub fn DataFrame.write_sheet_meta_json_with_key(df: DataFrame, ckey: str, include_cols: bool, mut out: std.bytes.Bytes) {
+    out.push_str("{\"name\":")
+    json_push_str(mut out, df.name)
+    out.push_str(",\"rows\":")
+    out.push_u64(df.nrows)
+    out.push_str(",\"columns_key\":")
+    json_push_str(mut out, ckey)
+    if include_cols {
+        out.push_str(",\"columns\":")
+        df.write_columns_json(mut out)
+    }
+    out.push_str(",\"range_index\":true,\"index_name\":\"\",\"index_kind\":\"range\",\"filters\":[")
+    let fi: u64 = 0
+    while fi < df.filters.len() {
+        if fi > 0 { out.push_byte(',') }
+        let f = df.filters[fi]
+        out.push_str("{\"id\":")
+        out.push_i64(f.id)
+        out.push_str(",\"label\":")
+        json_push_str(mut out, f.label)
+        out.push_str(",\"col\":")
+        match f.col {
+            .Some(ci) => out.push_u64(ci),
+            .None => out.push_str("null"),
+        }
+        out.push_byte('}')
+        fi += 1
+    }
+    out.push_str("],\"stale\":false,\"view\":")
+    json_encode_into(df.view, mut out)
+    out.push_str(",\"x_row\":")
+    match df.x_row {
+        .Some(xr) => out.push_i64(xr),
+        .None => out.push_str("null"),
+    }
+    out.push_byte('}')
+}
+
+pub fn DataFrame.write_sheet_meta_json(df: DataFrame, include_cols: bool, mut out: std.bytes.Bytes) {
+    df.write_sheet_meta_json_with_key(df.columns_key(), include_cols, mut out)
+}
+
+pub fn DataFrame.write_rows_json(df: DataFrame, rev: u64, start_in: i64, count_in: i64, c0_in: Option<i64>, c1_in: Option<i64>, mut out: std.bytes.Bytes) {
+    let start: u64 = if start_in < 0 { 0 } else { start_in.to_u64() }
+    if start > df.nrows { start = df.nrows }
+    let count: u64 = if count_in < 0 { 0 } else { std.num.min(count_in.to_u64(), 500) }
+    let stop: u64 = std.num.min(df.nrows, start + count)
+    let ncols = df.columns.len()
+    let c0: u64 = match c0_in {
+        .Some(v) => if v < 0 { 0 } else { std.num.min(v.to_u64(), ncols) },
+        .None => 0,
+    }
+    let c1: u64 = match c1_in {
+        .Some(v) => if v < 0 { 0 } else { std.num.min(v.to_u64(), ncols) },
+        .None => ncols,
+    }
+    if c1 < c0 { c1 = c0 }
+    // Omit redundant "index" string array because Blood sheets use range_index=true.
+    out.push_str("{\"rev\":")
+    out.push_u64(rev)
+    out.push_str(",\"start\":")
+    out.push_u64(start)
+    out.push_str(",\"rows\":[")
+    let r = start
+    while r < stop {
+        if r > start { out.push_byte(',') }
+        out.push_byte('[')
+        let c = c0
+        while c < c1 {
+            if c > c0 { out.push_byte(',') }
+            cell_write_json(df.columns[c].cells[r], 300, mut out)
+            c += 1
+        }
+        out.push_byte(']')
+        r += 1
+    }
+    out.push_byte(']')
+    if c0_in is .Some(_) || c1_in is .Some(_) {
+        out.push_str(",\"c0\":")
+        out.push_u64(c0)
+        out.push_str(",\"c1\":")
+        out.push_u64(c1)
+    }
+    out.push_byte('}')
+}
+
+pub fn DataFrame.write_cell_json(df: DataFrame, row: i64, col: i64, mut out: std.bytes.Bytes) fails { OpError } {
+    if row < 0 || row.to_u64() >= df.nrows || col < 0 || col.to_u64() >= df.columns.len() {
+        fail op_err("That cell is outside the sheet.")
+    }
+    let c = df.columns[col.to_u64()].cells[row.to_u64()]
+    out.push_str("{\"text\":")
+    json_push_str(mut out, cell_to_text(c))
+    out.push_str(",\"value\":")
+    cell_write_json(c, 0, mut out)
+    out.push_byte('}')
+}
+
+/// Column-major stats over one or more selection ranges, streaming directly to JSON.
+pub fn DataFrame.write_stats_ranges_json(df: DataFrame, ranges: [(i64, i64, i64, i64)], mut out: std.bytes.Bytes) {
+    let count: u64 = 0
+    let blank: u64 = 0
+    let nnum: u64 = 0
+    let sum: f64 = 0.0
+    let mn: f64 = 1.0 / 0.0
+    let mx: f64 = -1.0 / 0.0
+    if ranges.len == 1 {
+        let rg = ranges[0]
+        let r0: u64 = if rg.0 < 0 { 0 } else { rg.0.to_u64() }
+        let r1: u64 = if rg.1 < 0 { 0 } else { std.num.min(rg.1.to_u64() + 1, df.nrows) }
+        let c0: u64 = if rg.2 < 0 { 0 } else { rg.2.to_u64() }
+        let c1: u64 = if rg.3 < 0 { 0 } else { std.num.min(rg.3.to_u64() + 1, df.columns.len()) }
+        let c = c0
+        while c < c1 {
+            let cells = df.columns[c].cells.view_of()
+            let r = r0
+            while r < r1 {
+                match cells[r] {
+                    .Null => blank += 1,
+                    .Int(n) => {
+                        count += 1
+                        let v = n.to_f64()
+                        sum += v
+                        if v < mn { mn = v }
+                        if v > mx { mx = v }
+                        nnum += 1
+                    }
+                    .Num(v) => {
+                        if is_nan_f64(v) {
+                            blank += 1
+                        } else {
+                            count += 1
+                            if is_finite_f64(v) {
+                                sum += v
+                                if v < mn { mn = v }
+                                if v > mx { mx = v }
+                                nnum += 1
+                            }
+                        }
+                    }
+                    .Bool(bv) => {
+                        count += 1
+                        let v = if bv { 1.0 } else { 0.0 }
+                        sum += v
+                        if v < mn { mn = v }
+                        if v > mx { mx = v }
+                        nnum += 1
+                    }
+                    .Text(s) => {
+                        count += 1
+                        if parse_loose_f64(s) is .Some(v) && is_finite_f64(v) {
+                            sum += v
+                            if v < mn { mn = v }
+                            if v > mx { mx = v }
+                            nnum += 1
+                        }
+                    }
+                    .Date(_) => { count += 1 }
+                }
+                r += 1
+            }
+            c += 1
+        }
+    } else if ranges.len > 1 {
+        let ncols = df.columns.len()
+        let seen: Set<u64> = Set.new()
+        for rg in ranges {
+            let r0: u64 = if rg.0 < 0 { 0 } else { rg.0.to_u64() }
+            let r1: u64 = if rg.1 < 0 { 0 } else { std.num.min(rg.1.to_u64() + 1, df.nrows) }
+            let c0: u64 = if rg.2 < 0 { 0 } else { rg.2.to_u64() }
+            let c1: u64 = if rg.3 < 0 { 0 } else { std.num.min(rg.3.to_u64() + 1, ncols) }
+            let c = c0
+            while c < c1 {
+                let cells = df.columns[c].cells.view_of()
+                let r = r0
+                while r < r1 {
+                    let key = r * ncols + c
+                    if seen.insert(key) {
+                        let cell = cells[r]
+                        if cell_is_null(cell) {
+                            blank += 1
+                        } else {
+                            count += 1
+                            if cell_to_f64(cell) is .Some(v) && is_finite_f64(v) {
+                                sum += v
+                                if v < mn { mn = v }
+                                if v > mx { mx = v }
+                                nnum += 1
+                            }
+                        }
+                    }
+                    r += 1
+                }
+                c += 1
+            }
+        }
+    }
+    out.push_str("{\"count\":")
+    out.push_u64(count)
+    out.push_str(",\"blank\":")
+    out.push_u64(blank)
+    if nnum > 0 {
+        out.push_str(",\"sum\":")
+        json_push_f64(mut out, sum)
+        out.push_str(",\"mean\":")
+        json_push_f64(mut out, sum / nnum.to_f64())
+        out.push_str(",\"min\":")
+        json_push_f64(mut out, mn)
+        out.push_str(",\"max\":")
+        json_push_f64(mut out, mx)
+    }
+    out.push_byte('}')
+}
+
+pub fn DataFrame.columns_json(df: DataFrame) -> Json {
+    let arr: Vec<Json> = []
+    for c in df.columns {
+        let b = jb()
+        b.str("name", c.name)
+        b.str("label", c.name)
+        b.str("kind", col_kind_name(c.kind))
+        b.str("dtype", c.dtype)
+        b.opt_str("formula", c.formula)
+        if c.was_formula is .Some(wf) {
+            b.str("was_formula", wf)
+        }
+        b.opt_str("format", c.format)
+        arr.push(b.build())
+    }
+    Json.Arr(arr)
+}
+
+pub fn DataFrame.sheet_meta_json(df: DataFrame) -> Json {
+    let chips: Vec<Json> = []
+    for f in df.filters {
+        let cb = jb()
+        cb.int("id", f.id)
+        cb.str("label", f.label)
+        match f.col {
+            .Some(ci) => cb.u64("col", ci),
+            .None => cb.null("col"),
+        }
+        chips.push(cb.build())
+    }
+    let b = jb()
+    b.str("name", df.name)
+    b.u64("rows", df.nrows)
+    b.str("columns_key", df.columns_key())
+    b.val("columns", df.columns_json())
+    b.bool("range_index", true)
+    b.str("index_name", "")
+    b.str("index_kind", "range")
+    b.val("filters", Json.Arr(chips))
+    b.bool("stale", false)
+    b.val("view", df.view.clone())
+    b.opt_i64("x_row", df.x_row)
+    b.build()
+}
+
+pub fn DataFrame.rows_json(df: DataFrame, rev: u64, start_in: i64, count_in: i64, c0_in: Option<i64>, c1_in: Option<i64>) -> Json {
+    let start: u64 = if start_in < 0 { 0 } else { start_in.to_u64() }
+    if start > df.nrows { start = df.nrows }
+    let count: u64 = if count_in < 0 { 0 } else { std.num.min(count_in.to_u64(), 500) }
+    let stop: u64 = std.num.min(df.nrows, start + count)
+    let ncols = df.columns.len()
+    let c0: u64 = match c0_in {
+        .Some(v) => if v < 0 { 0 } else { std.num.min(v.to_u64(), ncols) },
+        .None => 0,
+    }
+    let c1: u64 = match c1_in {
+        .Some(v) => if v < 0 { 0 } else { std.num.min(v.to_u64(), ncols) },
+        .None => ncols,
+    }
+    if c1 < c0 { c1 = c0 }
+    let index_arr: Vec<Json> = []
+    let rows_arr: Vec<Json> = []
+    let r = start
+    while r < stop {
+        index_arr.push(Json.Str(std.text.show(r)))
+        let row_vals: Vec<Json> = Vec.with_capacity(c1 - c0)
+        let c = c0
+        while c < c1 {
+            row_vals.push(cell_to_json(df.columns[c].cells[r], 300))
+            c += 1
+        }
+        rows_arr.push(Json.Arr(row_vals))
+        r += 1
+    }
+    let b = jb()
+    b.u64("rev", rev)
+    b.u64("start", start)
+    b.val("index", Json.Arr(index_arr))
+    b.val("rows", Json.Arr(rows_arr))
+    if c0_in is .Some(_) || c1_in is .Some(_) {
+        b.u64("c0", c0)
+        b.u64("c1", c1)
+    }
+    b.build()
+}
+
+pub fn DataFrame.cell_json(df: DataFrame, row: i64, col: i64) -> Json fails { OpError } {
+    if row < 0 || row.to_u64() >= df.nrows || col < 0 || col.to_u64() >= df.columns.len() {
+        fail op_err("That cell is outside the sheet.")
+    }
+    let c = df.columns[col.to_u64()].cells[row.to_u64()]
+    let b = jb()
+    b.str("text", cell_to_text(c))
+    b.val("value", cell_to_json(c, 0))
+    b.build()
+}
+
+pub fn DataFrame.stats_json(df: DataFrame, r0_in: i64, r1_in: i64, c0_in: i64, c1_in: i64) -> Json {
+    let r0: u64 = if r0_in < 0 { 0 } else { r0_in.to_u64() }
+    let r1: u64 = if r1_in < 0 { 0 } else { std.num.min(r1_in.to_u64() + 1, df.nrows) }
+    let c0: u64 = if c0_in < 0 { 0 } else { c0_in.to_u64() }
+    let c1: u64 = if c1_in < 0 { 0 } else { std.num.min(c1_in.to_u64() + 1, df.columns.len()) }
+    let count: u64 = 0
+    let blank: u64 = 0
+    let nnum: u64 = 0
+    let sum: f64 = 0.0
+    let mn: f64 = 1.0 / 0.0
+    let mx: f64 = -1.0 / 0.0
+    let r = r0
+    while r < r1 {
+        let c = c0
+        while c < c1 {
+            let cell = df.columns[c].cells[r]
+            if cell_is_null(cell) {
+                blank += 1
+            } else {
+                count += 1
+                if cell_to_f64(cell) is .Some(v) && is_finite_f64(v) {
+                    sum += v
+                    if v < mn { mn = v }
+                    if v > mx { mx = v }
+                    nnum += 1
+                }
+            }
+            c += 1
+        }
+        r += 1
+    }
+    let b = jb()
+    b.u64("count", count)
+    b.u64("blank", blank)
+    if nnum > 0 {
+        b.num("sum", sum)
+        b.num("mean", sum / nnum.to_f64())
+        b.num("min", mn)
+        b.num("max", mx)
+    }
+    b.build()
+}
+
+pub fn DataFrame.copy_tsv(df: DataFrame, r0_in: i64, r1_in: i64, c0_in: i64, c1_in: i64) -> str {
+    let r0: u64 = if r0_in < 0 { 0 } else { r0_in.to_u64() }
+    let r1: u64 = if r1_in < 0 { 0 } else { std.num.min(r1_in.to_u64() + 1, df.nrows) }
+    let c0: u64 = if c0_in < 0 { 0 } else { c0_in.to_u64() }
+    let c1: u64 = if c1_in < 0 { 0 } else { std.num.min(c1_in.to_u64() + 1, df.columns.len()) }
+    let out = std.bytes.Bytes.new()
+    let r = r0
+    while r < r1 {
+        if r > r0 { out.push_byte('\n') }
+        let c = c0
+        while c < c1 {
+            if c > c0 { out.push_byte('\t') }
+            let t = cell_to_text(df.columns[c].cells[r]).replace("\t", " ").replace("\n", " ")
+            out.push_str(t)
+            c += 1
+        }
+        r += 1
+    }
+    out.to_str() catch { _ => "" }
+}
+
+pub fn DataFrame.unique_json(df: DataFrame, col_idx: u64, search: Option<str>, limit: u64) -> Json fails { OpError } {
+    if col_idx >= df.columns.len() {
+        fail op_err("Column index out of range.")
+    }
+    let col = df.columns[col_idx]
+    let counts: Map<str, u64> = Map.new()
+    let missing: u64 = 0
+    for c in col.cells {
+        if cell_is_null(c) {
+            missing += 1
+        } else {
+            let t = truncate_utf8(cell_to_text(c), 2000)
+            let prev = counts.lookup(t) ?? 0
+            counts.insert(t, prev + 1)
+        }
+    }
+    let q = match search {
+        .Some(s) => std.text.ascii_lower_str(s.trim()),
+        .None => "",
+    }
+    let pairs: Vec<(str, u64)> = []
+    let keys = counts.keys_view()
+    for k in keys {
+        if q.is_empty() || std.text.ascii_lower_str(k).contains(q) {
+            pairs.push((k.clone(), counts.lookup(k) ?? 0))
+        }
+    }
+    pairs.sort_by { a, b =>
+        if a.1 > b.1 { .Less } else if a.1 < b.1 { .Greater } else if a.0 < b.0 { .Less } else if a.0 > b.0 { .Greater } else { .Equal }
+    }
+    let out: Vec<Json> = []
+    let cap = std.num.min(pairs.len(), std.num.max(limit, 1))
+    let i: u64 = 0
+    while i < cap {
+        let p = pairs[i]
+        let vb = jb()
+        vb.str("value", p.0)
+        vb.str("text", p.0)
+        vb.u64("n", p.1)
+        out.push(vb.build())
+        i += 1
+    }
+    let b = jb()
+    b.val("values", Json.Arr(out))
+    b.u64("distinct", counts.len())
+    b.u64("missing", missing)
+    b.build()
+}
+
+pub fn DataFrame.find_json(df: DataFrame, text: str, start_row: Option<i64>, start_col: Option<i64>, dir: i64) -> Json {
+    let q = std.text.ascii_lower_str(text)
+    if q.is_empty() || df.nrows == 0 || df.columns.len() == 0 {
+        return jb().build()
+    }
+    let matches: Vec<(u64, u64)> = []
+    let r: u64 = 0
+    while r < df.nrows {
+        let c: u64 = 0
+        while c < df.columns.len() {
+            let t = std.text.ascii_lower_str(cell_to_text(df.columns[c].cells[r]))
+            if t.contains(q) {
+                matches.push((r, c))
+            }
+            c += 1
+        }
+        r += 1
+    }
+    if matches.is_empty() {
+        let b = jb()
+        b.int("total", 0)
+        return b.build()
+    }
+    let pick: u64 = 0
+    if start_row is .Some(sr) && start_col is .Some(sc) && sr >= 0 && sc >= 0 {
+        let sr_u = sr.to_u64()
+        let sc_u = sc.to_u64()
+        if dir >= 0 {
+            pick = 0
+            let i: u64 = 0
+            while i < matches.len() {
+                if matches[i].0 > sr_u || (matches[i].0 == sr_u && matches[i].1 > sc_u) {
+                    pick = i
+                    break
+                }
+                i += 1
+            }
+        } else {
+            pick = matches.len() - 1
+            let i: u64 = matches.len()
+            while i > 0 {
+                i -= 1
+                if matches[i].0 < sr_u || (matches[i].0 == sr_u && matches[i].1 < sc_u) {
+                    pick = i
+                    break
+                }
+            }
+        }
+    }
+    let m = matches[pick]
+    let b = jb()
+    b.u64("row", m.0)
+    b.u64("col", m.1)
+    b.u64("index", pick + 1)
+    b.u64("total", matches.len())
+    b.build()
+}
+
+pub fn col_memory_bytes(col: Column) -> u64 {
+    let total: u64 = 64
+    for c in col.cells {
+        total += match c {
+            .Null => 8,
+            .Int(_) => 8,
+            .Num(_) => 8,
+            .Bool(_) => 1,
+            .Text(s) => 24 + s.len(),
+            .Date(s) => 24 + s.len(),
+        }
+    }
+    total
+}
+
+/// In-place Hoare quickselect (O(n) average) so numeric profile median avoids full sort.
+priv fn quickselect_f64(mut a: Vec<f64>, k: u64) -> f64 {
+    let n = a.len()
+    if n == 0 { return 0.0 }
+    let lo: u64 = 0
+    let hi: u64 = n - 1
+    while lo < hi {
+        let mid = lo + ((hi - lo) >> 1)
+        let pivot = a[mid]
+        let i = lo
+        let j = hi
+        loop {
+            while a[i] < pivot { i += 1 }
+            while a[j] > pivot { j -= 1 }
+            if i <= j {
+                let tmp = a[i]
+                a[i] = a[j]
+                a[j] = tmp
+                if j == 0 { i += 1; break }
+                i += 1
+                j -= 1
+                continue
+            }
+            break
+        }
+        if k <= j {
+            hi = j
+        } else if k >= i {
+            lo = i
+        } else {
+            return a[k]
+        }
+    }
+    a[k]
+}
+
+/// Computes the cached JSON suffix for a column profile (everything after `{"col":N,`).
+/// Numeric columns use single-pass aggregates + O(n) quickselect median (no full sort).
+pub fn col_profile_body(col: Column) -> str {
+    let out = std.bytes.Bytes.with_capacity(512)
+    let total = col.cells.len()
+    let is_num_col = col.kind == .Number || col.kind == .Int
+    if is_num_col {
+        let missing: u64 = 0
+        let nums: Vec<f64> = Vec.with_capacity(total)
+        let seen_bits: Set<u64> = Set.new()
+        let mn: f64 = 1.0 / 0.0
+        let mx: f64 = -1.0 / 0.0
+        let sum: f64 = 0.0
+        let cells = col.cells.view_of()
+        let i: u64 = 0
+        while i < total {
+            match cells[i] {
+                .Null => missing += 1,
+                .Int(n) => {
+                    let v = n.to_f64()
+                    nums.push(v)
+                    sum += v
+                    if v < mn { mn = v }
+                    if v > mx { mx = v }
+                    let nv = if v == 0.0 { 0.0 } else { v }
+                    let _ = seen_bits.insert(std.f64.to_bits(nv))
+                }
+                .Num(f) => {
+                    if is_nan_f64(f) {
+                        missing += 1
+                    } else if is_finite_f64(f) {
+                        nums.push(f)
+                        sum += f
+                        if f < mn { mn = f }
+                        if f > mx { mx = f }
+                        let nv = if f == 0.0 { 0.0 } else { f }
+                        let _ = seen_bits.insert(std.f64.to_bits(nv))
+                    }
+                }
+                .Bool(bv) => {
+                    let v = if bv { 1.0 } else { 0.0 }
+                    nums.push(v)
+                    sum += v
+                    if v < mn { mn = v }
+                    if v > mx { mx = v }
+                    let _ = seen_bits.insert(std.f64.to_bits(v))
+                }
+                .Text(s) => {
+                    if parse_loose_f64(s) is .Some(v) && is_finite_f64(v) {
+                        nums.push(v)
+                        sum += v
+                        if v < mn { mn = v }
+                        if v > mx { mx = v }
+                        let nv = if v == 0.0 { 0.0 } else { v }
+                        let _ = seen_bits.insert(std.f64.to_bits(nv))
+                    }
+                }
+                .Date(_) => {}
+            }
+            i += 1
+        }
+        let n = nums.len()
+        let unique = seen_bits.len()
+        let mean: f64 = 0.0
+        let med: f64 = 0.0
+        let sd: f64 = 0.0
+        if n > 0 {
+            mean = sum / n.to_f64()
+            let var_sum: f64 = 0.0
+            let j: u64 = 0
+            while j < n {
+                let d = nums[j] - mean
+                var_sum += d * d
+                j += 1
+            }
+            sd = if n > 1 { (var_sum / (n - 1).to_f64()).sqrt() } else { 0.0 }
+        }
+        out.push_str("\"kind\":")
+        json_push_str(mut out, col_kind_name(col.kind))
+        out.push_str(",\"dtype\":")
+        json_push_str(mut out, col.dtype)
+        out.push_str(",\"count\":")
+        out.push_u64(total)
+        out.push_str(",\"missing\":")
+        out.push_u64(missing)
+        out.push_str(",\"unique\":")
+        out.push_u64(unique)
+        if n > 0 {
+            let hist_bins: Vec<u64> = Vec.filled(12, 0)
+            let span = mx - mn
+            if span > 0.0 {
+                let inv_span = 12.0 / span
+                let j: u64 = 0
+                while j < n {
+                    let idx_f = (nums[j] - mn) * inv_span
+                    let idx = if idx_f < 0.0 { 0 } else { std.num.min(idx_f.floor().to_u64(), 11) }
+                    hist_bins[idx] = hist_bins[idx] + 1
+                    j += 1
+                }
+            }
+            med = if n % 2 == 1 {
+                quickselect_f64(mut nums, n / 2)
+            } else {
+                let hi_m = quickselect_f64(mut nums, n / 2)
+                let lo_m = nums[0]
+                let j: u64 = 1
+                while j < n / 2 {
+                    if nums[j] > lo_m { lo_m = nums[j] }
+                    j += 1
+                }
+                (lo_m + hi_m) * 0.5
+            }
+            out.push_str(",\"min\":")
+            json_push_f64(mut out, mn)
+            out.push_str(",\"max\":")
+            json_push_f64(mut out, mx)
+            out.push_str(",\"mean\":")
+            json_push_f64(mut out, mean)
+            out.push_str(",\"median\":")
+            json_push_f64(mut out, med)
+            out.push_str(",\"std\":")
+            json_push_f64(mut out, sd)
+            out.push_str(",\"sum\":")
+            json_push_f64(mut out, sum)
+            out.push_str(",\"bars\":[")
+            if span == 0.0 {
+                out.push_str("{\"label\":")
+                json_push_str(mut out, format_f64_plain(mn))
+                out.push_str(",\"n\":")
+                out.push_u64(n)
+                out.push_str(",\"lo\":")
+                json_push_f64(mut out, mn)
+                out.push_str(",\"hi\":")
+                json_push_f64(mut out, mx)
+                out.push_byte('}')
+            } else {
+                let bi: u64 = 0
+                while bi < 12 {
+                    if bi > 0 { out.push_byte(',') }
+                    let lo = mn + span * bi.to_f64() / 12.0
+                    let hi = mn + span * (bi + 1).to_f64() / 12.0
+                    out.push_str("{\"label\":")
+                    json_push_str(mut out, "${format_f64_plain(lo)} – ${format_f64_plain(hi)}")
+                    out.push_str(",\"n\":")
+                    out.push_u64(hist_bins[bi])
+                    out.push_str(",\"lo\":")
+                    json_push_f64(mut out, lo)
+                    out.push_str(",\"hi\":")
+                    json_push_f64(mut out, hi)
+                    out.push_byte('}')
+                    bi += 1
+                }
+            }
+            out.push_str("]}")
+        } else {
+            out.push_str(",\"bars\":[]}")
+        }
+        return out.to_str() catch { _ => "\"bars\":[]}" }
+    }
+
+    // Non-numeric column: borrow Text/Date directly & use update_or_insert_str (no extra clones)
+    let missing: u64 = 0
+    let counts: Map<str, u64> = Map.new()
+    let cells = col.cells.view_of()
+    let i: u64 = 0
+    while i < total {
+        match cells[i] {
+            .Null => missing += 1,
+            .Text(s) => {
+                counts.update_or_insert_str(s, || -> u64 { 1 }, |mut v: u64| { v += 1 })
+            }
+            .Date(s) => {
+                counts.update_or_insert_str(s, || -> u64 { 1 }, |mut v: u64| { v += 1 })
+            }
+            .Num(f) => {
+                if is_nan_f64(f) {
+                    missing += 1
+                } else {
+                    let t = format_f64_plain(f)
+                    counts.update_or_insert_str(t, || -> u64 { 1 }, |mut v: u64| { v += 1 })
+                }
+            }
+            .Int(n) => {
+                let t = std.text.show(n)
+                counts.update_or_insert_str(t, || -> u64 { 1 }, |mut v: u64| { v += 1 })
+            }
+            .Bool(bv) => {
+                let t = if bv { "true" } else { "false" }
+                counts.update_or_insert_str(t, || -> u64 { 1 }, |mut v: u64| { v += 1 })
+            }
+        }
+        i += 1
+    }
+    out.push_str("\"kind\":")
+    json_push_str(mut out, col_kind_name(col.kind))
+    out.push_str(",\"dtype\":")
+    json_push_str(mut out, col.dtype)
+    out.push_str(",\"count\":")
+    out.push_u64(total)
+    out.push_str(",\"missing\":")
+    out.push_u64(missing)
+    out.push_str(",\"unique\":")
+    out.push_u64(counts.len())
+    out.push_str(",\"bars\":[")
+    let pairs = counts.into_entries()
+    pairs.sort_by { a, c => if a.1 > c.1 { .Less } else if a.1 < c.1 { .Greater } else if a.0 < c.0 { .Less } else if a.0 > c.0 { .Greater } else { .Equal } }
+    let cap = std.num.min(pairs.len(), 12)
+    let pi: u64 = 0
+    while pi < cap {
+        if pi > 0 { out.push_byte(',') }
+        out.push_str("{\"label\":")
+        json_push_str(mut out, pairs[pi].0)
+        out.push_str(",\"n\":")
+        out.push_u64(pairs[pi].1)
+        out.push_byte('}')
+        pi += 1
+    }
+    out.push_str("]}")
+    out.to_str() catch { _ => "\"bars\":[]}" }
+}
+
+/// Emit profiles for `cols`, computing missing ones on demand.
+pub fn DataFrame.write_profiles_json(mut df: DataFrame, rev: u64, cols: [i64], mut out: std.bytes.Bytes) {
+    out.push_str("{\"rev\":")
+    out.push_u64(rev)
+    out.push_str(",\"profiles\":[")
+    let emitted: u64 = 0
+    for ci in cols {
+        if ci >= 0 && ci.to_u64() < df.columns.len() {
+            let idx = ci.to_u64()
+            if df.columns[idx].cached_profile is .None {
+                df.columns[idx].cached_profile = .Some(col_profile_body(df.columns[idx]))
+            }
+            if emitted > 0 { out.push_byte(',') }
+            out.push_str("{\"col\":")
+            out.push_u64(idx)
+            out.push_byte(',')
+            if df.columns[idx].cached_profile is .Some(body) {
+                out.push_str(body)
+            } else {
+                out.push_str("\"bars\":[]}")
+            }
+            emitted += 1
+        }
+    }
+    out.push_str("]}")
+}
+
+/// Emit only ALREADY-cached profiles (never blocks a mutation reply recomputing a 100k histogram inline).
+pub fn DataFrame.write_profiles_cached_json(df: DataFrame, rev: u64, cols: [i64], mut out: std.bytes.Bytes) {
+    out.push_str("{\"rev\":")
+    out.push_u64(rev)
+    out.push_str(",\"profiles\":[")
+    let emitted: u64 = 0
+    for ci in cols {
+        if ci >= 0 && ci.to_u64() < df.columns.len() {
+            let idx = ci.to_u64()
+            if df.columns[idx].cached_profile is .Some(body) {
+                if emitted > 0 { out.push_byte(',') }
+                out.push_str("{\"col\":")
+                out.push_u64(idx)
+                out.push_byte(',')
+                out.push_str(body)
+                emitted += 1
+            }
+        }
+    }
+    out.push_str("]}")
+}
+
+pub fn col_profile_json(col: Column, col_idx: u64) -> Json {
+    let missing: u64 = 0
+    let seen: Set<str> = Set.new()
+    let nums: Vec<f64> = []
+    let counts: Map<str, u64> = Map.new()
+    for c in col.cells {
+        if cell_is_null(c) {
+            missing += 1
+        } else {
+            let t = cell_to_text(c)
+            seen.insert(t.clone())
+            let prev = counts.lookup(t) ?? 0
+            counts.insert(t, prev + 1)
+            if cell_to_f64(c) is .Some(v) && is_finite_f64(v) {
+                nums.push(v)
+            }
+        }
+    }
+    let b = jb()
+    b.u64("col", col_idx)
+    b.str("kind", col_kind_name(col.kind))
+    b.str("dtype", col.dtype)
+    b.u64("count", col.cells.len())
+    b.u64("missing", missing)
+    b.u64("unique", seen.len())
+    let bars: Vec<Json> = []
+    if (col.kind == .Number || col.kind == .Int) && !nums.is_empty() {
+        nums.sort_by { a, c => if a < c { .Less } else if a > c { .Greater } else { .Equal } }
+        let mn = nums[0]
+        let mx = nums[nums.len() - 1]
+        let sum: f64 = 0.0
+        for v in nums { sum += v }
+        let mean = sum / nums.len().to_f64()
+        let med = if nums.len() % 2 == 1 { nums[nums.len() / 2] } else { (nums[nums.len() / 2 - 1] + nums[nums.len() / 2]) / 2.0 }
+        let var_sum: f64 = 0.0
+        for v in nums { let d = v - mean; var_sum += d * d }
+        let sd = if nums.len() > 1 { (var_sum / (nums.len() - 1).to_f64()).sqrt() } else { 0.0 }
+        b.num("min", mn)
+        b.num("max", mx)
+        b.num("mean", mean)
+        b.num("median", med)
+        b.num("std", sd)
+        b.num("sum", sum)
+        let nbins: u64 = 12
+        let span = mx - mn
+        if span == 0.0 {
+            let bb = jb()
+            bb.str("label", format_f64_plain(mn))
+            bb.u64("n", nums.len())
+            bb.num("lo", mn)
+            bb.num("hi", mx)
+            bars.push(bb.build())
+        } else {
+            let hist: Vec<u64> = Vec.filled(nbins, 0)
+            for v in nums {
+                let idx_f = ((v - mn) / span) * nbins.to_f64()
+                let idx = if idx_f < 0.0 { 0 } else { std.num.min(idx_f.floor().to_u64(), nbins - 1) }
+                hist[idx] = hist[idx] + 1
+            }
+            let bi: u64 = 0
+            while bi < nbins {
+                let lo = mn + span * bi.to_f64() / nbins.to_f64()
+                let hi = mn + span * (bi + 1).to_f64() / nbins.to_f64()
+                let bb = jb()
+                bb.str("label", "${format_f64_plain(lo)} – ${format_f64_plain(hi)}")
+                bb.u64("n", hist[bi])
+                bb.num("lo", lo)
+                bb.num("hi", hi)
+                bars.push(bb.build())
+                bi += 1
+            }
+        }
+    } else {
+        let pairs: Vec<(str, u64)> = []
+        for k in counts.keys_view() {
+            pairs.push((k.clone(), counts.lookup(k) ?? 0))
+        }
+        pairs.sort_by { a, c => if a.1 > c.1 { .Less } else if a.1 < c.1 { .Greater } else if a.0 < c.0 { .Less } else { .Greater } }
+        let cap = std.num.min(pairs.len(), 12)
+        let i: u64 = 0
+        while i < cap {
+            let bb = jb()
+            bb.str("label", pairs[i].0)
+            bb.u64("n", pairs[i].1)
+            bars.push(bb.build())
+            i += 1
+        }
+    }
+    b.val("bars", Json.Arr(bars))
+    b.build()
+}
+
+pub fn DataFrame.overview_json(df: DataFrame) -> Json {
+    let total_mem: u64 = 0
+    let cols_arr: Vec<Json> = []
+    let i: u64 = 0
+    while i < df.columns.len() {
+        let col = df.columns[i]
+        let missing: u64 = 0
+        let seen: Set<str> = Set.new()
+        for c in col.cells {
+            if cell_is_null(c) { missing += 1 } else { seen.insert(cell_to_text(c)) }
+        }
+        let mem = col_memory_bytes(col)
+        total_mem += mem
+        let cb = jb()
+        cb.u64("col", i)
+        cb.str("name", col.name)
+        cb.u64("missing", missing)
+        cb.u64("distinct", seen.len())
+        cb.u64("memory", mem)
+        cols_arr.push(cb.build())
+        i += 1
+    }
+    let b = jb()
+    b.u64("rows", df.nrows)
+    b.u64("memory", total_mem)
+    b.val("columns", Json.Arr(cols_arr))
+    b.build()
+}
+
+pub fn DataFrame.columns_table_json(df: DataFrame, search: Option<str>, kind_filter: Option<str>, offset: u64, limit: u64) -> Json {
+    let q = match search { .Some(s) => std.text.ascii_lower_str(s.trim()), .None => "" }
+    let kf = match kind_filter { .Some(s) => std.text.ascii_lower_str(s.trim()), .None => "" }
+    let all_rows: Vec<Json> = []
+    let i: u64 = 0
+    while i < df.columns.len() {
+        let col = df.columns[i]
+        let kname = col_kind_name(col.kind)
+        if !q.is_empty() && !std.text.ascii_lower_str(col.name).contains(q) { i += 1; continue }
+        if !kf.is_empty() && kf != "all" && kname != kf { i += 1; continue }
+        let missing: u64 = 0
+        let seen: Set<str> = Set.new()
+        let sample = ""
+        for c in col.cells {
+            if cell_is_null(c) {
+                missing += 1
+            } else {
+                let t = cell_to_text(c)
+                if sample.is_empty() { sample = truncate_utf8(t, 40) }
+                seen.insert(t)
+            }
+        }
+        let share = if df.nrows > 0 { missing.to_f64() / df.nrows.to_f64() } else { 0.0 }
+        let rb = jb()
+        rb.u64("col", i)
+        rb.str("name", col.name)
+        rb.str("kind", kname)
+        rb.str("dtype", col.dtype)
+        rb.u64("missing", missing)
+        rb.num("missing_share", share)
+        rb.u64("unique", seen.len())
+        rb.str("sample", sample)
+        rb.u64("memory", col_memory_bytes(col))
+        all_rows.push(rb.build())
+        i += 1
+    }
+    let total = all_rows.len()
+    let start = std.num.min(offset, total)
+    let end = std.num.min(start + limit, total)
+    let page: Vec<Json> = []
+    let j = start
+    while j < end {
+        page.push(all_rows[j].clone())
+        j += 1
+    }
+    let b = jb()
+    b.val("rows", Json.Arr(page))
+    b.u64("total", total)
+    b.u64("offset", start)
+    b.build()
+}
+
+pub fn DataFrame.suggestions_json(df: DataFrame) -> Json {
+    let items: Vec<Json> = []
+    // 1. Duplicate rows check
+    if df.nrows > 1 {
+        let seen: Set<str> = Set.new()
+        let dups: u64 = 0
+        let r: u64 = 0
+        while r < df.nrows {
+            let key = std.bytes.Bytes.new()
+            for col in df.columns {
+                key.push_str(cell_to_text(col.cells[r]))
+                key.push_byte(31)
+            }
+            let ks = key.to_str() catch { _ => "" }
+            if !seen.insert(ks) {
+                dups += 1
+            }
+            r += 1
+        }
+        if dups > 0 {
+            let sb = jb()
+            sb.str("id", "dup_rows")
+            sb.str("kind", "duplicates")
+            sb.str("title", "Remove ${dups} duplicate row(s)")
+            sb.str("detail", "${dups} exact duplicate rows found.")
+            sb.str("op", "drop_duplicates")
+            sb.val("params", Json.Obj([]))
+            items.push(sb.build())
+        }
+    }
+    // 2. Column-level suggestions
+    let ci: u64 = 0
+    while ci < df.columns.len() {
+        let col = df.columns[ci]
+        let missing: u64 = 0
+        let leading_ws: u64 = 0
+        let lowers: Set<str> = Set.new()
+        let exacts: Set<str> = Set.new()
+        for c in col.cells {
+            if cell_is_null(c) {
+                missing += 1
+            } else {
+                let t = cell_to_text(c)
+                exacts.insert(t.clone())
+                lowers.insert(std.text.ascii_lower_str(t.trim()))
+                if t != t.trim() {
+                    leading_ws += 1
+                }
+            }
+        }
+        if missing > 0 {
+            let sb = jb()
+            sb.str("id", "missing_${ci}")
+            sb.str("kind", "missing")
+            sb.u64("col", ci)
+            sb.str("title", "${missing} missing value(s) in ${col.name}")
+            sb.str("detail", "Fill or drop blank cells in \"${col.name}\".")
+            sb.str("op", "fill_missing")
+            let pb = jb()
+            pb.u64("col", ci)
+            pb.str("how", if col.kind == .Number || col.kind == .Int { "median" } else { "value" })
+            sb.val("params", pb.build())
+            items.push(sb.build())
+        }
+        if leading_ws > 0 {
+            let sb = jb()
+            sb.str("id", "ws_${ci}")
+            sb.str("kind", "spaces")
+            sb.u64("col", ci)
+            sb.str("title", "Trim extra spaces in ${col.name}")
+            sb.str("detail", "${leading_ws} cell(s) have leading or trailing spaces.")
+            sb.str("op", "text")
+            let pb = jb()
+            pb.u64("col", ci)
+            pb.str("action", "strip")
+            sb.val("params", pb.build())
+            items.push(sb.build())
+        }
+        if (col.kind == .Text || col.kind == .Category) && exacts.len() > lowers.len() && lowers.len() <= 50 {
+            let sb = jb()
+            sb.str("id", "case_${ci}")
+            sb.str("kind", "case")
+            sb.u64("col", ci)
+            sb.str("title", "Unify capitalization in ${col.name}")
+            sb.str("detail", "Some values differ only by letter case.")
+            sb.str("op", "text")
+            let pb = jb()
+            pb.u64("col", ci)
+            pb.str("action", "title")
+            sb.val("params", pb.build())
+            items.push(sb.build())
+        }
+        ci += 1
+    }
+    let b = jb()
+    b.val("items", Json.Arr(items))
+    b.build()
+}
+
+pub fn DataFrame.similar_values_json(df: DataFrame, col_idx: u64) -> Json fails { OpError } {
+    if col_idx >= df.columns.len() { fail op_err("Column index out of range.") }
+    let col = df.columns[col_idx]
+    let counts: Map<str, u64> = Map.new()
+    for c in col.cells {
+        if !cell_is_null(c) {
+            let t = cell_to_text(c)
+            counts.insert(t.clone(), (counts.lookup(t) ?? 0) + 1)
+        }
+    }
+    let by_norm: Map<str, Vec<(str, u64)>> = Map.new()
+    for k in counts.keys_view() {
+        let norm = std.text.ascii_lower_str(k.trim())
+        let group = by_norm.lookup(norm) ?? []
+        group.push((k.clone(), counts.lookup(k) ?? 0))
+        by_norm.insert(norm, group)
+    }
+    let groups: Vec<Json> = []
+    for norm in by_norm.keys_view() {
+        let g = by_norm.lookup(norm) ?? []
+        if g.len() > 1 {
+            let vals: Vec<Json> = []
+            for p in g {
+                let vb = jb()
+                vb.str("value", p.0)
+                vb.u64("n", p.1)
+                vals.push(vb.build())
+            }
+            let gb = jb()
+            gb.str("target", g[0].0)
+            gb.val("values", Json.Arr(vals))
+            groups.push(gb.build())
+        }
+    }
+    let b = jb()
+    b.val("groups", Json.Arr(groups))
+    b.build()
+}
+
+pub fn DataFrame.row_at_map(df: DataFrame, r: u64) -> Map<str, Cell> {
+    let m: Map<str, Cell> = Map.new()
+    for c in df.columns {
+        m.insert(c.name.clone(), c.cells[r].clone())
+    }
+    m
+}
+
+pub fn DataFrame.subset_rows(df: DataFrame, indices: [u64]) -> DataFrame {
+    let new_cols: Vec<Column> = Vec.with_capacity(df.columns.len())
+    for col in df.columns {
+        let nc: Vec<Cell> = Vec.with_capacity(indices.len)
+        for ri in indices {
+            nc.push(col.cells[ri].clone())
+        }
+        new_cols.push(Column {
+            name: col.name.clone(),
+            kind: col.kind,
+            dtype: col.dtype.clone(),
+            formula: col.formula.clone(),
+            was_formula: col.was_formula.clone(),
+            format: col.format.clone(),
+            cells: nc,
+        })
+    }
+    DataFrame {
+        name: df.name.clone(),
+        columns: new_cols,
+        nrows: indices.len,
+        filters: df.filters.clone(),
+        view: df.view.clone(),
+        x_row: df.x_row,
+        source_path: df.source_path.clone(),
+        rev: df.rev + 1,
+    }
+}

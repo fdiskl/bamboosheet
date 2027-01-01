@@ -1,0 +1,161 @@
+namespace bamboosheet
+
+test "json roundtrip and strict float encoding" {
+    let raw = "{\"name\":\"sales\",\"rows\":1200,\"ok\":true,\"items\":[1,2.5,null]}"
+    let parsed = parse_json(raw)?
+    assert json_get_str(parsed, "name", "") == "sales"
+    assert json_get_i64(parsed, "rows", 0) == 1200
+    assert json_get_bool(parsed, "ok", false)
+    let encoded = json_encode(parsed)
+    assert encoded.contains("\"name\":\"sales\"")
+    assert format_f64(0.0 / 0.0) == "null"
+    assert format_f64(1.0 / 0.0) == "\"inf\""
+    assert format_f64(-1.0 / 0.0) == "\"-inf\""
+}
+
+test "csv parse, infer types, and encode roundtrip" {
+    let csv_text = "date,region,price,qty,active\n2024-01-01,East,10.5,4,true\n2024-01-02,West,7.25,2,false\n"
+    let bs = std.bytes.of_str(csv_text)
+    let df = parse_csv_bytes(bs.view_of(), "sales", .None, true, .None)?
+    assert df.nrows == 2
+    assert df.columns.len() == 5
+    assert df.columns[0].kind == .Date
+    assert df.columns[1].kind == .Text
+    assert df.columns[2].kind == .Number
+    assert df.columns[3].kind == .Int
+    assert df.columns[4].kind == .Bool
+    let out = encode_csv_bytes(df, ',')
+    let out_s = std.text.from_utf8_slice(out.view_of())?
+    assert out_s.contains("date,region,price,qty,active")
+    assert out_s.contains("2024-01-01,East,10.5,4,true")
+}
+
+test "xlsx export and re-import roundtrip" {
+    let csv_text = "product,price,qty\nWidget,12.5,3\nGizmo,8,5\n"
+    let bs = std.bytes.of_str(csv_text)
+    let df = parse_csv_bytes(bs.view_of(), "items", .None, true, .None)?
+    let one: Vec<DataFrame> = [df]
+    let xlsx_bytes = encode_xlsx_bytes(one.view_of())?
+    assert xlsx_bytes.len() > 100
+    let loaded = parse_xlsx_bytes(xlsx_bytes.view_of(), "items")?
+    assert loaded.nrows == 2
+    assert loaded.columns.len() == 3
+    assert loaded.columns[0].name == "product"
+    assert cell_to_text(loaded.columns[0].cells[0]) == "Widget"
+    assert cell_to_text(loaded.columns[1].cells[0]) == "12.5"
+    assert cell_to_text(loaded.columns[2].cells[1]) == "5"
+}
+
+test "formula tokenizer, evaluator, and pandas codegen" {
+    let csv_text = "price,qty,discount,name\n10,5,0.1,alice\n20,2,0,bob\n"
+    let bs = std.bytes.of_str(csv_text)
+    let df = parse_csv_bytes(bs.view_of(), "sales", .None, true, .None)?
+    let named: Map<str, Cell> = Map.new()
+    named.insert("tax", .Num(0.2))
+    let col = eval_formula_column(df, "total", "[price] * [qty] * (1 - [discount])", named)?
+    assert col.cells.len() == 2
+    assert (cell_to_f64(col.cells[0]) ?? 0.0) == 45.0
+    assert (cell_to_f64(col.cells[1]) ?? 0.0) == 40.0
+    let prog = parse_formula("IF([qty] > 3, UPPER([name]), LOWER([name]))")?
+    let r0 = eval_formula_row(prog, prog.root, df, 0, named)?
+    let r1 = eval_formula_row(prog, prog.root, df, 1, named)?
+    assert cell_to_text(r0) == "ALICE"
+    assert cell_to_text(r1) == "bob"
+    let py = formula_to_pandas(prog, prog.root, "sales")
+    assert py.contains("np.where")
+    let tax_col = eval_formula_column(df, "taxed", "[price] * (1 + $$tax)", named)?
+    assert (cell_to_f64(tax_col.cells[0]) ?? 0.0) == 12.0
+}
+
+test "session ops, undo, redo, and replay" {
+    let s = Session.new(".", "bamboosheet/static", "bamboosheet/data/sales.csv")
+    let csv_text = "region,price,qty\nEast,10,2\nWest,20,3\nEast,15,4\nEast,10,2\n"
+    let bs = std.bytes.of_str(csv_text)
+    let _ = s.load_bytes("orders.csv", bs.view_of(), true, .None)?
+    assert s.sheets.len() == 1
+    assert s.sheets[0].nrows == 4
+
+    // Drop duplicate
+    let _ = s.add_op("drop_duplicates", .Some("orders"), jb().build())?
+    assert s.sheets[0].nrows == 3
+
+    // Sort descending by price
+    let sb = jb()
+    sb.int("col", 1)
+    sb.bool("desc", true)
+    let _ = s.add_op("sort", .Some("orders"), sb.build())?
+    assert cell_to_text(s.sheets[0].columns[1].cells[0]) == "20"
+
+    // Filter East only
+    let fb = jb()
+    fb.str("col", "region")
+    fb.str("op", "eq")
+    fb.str("value", "East")
+    let _ = s.add_op("filter", .Some("orders"), fb.build())?
+    assert s.sheets[0].nrows == 2
+
+    // Undo restores 3 rows
+    let _ = s.undo()
+    assert s.sheets[0].nrows == 3
+
+    // Redo re-applies filter
+    let _ = s.redo()
+    assert s.sheets[0].nrows == 2
+
+    // Group by region sum price
+    let gb = jb()
+    gb.str("by", "region")
+    gb.str("col", "price")
+    gb.str("agg", "sum")
+    let _ = s.add_op("group", .Some("orders"), gb.build())?
+    assert s.sheets.len() == 2
+    assert cell_to_f64(s.sheets[1].columns[1].cells[0]) == .Some(25.0)
+
+    // Script export produces pandas code
+    let sc = s.export_script("py")
+    assert json_get_str(sc, "code", "").contains("import pandas as pd")
+}
+
+test "svg chart rendering produces valid svg" {
+    let csv_text = "region,sales\nNorth,100\nSouth,250\nEast,180\n"
+    let bs = std.bytes.of_str(csv_text)
+    let df = parse_csv_bytes(bs.view_of(), "rev", .None, true, .None)?
+    let pb = jb()
+    pb.str("kind", "bar")
+    pb.str("x", "region")
+    pb.str("y", "sales")
+    let svg = render_chart_svg(df, pb.build(), "dark", 640, 360)
+    assert svg.starts_with("<svg")
+    assert svg.contains("</svg>")
+    assert svg.contains("#1a1d24")
+    let uri = chart_data_uri(svg)
+    assert uri.starts_with("data:image/svg+xml;base64,")
+}
+
+test "constant-time token check and path traversal guard" {
+    assert ct_eq_str("secret123", "secret123")
+    assert !ct_eq_str("secret123", "secret124")
+    assert !ct_eq_str("short", "longer")
+    assert has_path_traversal("../secret.txt")
+    assert has_path_traversal("sub/../../x")
+    assert has_path_traversal("/etc/passwd")
+    assert !has_path_traversal("app.js")
+    assert !has_path_traversal("sub/module.mjs")
+}
+
+test "property: json string escape always produces valid quoted json" (seed: u64, mut random: std.Tape) {
+    let n = random.pick(24)
+    let buf = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < n {
+        let ch: u8 = (32 + random.pick(94)).to_u8()
+        buf.push_byte(ch)
+        i += 1
+    }
+    let s = buf.to_str() catch { _ => "" }
+    let encoded = json_escape(s)
+    assert encoded.starts_with("\"")
+    assert encoded.ends_with("\"")
+    let parsed = parse_json(encoded)?
+    assert json_as_str(parsed) == .Some(s)
+}

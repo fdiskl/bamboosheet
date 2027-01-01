@@ -1,0 +1,1048 @@
+namespace bamboosheet
+
+/// Maximum request body accepted (256 MiB, matching Python server).
+pub const MAX_BODY: u64 = 268435456
+
+pub const LOCKED_HTML: str = "<!DOCTYPE html><html lang=\"en\"><meta charset=\"utf-8\"><title>BambooSheet</title><body style=\"font:16px/1.5 system-ui,sans-serif;max-width:34em;margin:15vh auto;padding:0 1em\"><h1 style=\"font-size:1.3em\">Open the full address</h1><p>bamboosheet (Blood) is running here. To keep your data private it opens only from the full address, the one printed where you started it. It looks like http://127.0.0.1:1234/open/&hellip;</p></body></html>"
+
+/// Constant-time equality comparison for secret tokens.
+pub fn ct_eq_str(a: str, b: str) -> bool {
+    let ab: [u8] = a
+    let bb: [u8] = b
+    let la = ab.len
+    let lb = bb.len
+    let diff: u8 = if la == lb { 0 } else { 1 }
+    let n = std.num.min(la, lb)
+    let i: u64 = 0
+    while i < n {
+        diff = diff | (ab[i] ^ bb[i])
+        i += 1
+    }
+    diff == 0
+}
+
+pub fn make_token() -> str needs { std.sys.Random } {
+    let raw = std.sys.Random.bytes(24) catch { _ => [] }
+    if raw.len() == 24 {
+        let out = std.bytes.Bytes.with_capacity(48)
+        for b in raw {
+            out.push_byte(std.enc.hex_digit_lower((b.to_u64() >> 4) & 0xf))
+            out.push_byte(std.enc.hex_digit_lower(b.to_u64() & 0xf))
+        }
+        return out.to_str() catch { _ => "fallback-token-0123456789abcdef" }
+    }
+    "fallback-token-0123456789abcdef"
+}
+
+priv fn mime_for_path(path: str) -> str {
+    let ext = file_ext_lower(path)
+    if ext == ".js" || ext == ".mjs" { return "text/javascript; charset=utf-8" }
+    if ext == ".css" { return "text/css; charset=utf-8" }
+    if ext == ".html" || ext == ".htm" { return "text/html; charset=utf-8" }
+    if ext == ".svg" { return "image/svg+xml; charset=utf-8" }
+    if ext == ".json" || ext == ".map" { return "application/json; charset=utf-8" }
+    if ext == ".woff2" { return "font/woff2" }
+    if ext == ".png" { return "image/png" }
+    if ext == ".ico" { return "image/x-icon" }
+    if ext == ".txt" { return "text/plain; charset=utf-8" }
+    "application/octet-stream"
+}
+
+pub fn has_path_traversal(rel: str) -> bool {
+    if rel.starts_with("/") || rel.contains("\\") { return true }
+    let bytes: [u8] = rel
+    let i: u64 = 0
+    while i < bytes.len {
+        if bytes[i] == 0 { return true }
+        i += 1
+    }
+    for seg in rel.split("/") {
+        if seg == ".." { return true }
+    }
+    false
+}
+
+/// Copies JSON bytes into an inline HTML `<script>` safely, escaping `</` as `<\/`.
+priv fn push_script_safe_json(mut dst: std.bytes.Bytes, src: [u8]) {
+    let n = src.len
+    let start: u64 = 0
+    let i: u64 = 0
+    while i + 1 < n {
+        if src[i] == '<' && src[i + 1] == '/' {
+            if i > start { dst.push_bytes(src[start..i]) }
+            dst.push_str("<\\/")
+            i += 2
+            start = i
+        } else {
+            i += 1
+        }
+    }
+    if n > start { dst.push_bytes(src[start..n]) }
+}
+
+/// Pre-loaded static assets (raw + pre-compressed gzip-6) and pre-split `index.html`
+/// for zero-disk-I/O, compressed page & module serving.
+pub struct StaticCache {
+    pub files: Map<str, (str, Vec<u8>, Vec<u8>)>,
+    pub etag: str,
+    pub preload_links: str,
+    pub index_head: str,
+    pub index_tail: str,
+    pub has_index: bool,
+}
+
+priv fn accepts_gzip(req: http.Request) -> bool {
+    match req.header("accept-encoding") {
+        .Some(ae) => std.text.ascii_lower_str(ae).contains("gzip"),
+        .None => false,
+    }
+}
+
+pub fn StaticCache.load(static_dir: str, token: str) -> StaticCache needs { std.sys.Fs } {
+    let files: Map<str, (str, Vec<u8>, Vec<u8>)> = Map.new()
+    let preloads = std.bytes.Bytes.with_capacity(2048)
+    let entries = std.sys.Fs.list(static_dir) catch { _ => [] }
+    for e in entries {
+        if e.kind == .Dir || e.name.starts_with(".") { continue }
+        let full = std.path.join(static_dir, e.name)
+        let data = std.sys.Fs.read(full) catch { _ => continue }
+        let mime = mime_for_path(e.name)
+        if e.name.ends_with(".js") && e.name != "theme.js" {
+            preloads.push_str("<link rel=\"modulepreload\" href=\"/static/")
+            preloads.push_str(e.name)
+            preloads.push_str("\">")
+        }
+        let gz: Vec<u8> = Vec.with_capacity(data.len() / 3 + 64)
+        let _ = std.compress.gzip.compress_level_into(data.view_of(), 6, mut gz)
+        files.insert(e.name.clone(), (mime, data, gz))
+    }
+    let idx_path = std.path.join(static_dir, "index.html")
+    let has_index = false
+    let index_head = ""
+    let index_tail = ""
+    let html_opt: Option<str> = try { .Some(std.sys.Fs.read_text(idx_path)?) } catch { _ => .None }
+    if html_opt is .Some(raw_html) {
+        let injected = raw_html.replace("{{TOKEN}}", token)
+        let pos = injected.find("</head>") catch { _ => std.u64.MAX }
+        if pos < injected.len() {
+            index_head = injected[0..pos].clone()
+            index_tail = injected[pos..injected.len()].clone()
+        } else {
+            index_head = injected
+            index_tail = ""
+        }
+        has_index = true
+    }
+    let tag_prefix = if token.len() >= 12 { token[0..12].clone() } else { token.clone() }
+    StaticCache {
+        files,
+        etag: "\"bs-${tag_prefix}\"",
+        preload_links: preloads.to_str() catch { _ => "" },
+        index_head,
+        index_tail,
+        has_index,
+    }
+}
+
+pub struct AppState {
+    pub session: Session,
+    pub port: u16,
+    pub token: str,
+    pub csp: str,
+    pub cache: StaticCache,
+    pub scratch: std.bytes.Bytes,
+    pub boot: std.bytes.Bytes,
+    pub gz_scratch: Vec<u8>,
+}
+
+pub fn AppState.new(move session: Session, port: u16, token: str) -> AppState needs { std.sys.Fs } {
+    let cache = StaticCache.load(session.static_dir, token)
+    let csp = "default-src 'none'; script-src 'self' 'nonce-${token}'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self'; connect-src 'self' ws://127.0.0.1:${port} ws://localhost:${port}; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
+    AppState {
+        session,
+        port,
+        token: token.clone(),
+        csp,
+        cache,
+        scratch: std.bytes.Bytes.with_capacity(65536),
+        boot: std.bytes.Bytes.with_capacity(32768),
+        gz_scratch: Vec.with_capacity(16384),
+    }
+}
+
+/// Detached WebSocket descriptor handed off from the HTTP reactor to the WS worker pool.
+pub struct WsHandoff {
+    pub fd: i32,
+    pub buffered: Vec<u8>,
+}
+
+priv fn write_reply_enc(
+    mut tx: std.bytes.Bytes,
+    status: u16,
+    ctype: str,
+    body: [u8],
+    date: [u8],
+    close: bool,
+    csp: Option<str>,
+    cache_ctrl: str,
+    etag: Option<str>,
+    encoding: Option<str>,
+    is_head: bool,
+) {
+    let r = http.begin_response(mut tx, status, date)
+    if !ctype.is_empty() {
+        tx.push_str("Content-Type: ${ctype}\r\n")
+    }
+    tx.push_str("Content-Length: ${body.len}\r\n")
+    tx.push_str("Cache-Control: ${cache_ctrl}\r\n")
+    if encoding is .Some(enc) {
+        tx.push_str("Content-Encoding: ${enc}\r\n")
+        tx.push_str("Vary: Accept-Encoding\r\n")
+    }
+    if etag is .Some(et) {
+        tx.push_str("ETag: ${et}\r\n")
+    }
+    tx.push_str("X-Content-Type-Options: nosniff\r\n")
+    tx.push_str("Referrer-Policy: no-referrer\r\n")
+    if csp is .Some(c) {
+        tx.push_str("Content-Security-Policy: ${c}\r\n")
+        tx.push_str("X-Frame-Options: DENY\r\n")
+    }
+    if close {
+        tx.push_str("Connection: close\r\n")
+    }
+    http.finish_headers(mut tx, move r)
+    if !is_head && body.len > 0 {
+        tx.push_bytes(body)
+    }
+}
+
+priv fn write_reply(
+    mut tx: std.bytes.Bytes,
+    status: u16,
+    ctype: str,
+    body: [u8],
+    date: [u8],
+    close: bool,
+    csp: Option<str>,
+    cache_ctrl: str,
+    etag: Option<str>,
+    is_head: bool,
+) {
+    write_reply_enc(mut tx, status, ctype, body, date, close, csp, cache_ctrl, etag, .None, is_head)
+}
+
+priv fn write_json_bytes(mut tx: std.bytes.Bytes, status: u16, body: [u8], date: [u8], close: bool) {
+    write_reply(mut tx, status, "application/json; charset=utf-8", body, date, close, .None, "no-store", .None, false)
+}
+
+priv fn write_err(mut tx: std.bytes.Bytes, status: u16, msg: str, date: [u8], close: bool) {
+    let buf = std.bytes.Bytes.with_capacity(msg.len() + 32)
+    buf.push_str("{\"error\":")
+    json_push_str(mut buf, msg)
+    buf.push_byte('}')
+    write_json_bytes(mut tx, status, buf.view_of(), date, close)
+}
+
+priv fn write_op_err_into(e: OpError, mut out: std.bytes.Bytes) {
+    out.push_str("{\"error\":")
+    json_push_str(mut out, e.message)
+    if e.extra is .Some(ex) {
+        match ex {
+            Json.Obj(entries) => {
+                for ent in entries {
+                    out.push_byte(',')
+                    json_push_str(mut out, ent.0)
+                    out.push_byte(':')
+                    json_encode_into(ent.1, mut out)
+                }
+            }
+            _ => {}
+        }
+    }
+    out.push_byte('}')
+}
+
+priv fn req_host_allowed(port: u16, req: http.Request) -> bool {
+    let h1 = "127.0.0.1:${port}"
+    let h2 = "localhost:${port}"
+    let sent = std.text.ascii_lower_str(req.header("host") ?? "")
+    if sent != h1 && sent != h2 {
+        return false
+    }
+    if req.header("origin") is .Some(origin) {
+        let low = std.text.ascii_lower_str(origin)
+        if low != "http://${h1}" && low != "http://${h2}" {
+            return false
+        }
+    }
+    true
+}
+
+priv fn parse_view_hint(b: Json) -> Option<ViewHint> {
+    let v = match json_obj_get(b, "_view") {
+        .Some(x) => x,
+        .None => return .None,
+    }
+    let sheet = json_get_str(v, "sheet", "")
+    let start = json_get_i64(v, "start", 0)
+    let count = json_get_i64(v, "count", 200)
+    let c0 = json_get_opt_i64(v, "c0")
+    let c1 = json_get_opt_i64(v, "c1")
+    let cols = json_get_i64_list(v, "cols")
+    .Some(ViewHint { sheet, start, count, c0, c1, cols })
+}
+
+priv fn req_sheet(b: Json) -> str fails { OpError } {
+    match json_get_opt_str(b, "sheet") {
+        .Some(s) => s,
+        .None => fail op_err("The request is missing \"sheet\"."),
+    }
+}
+
+/// Streaming zero-AST API dispatcher shared by HTTP `POST /api/<name>` and WebSocket RPC.
+pub fn dispatch_api_into(mut s: Session, name: str, b: Json, mut out: std.bytes.Bytes) needs { std.sys.Fs } fails { OpError } {
+    let known = json_obj_get(b, "known")
+    let vhint = parse_view_hint(b)
+
+    if name == "state" {
+        s.write_state_json(.None, .None, known, vhint, mut out)
+        return
+    }
+    if name == "rows" {
+        let sh = req_sheet(b)?
+        let si = s.require_sheet_idx(sh)?
+        let start = json_get_i64(b, "start", 0)
+        let count = json_get_i64(b, "count", 200)
+        let c0 = json_get_opt_i64(b, "c0")
+        let c1 = json_get_opt_i64(b, "c1")
+        s.sheets[si].write_rows_json(s.rev, start, count, c0, c1, mut out)
+        return
+    }
+    if name == "profile" {
+        let sh = req_sheet(b)?
+        let si = s.require_sheet_idx(sh)?
+        let cols = json_get_i64_list(b, "cols")
+        s.sheets[si].write_profiles_json(s.rev, cols.view_of(), mut out)
+        return
+    }
+    if name == "stats" {
+        let sh = req_sheet(b)?
+        let si = s.require_sheet_idx(sh)?
+        let ranges_arr = json_get_arr(b, "ranges")
+        let ranges: Vec<(i64, i64, i64, i64)> = []
+        if !ranges_arr.is_empty() {
+            for item in ranges_arr {
+                let r0 = json_get_i64(item, "row0", 0)
+                let r1 = json_get_i64(item, "row1", 0)
+                let c0 = json_get_i64(item, "col0", 0)
+                let c1 = json_get_i64(item, "col1", 0)
+                ranges.push((r0, r1, c0, c1))
+            }
+        } else {
+            let r0 = json_get_i64(b, "row0", 0)
+            let r1 = json_get_i64(b, "row1", 0)
+            let c0 = json_get_i64(b, "col0", 0)
+            let c1 = json_get_i64(b, "col1", 0)
+            ranges.push((r0, r1, c0, c1))
+        }
+        s.sheets[si].write_stats_ranges_json(ranges.view_of(), mut out)
+        return
+    }
+    if name == "cell" {
+        let sh = req_sheet(b)?
+        let si = s.require_sheet_idx(sh)?
+        let row = json_get_i64(b, "row", 0)
+        let col = json_get_i64(b, "col", 0)
+        s.sheets[si].write_cell_json(row, col, mut out)?
+        return
+    }
+    if name == "columns" {
+        let sh = req_sheet(b)?
+        let si = s.require_sheet_idx(sh)?
+        s.sheets[si].write_columns_json(mut out)
+        return
+    }
+    if name == "op" {
+        let op_name = json_get_opt_str(b, "op") ?? (fail op_err("The request is missing \"op\"."))
+        let sheet_opt = json_get_opt_str(b, "sheet")
+        let params = json_get_obj(b, "params")
+        let (sel, notice) = s.exec_op(op_name, sheet_opt, params)?
+        s.write_state_json(sel, notice, known, vhint, mut out)
+        return
+    }
+    if name == "freeze_columns" {
+        let sh = req_sheet(b)?
+        let pb = jb()
+        pb.val("cols", Json.Arr(json_get_arr(b, "cols")))
+        let (sel, notice) = s.exec_op("freeze_columns", .Some(sh), pb.build())?
+        s.write_state_json(sel, notice, known, vhint, mut out)
+        return
+    }
+    if name == "formula" {
+        let sh = req_sheet(b)?
+        let text = json_get_str(b, "text", "")
+        let (sel, notice) = s.exec_formula(sh, text)?
+        s.write_state_json(sel, notice, known, vhint, mut out)
+        return
+    }
+    if name == "undo" {
+        s.exec_undo()
+        s.write_state_json(.None, .None, known, vhint, mut out)
+        return
+    }
+    if name == "redo" {
+        s.exec_redo()
+        s.write_state_json(.None, .None, known, vhint, mut out)
+        return
+    }
+    if name == "goto" {
+        let _ = s.goto(json_get_i64(b, "to", s.cursor.to_i64()))?
+        s.write_state_json(.None, .None, known, vhint, mut out)
+        return
+    }
+    if name == "step_delete" {
+        let _ = s.delete_step(json_get_i64(b, "id", -1))?
+        s.write_state_json(.None, .None, known, vhint, mut out)
+        return
+    }
+    if name == "step_off" {
+        let _ = s.step_off(json_get_i64(b, "id", -1), json_get_bool(b, "off", false))?
+        s.write_state_json(.None, .None, known, vhint, mut out)
+        return
+    }
+    if name == "set_format" {
+        let sh = req_sheet(b)?
+        let si = s.require_sheet_idx(sh)?
+        let fmt = json_get_opt_str(b, "format")
+        for ci in json_get_i64_list(b, "cols") {
+            if ci >= 0 && ci.to_u64() < s.sheets[si].columns.len() {
+                s.sheets[si].columns[ci.to_u64()].format = fmt.clone()
+            }
+        }
+        s.sheets[si].rev += 1
+        s.write_state_json(.None, .None, known, vhint, mut out)
+        return
+    }
+    if name == "set_x_row" {
+        let sh = req_sheet(b)?
+        let si = s.require_sheet_idx(sh)?
+        s.sheets[si].x_row = json_get_opt_i64(b, "row")
+        s.sheets[si].rev += 1
+        s.write_state_json(.None, .None, known, vhint, mut out)
+        return
+    }
+    if name == "chart_add" {
+        let _ = s.add_chart(json_get_obj(b, "params"))
+        s.write_state_json(.None, .None, known, vhint, mut out)
+        return
+    }
+    if name == "chart_delete" {
+        let _ = s.delete_chart(json_get_i64(b, "id", -1))
+        s.write_state_json(.None, .None, known, vhint, mut out)
+        return
+    }
+    if name == "sample" {
+        let _ = s.load_sample(json_get_bool(b, "replace", false))?
+        let sel: Option<str> = if !s.sheets.is_empty() { .Some(s.sheets[s.sheets.len() - 1].name.clone()) } else { .None }
+        s.write_state_json(sel, .None, known, vhint, mut out)
+        return
+    }
+    if name == "open" {
+        let p = json_get_opt_str(b, "path") ?? (fail op_err("The request is missing \"path\"."))
+        let _ = s.open_file(p, json_get_bool(b, "replace", false))?
+        let sel: Option<str> = if !s.sheets.is_empty() { .Some(s.sheets[s.sheets.len() - 1].name.clone()) } else { .None }
+        s.write_state_json(sel, .None, known, vhint, mut out)
+        return
+    }
+    if name == "editor_check" {
+        out.push_str("{}")
+        return
+    }
+    if name == "disk" {
+        out.push_str("{\"available\":false}")
+        return
+    }
+    if name == "functions" {
+        out.push_bytes(s.functions_json.view_of())
+        return
+    }
+    if name == "find" {
+        let sh = req_sheet(b)?
+        let si = s.require_sheet_idx(sh)?
+        let text = json_get_str(b, "text", "")
+        let row = json_get_opt_i64(b, "row")
+        let col = json_get_opt_i64(b, "col")
+        let dir = json_get_i64(b, "dir", 1)
+        json_encode_into(s.sheets[si].find_json(text, row, col, dir), mut out)
+        return
+    }
+    if name == "copy" {
+        let sh = req_sheet(b)?
+        let si = s.require_sheet_idx(sh)?
+        let r0 = json_get_i64(b, "row0", 0)
+        let r1 = json_get_i64(b, "row1", 0)
+        let c0 = json_get_i64(b, "col0", 0)
+        let c1 = json_get_i64(b, "col1", 0)
+        out.push_str("{\"text\":")
+        json_push_str(mut out, s.sheets[si].copy_tsv(r0, r1, c0, c1))
+        out.push_byte('}')
+        return
+    }
+    if name == "unique" {
+        let sh = req_sheet(b)?
+        let si = s.require_sheet_idx(sh)?
+        let col = json_get_i64(b, "col", 0)
+        if col < 0 { fail op_err("Invalid column.") }
+        let search = json_get_opt_str(b, "search")
+        let limit = std.num.max(json_get_i64(b, "limit", 500), 1).to_u64()
+        json_encode_into(s.sheets[si].unique_json(col.to_u64(), search, limit)?, mut out)
+        return
+    }
+    if name == "overview" {
+        let sh = req_sheet(b)?
+        let si = s.require_sheet_idx(sh)?
+        json_encode_into(s.sheets[si].overview_json(), mut out)
+        return
+    }
+    if name == "columns_table" {
+        let sh = req_sheet(b)?
+        let si = s.require_sheet_idx(sh)?
+        let search = json_get_opt_str(b, "search")
+        let kind = json_get_opt_str(b, "kind")
+        let offset = std.num.max(json_get_i64(b, "offset", 0), 0).to_u64()
+        let limit = std.num.max(json_get_i64(b, "limit", 50), 1).to_u64()
+        json_encode_into(s.sheets[si].columns_table_json(search, kind, offset, limit), mut out)
+        return
+    }
+    if name == "suggestions" {
+        let sh = req_sheet(b)?
+        let si = s.require_sheet_idx(sh)?
+        json_encode_into(s.sheets[si].suggestions_json(), mut out)
+        return
+    }
+    if name == "similar_values" {
+        let sh = req_sheet(b)?
+        let si = s.require_sheet_idx(sh)?
+        let col = json_get_i64(b, "col", 0)
+        if col < 0 { fail op_err("Invalid column.") }
+        json_encode_into(s.sheets[si].similar_values_json(col.to_u64())?, mut out)
+        return
+    }
+    if name == "view_set" {
+        let sh = req_sheet(b)?
+        let v = json_get_obj(b, "view")
+        json_encode_into(s.view_set(sh, v)?, mut out)
+        return
+    }
+    if name == "chart_preview" || name == "chart_export" {
+        let params = json_get_obj(b, "params")
+        let theme = json_get_str(b, "theme", "light")
+        json_encode_into(s.render_chart_json(params, theme)?, mut out)
+        return
+    }
+    if name == "chart_render" {
+        let cid = json_get_i64(b, "id", -1)
+        let theme = json_get_str(b, "theme", "light")
+        for c in s.charts {
+            if c.id == cid {
+                json_encode_into(s.render_chart_json(c.params, theme)?, mut out)
+                return
+            }
+        }
+        fail op_err("Chart not found.")
+    }
+    if name == "ls" {
+        json_encode_into(s.ls_json(json_get_opt_str(b, "path"))?, mut out)
+        return
+    }
+    if name == "save_data" {
+        let sh = req_sheet(b)?
+        let p = json_get_opt_str(b, "path") ?? (fail op_err("The request is missing \"path\"."))
+        json_encode_into(s.save_data_file(sh, p, json_get_bool(b, "overwrite", false))?, mut out)
+        return
+    }
+    if name == "export_xlsx" {
+        let p = json_get_opt_str(b, "path") ?? (fail op_err("The request is missing \"path\"."))
+        json_encode_into(s.export_xlsx_file(p, json_get_bool(b, "overwrite", false))?, mut out)
+        return
+    }
+    if name == "export_xlsx_check" {
+        let p = json_get_str(b, "path", "")
+        let target = if p.starts_with("/") { p } else { std.path.join(s.cwd, p) }
+        out.push_str("{\"exists\":")
+        out.push_str(if std.sys.Fs.exists(target) ?? false { "true" } else { "false" })
+        out.push_str(",\"path\":")
+        json_push_str(mut out, target)
+        out.push_byte('}')
+        return
+    }
+    if name == "script" {
+        json_encode_into(s.export_script(json_get_str(b, "format", "py")), mut out)
+        return
+    }
+    if name == "complete" {
+        out.push_str("{\"items\":[")
+        let first = true
+        for df in s.sheets {
+            for col in df.columns {
+                if !first { out.push_byte(',') }
+                first = false
+                out.push_str("{\"label\":")
+                json_push_str(mut out, col.name)
+                out.push_str(",\"kind\":\"column\"}")
+            }
+        }
+        out.push_str("]}")
+        return
+    }
+    if name == "stop" {
+        out.push_str("{\"ok\":true}")
+        return
+    }
+    if name == "op_preview" {
+        let op_name = json_get_str(b, "op", "")
+        let sheet_opt = json_get_opt_str(b, "sheet")
+        let params = json_get_obj(b, "params")
+        let tmp_sheets = s.sheets.clone()
+        let tmp_named = s.named.clone()
+        let res = apply_op(op_name, sheet_opt, params, mut tmp_sheets, mut tmp_named)?
+        out.push_str("{\"label\":")
+        json_push_str(mut out, res.label)
+        out.push_str(",\"code\":")
+        json_push_str(mut out, res.code)
+        out.push_byte('}')
+        return
+    }
+    fail op_err("Unknown call '${name}'.")
+}
+
+/// Send all bytes of `buf` on a blocking socket.
+priv fn send_all_fd(fd: std.os.Fd, buf: std.bytes.Bytes) -> bool needs { std.sys.Net } {
+    let sent: u64 = 0
+    let total = buf.len()
+    while sent < total {
+        let n = std.sys.Net.send_from(fd, buf, sent) catch { _ => return false }
+        if n == 0 { return false }
+        sent += n
+    }
+    true
+}
+
+/// Write an unmasked RFC 6455 frame header into `hdr` (2, 4, or 10 bytes).
+priv fn ws_write_header(mut hdr: std.bytes.Bytes, opcode: u8, payload_len: u64) {
+    hdr.clear()
+    hdr.push_byte(0x80u8 | (opcode & 0x0f))
+    if payload_len < 126u64 {
+        hdr.push_byte(payload_len.to_u8())
+    } else if payload_len <= 0xffffu64 {
+        hdr.push_byte(126u8)
+        hdr.push_u16_be(payload_len.to_u16())
+    } else {
+        hdr.push_byte(127u8)
+        hdr.push_u64_be(payload_len)
+    }
+}
+
+/// Send an unmasked WS frame using `send_vectored2` to avoid copying the payload into a frame buffer.
+priv fn send_ws_frame_zero_copy(fd: std.os.Fd, mut hdr: std.bytes.Bytes, opcode: u8, payload: [u8]) -> bool needs { std.sys.Net } {
+    ws_write_header(mut hdr, opcode, payload.len)
+    let hview = hdr.view_of()
+    let hlen = hview.len
+    let total = hlen + payload.len
+    let sent: u64 = 0
+    while sent < total {
+        let n: u64 = if sent < hlen {
+            std.sys.Net.send_vectored2(fd, hview[sent..hlen], payload) catch { _ => return false }
+        } else {
+            let po = sent - hlen
+            std.sys.Net.send_vectored2(fd, payload[po..payload.len], "") catch { _ => return false }
+        }
+        if n == 0 { return false }
+        sent += n
+    }
+    true
+}
+
+/// Dedicated zero-latency blocking RFC 6455 WebSocket connection handler.
+/// Multiplexed RPC protocol:
+///   Client -> Server TEXT/BINARY frame: [id, "endpoint", params_obj]
+///   Server -> Client TEXT frame: [id, true, result_json] | [id, false, status, error_json]
+priv fn ws_conn_loop(
+    move state: std.sync.Shared<std.sync.Mutex<AppState>>,
+    fd_raw: i32,
+    initial_buf: Vec<u8>,
+) needs { std.sys.Net, std.sys.Fs, std.os.Libc } {
+    defer std.sync.Shared.release_mutex(move state)
+    let _ = std.os.Libc.setsockopt(fd_raw, std.os.IPPROTO_TCP, std.os.TCP_NODELAY, std.os.SockOpt { value: 1 }, 4) catch { _ => 0 }
+    let fd: std.os.Fd = std.os.from_raw(fd_raw)
+    defer std.sys.Net.close_quiet(move fd)
+    let _ = try std.sys.Net.set_nonblocking(fd, false)
+
+    let rx = std.bytes.Bytes.with_capacity(65536)
+    if !initial_buf.is_empty() {
+        rx.push_bytes(initial_buf.view_of())
+    }
+    let frag = std.bytes.Bytes.new()
+    let in_frag = false
+    let resp_buf = std.bytes.Bytes.with_capacity(32768)
+    let hdr_buf = std.bytes.Bytes.with_capacity(16)
+
+    loop {
+        // Process all complete frames currently buffered in `rx` before reading again.
+        let need_more = false
+        loop {
+            match http.ws_decode_frame(rx.view_of(), MAX_BODY) {
+                http.WsDecoded.Incomplete => {
+                    need_more = true
+                    break
+                }
+                http.WsDecoded.TooLarge { .. } | http.WsDecoded.Malformed => {
+                    return
+                }
+                http.WsDecoded.Frame { frame, consumed } => {
+                    rx.consume(consumed)
+                    let op = frame.opcode
+                    if op == http.WS_OPCODE_CLOSE {
+                        let _ = send_ws_frame_zero_copy(fd, mut hdr_buf, http.WS_OPCODE_CLOSE, "")
+                        return
+                    }
+                    if op == http.WS_OPCODE_PING {
+                        if !send_ws_frame_zero_copy(fd, mut hdr_buf, http.WS_OPCODE_PONG, frame.payload.view_of()) { return }
+                        continue
+                    }
+                    if op == http.WS_OPCODE_PONG {
+                        continue
+                    }
+                    if op == http.WS_OPCODE_TEXT || op == http.WS_OPCODE_BINARY || op == http.WS_OPCODE_CONTINUATION {
+                        let is_frag_complete = false
+                        if op != http.WS_OPCODE_CONTINUATION && frame.fin && !in_frag {
+                            // Unfragmented fast path
+                            is_frag_complete = false
+                        } else {
+                            if op != http.WS_OPCODE_CONTINUATION {
+                                frag.clear()
+                                in_frag = true
+                            }
+                            frag.push_bytes(frame.payload.view_of())
+                            if !frame.fin {
+                                continue
+                            }
+                            in_frag = false
+                            is_frag_complete = true
+                        }
+                        let msg_slice: [u8] = if is_frag_complete { frag.view_of() } else { frame.payload.view_of() }
+                        // Handle RPC request: [id, "endpoint", params]
+                        let parsed_opt: Option<Json> = try { .Some(parse_json_bytes(msg_slice)?) } catch { _ => .None }
+                        if is_frag_complete { frag.clear() }
+                        if parsed_opt is .Some(Json.Arr(arr)) && arr.len() >= 2 {
+                            let req_id = json_as_i64(arr[0]) ?? 0
+                            let ep = json_as_str(arr[1]) ?? ""
+                            let params = if arr.len() >= 3 { arr[2].clone() } else { Json.Obj([]) }
+                            resp_buf.clear()
+                            resp_buf.push_byte('[')
+                            resp_buf.push_i64(req_id)
+                            resp_buf.push_byte(',')
+                            let mark = resp_buf.len()
+                            resp_buf.push_str("true,")
+                            let err_opt: Option<OpError> = std.sync.Shared.with_mutex(state, |mut st: AppState| -> Option<OpError> {
+                                try {
+                                    dispatch_api_into(mut st.session, ep, params, mut resp_buf)?
+                                    .None
+                                } catch {
+                                    e => .Some(e)
+                                }
+                            })
+                            if err_opt is .Some(e) {
+                                resp_buf.truncate(mark)
+                                resp_buf.push_str("false,")
+                                resp_buf.push_u64(e.status.to_u64())
+                                resp_buf.push_byte(',')
+                                write_op_err_into(e, mut resp_buf)
+                            }
+                            resp_buf.push_byte(']')
+                            if !send_ws_frame_zero_copy(fd, mut hdr_buf, http.WS_OPCODE_TEXT, resp_buf.view_of()) { return }
+                        }
+                        continue
+                    }
+                    continue
+                }
+            }
+        }
+        if need_more {
+            let n = std.sys.Net.recv_upto(fd, mut rx, 65536) catch { _ => return }
+            if n == 0 { return }
+        }
+    }
+}
+
+pub layer BambooStreamApp(
+    state: std.sync.Shared<std.sync.Mutex<AppState>>,
+    ws_sink: std.sync.Sink<WsHandoff>,
+): http.StreamApp needs { std.sys.Fs } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(http.Method.Get, "/", 0u32)?
+        b.add(http.Method.Get, "/open/{token}", 1u32)?
+        b.add(http.Method.Get, "/static/*rest", 2u32)?
+        b.add(http.Method.Get, "/ws/{token}", 3u32, http.RoutePolicy { route_kind: http.RouteKind.Upgrade })?
+        b.add(http.Method.Post, "/api/{name}", 4u32)?
+    }
+
+    fn check_head(req: http.Request) -> http.HeadVerdict {
+        let ok = std.sync.Shared.with_mutex(state, |mut st: AppState| -> bool {
+            req_host_allowed(st.port, req)
+        })
+        if !ok {
+            return http.HeadVerdict.Reply(
+                http.Response.text(403u16, "{\"error\":\"Unknown host. Open the address printed when bamboosheet started.\"}")
+                    .with_header("Content-Type", "application/json; charset=utf-8")
+            )
+        }
+        http.HeadVerdict.for_head(req.head)
+    }
+
+    fn handle(_id: http.ConnId, mut req: http.Request, date: [u8], close: bool, mut tx: std.bytes.Bytes) -> http.StreamAction {
+        let is_head = req.method() == http.Method.Head
+        match req.route_id() {
+            0u32 => {
+                let csp = std.sync.Shared.with_mutex(state, |mut st: AppState| -> str { st.csp.clone() })
+                let bs = std.bytes.of_str(LOCKED_HTML)
+                write_reply(mut tx, 403u16, "text/html; charset=utf-8", bs.view_of(), date, close, .Some(csp), "no-store", .None, is_head)
+                http.StreamAction.Respond
+            }
+            1u32 => {
+                let raw_tok = req.param(0u64) ?? ""
+                let tok = ""
+                std.enc.push_percent_decode_lossy(mut tok, raw_tok)
+                let want_gz = accepts_gzip(req)
+                std.sync.Shared.with_mutex(state, |mut st: AppState| {
+                    if !ct_eq_str(tok, st.token) {
+                        let bs = std.bytes.of_str(LOCKED_HTML)
+                        write_reply(mut tx, 403u16, "text/html; charset=utf-8", bs.view_of(), date, close, .Some(st.csp.clone()), "no-store", .None, is_head)
+                        return
+                    }
+                    if !st.cache.has_index {
+                        write_err(mut tx, 404u16, "The page is missing from this installation.", date, true)
+                        return
+                    }
+                    // Reuse `st.boot` & `st.scratch` buffers; gzip when client accepts it.
+                    st.boot.clear()
+                    st.session.write_bootstrap_json(mut st.boot)
+                    st.scratch.clear()
+                    st.scratch.push_str(st.cache.index_head)
+                    st.scratch.push_str(st.cache.preload_links)
+                    st.scratch.push_str("<script nonce=\"")
+                    st.scratch.push_str(st.token)
+                    st.scratch.push_str("\">window.__BOOT_WS_URL=\"ws://\"+location.host+\"/ws/")
+                    st.scratch.push_str(st.token)
+                    st.scratch.push_str("\";try{window.__BOOT_WS=new WebSocket(window.__BOOT_WS_URL);}catch(_){}window.__BOOT=")
+                    push_script_safe_json(mut st.scratch, st.boot.view_of())
+                    st.scratch.push_str(";</script>")
+                    st.scratch.push_str(st.cache.index_tail)
+                    if want_gz {
+                        st.gz_scratch.clear()
+                        let _ = std.compress.gzip.compress_level_into(st.scratch.view_of(), 6, mut st.gz_scratch)
+                        if !st.gz_scratch.is_empty() && st.gz_scratch.len() < st.scratch.len() {
+                            write_reply_enc(mut tx, 200u16, "text/html; charset=utf-8", st.gz_scratch.view_of(), date, close, .Some(st.csp.clone()), "no-store", .None, .Some("gzip"), is_head)
+                            return
+                        }
+                    }
+                    write_reply(mut tx, 200u16, "text/html; charset=utf-8", st.scratch.view_of(), date, close, .Some(st.csp.clone()), "no-store", .None, is_head)
+                })
+                http.StreamAction.Respond
+            }
+            2u32 => {
+                let raw_rel = req.param(0u64) ?? ""
+                let rel = ""
+                std.enc.push_percent_decode_lossy(mut rel, raw_rel)
+                if rel.is_empty() || has_path_traversal(rel) {
+                    write_err(mut tx, 404u16, "Not found.", date, close)
+                    return http.StreamAction.Respond
+                }
+                let inm = req.header("if-none-match") ?? ""
+                let want_gz = accepts_gzip(req)
+                std.sync.Shared.with_mutex(state, |mut st: AppState| {
+                    if !inm.is_empty() && inm == st.cache.etag {
+                        let empty: [u8] = ""
+                        write_reply(mut tx, 304u16, "", empty, date, close, .None, "public, max-age=3600", .Some(st.cache.etag.clone()), true)
+                        return
+                    }
+                    if st.cache.files.get_view(rel) is .Some(entry) {
+                        if want_gz && !entry.2.is_empty() && entry.2.len() < entry.1.len() {
+                            write_reply_enc(mut tx, 200u16, entry.0, entry.2.view_of(), date, close, .None, "public, max-age=3600", .Some(st.cache.etag.clone()), .Some("gzip"), is_head)
+                        } else {
+                            write_reply(mut tx, 200u16, entry.0, entry.1.view_of(), date, close, .None, "public, max-age=3600", .Some(st.cache.etag.clone()), is_head)
+                        }
+                        return
+                    }
+                    let full = std.path.join(st.session.static_dir, rel)
+                    let data = std.sys.Fs.read(full) catch { _ => {
+                        write_err(mut tx, 404u16, "Not found.", date, close)
+                        return
+                    } }
+                    write_reply(mut tx, 200u16, mime_for_path(rel), data.view_of(), date, close, .None, "public, max-age=3600", .Some(st.cache.etag.clone()), is_head)
+                })
+                http.StreamAction.Respond
+            }
+            3u32 => {
+                let raw_tok = req.param(0u64) ?? ""
+                let tok = ""
+                std.enc.push_percent_decode_lossy(mut tok, raw_tok)
+                let ok_tok = std.sync.Shared.with_mutex(state, |mut st: AppState| -> bool {
+                    ct_eq_str(tok, st.token)
+                })
+                if !ok_tok {
+                    write_err(mut tx, 403u16, "Missing or wrong token. Reload the page.", date, true)
+                    return http.StreamAction.Respond
+                }
+                let key = req.header("sec-websocket-key") ?? ""
+                if http.write_websocket_upgrade(mut tx, key, "", date) {
+                    http.StreamAction.UpgradeDetach
+                } else {
+                    write_err(mut tx, 400u16, "Invalid WebSocket upgrade request.", date, true)
+                    http.StreamAction.Respond
+                }
+            }
+            4u32 => {
+                let sent_tok = req.header("x-token") ?? ""
+                let tok_ok = std.sync.Shared.with_mutex(state, |mut st: AppState| -> bool {
+                    ct_eq_str(sent_tok, st.token)
+                })
+                if !tok_ok {
+                    write_err(mut tx, 403u16, "Missing or wrong token. Reload the page.", date, true)
+                    return http.StreamAction.Respond
+                }
+                let name = req.param(0u64) ?? ""
+                let raw_body = req.body_bytes()
+                if name == "upload" {
+                    let enc_name = req.header("x-filename") ?? "upload.csv"
+                    let fname = ""
+                    std.enc.push_percent_decode_lossy(mut fname, enc_name)
+                    let replace = (req.header("x-replace") ?? "") == "1"
+                    std.sync.Shared.with_mutex(state, |mut st: AppState| {
+                        st.scratch.clear()
+                        let res = st.session.load_bytes(fname, raw_body, replace, .None) catch { e => {
+                            write_op_err_into(e, mut st.scratch)
+                            write_json_bytes(mut tx, e.status, st.scratch.view_of(), date, close)
+                            return
+                        } }
+                        json_encode_into(res, mut st.scratch)
+                        write_json_bytes(mut tx, 200u16, st.scratch.view_of(), date, close)
+                    })
+                    return http.StreamAction.Respond
+                }
+                let body = if raw_body.len == 0 {
+                    Json.Obj([])
+                } else {
+                    parse_json_bytes(raw_body) catch { _ => {
+                        write_err(mut tx, 400u16, "The request body must be a JSON object.", date, close)
+                        return http.StreamAction.Respond
+                    } }
+                }
+                match body {
+                    Json.Obj(_) => {}
+                    _ => {
+                        write_err(mut tx, 400u16, "The request body must be a JSON object.", date, close)
+                        return http.StreamAction.Respond
+                    }
+                }
+                std.sync.Shared.with_mutex(state, |mut st: AppState| {
+                    st.scratch.clear()
+                    let err_opt: Option<OpError> = try {
+                        dispatch_api_into(mut st.session, name, body, mut st.scratch)?
+                        .None
+                    } catch {
+                        e => .Some(e)
+                    }
+                    match err_opt {
+                        .None => write_json_bytes(mut tx, 200u16, st.scratch.view_of(), date, close),
+                        .Some(e) => {
+                            st.scratch.clear()
+                            write_op_err_into(e, mut st.scratch)
+                            write_json_bytes(mut tx, e.status, st.scratch.view_of(), date, close)
+                        }
+                    }
+                })
+                http.StreamAction.Respond
+            }
+            _ => {
+                write_err(mut tx, 404u16, "Not found.", date, close)
+                http.StreamAction.Respond
+            }
+        }
+    }
+
+    fn on_stream_close(_id: http.ConnId, _reason: http.StreamCloseReason) {}
+
+    fn on_upgrade_detach(move detached: http.DetachedConn) {
+        let (_id, fd, buffered) = http.DetachedConn.into_raw(move detached)
+        let bytes = std.bytes.Bytes.into_vec(move buffered)
+        let _ = ws_sink.try_send(WsHandoff { fd, buffered: bytes })
+    }
+}
+
+pub fn serve_app(
+    move listener: std.os.Fd,
+    move st: AppState,
+    cfg: http.Config,
+    max_conns: u64,
+) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks, std.os.Libc } fails { std.sys.IoError } {
+    defer std.sys.Net.close_quiet(move listener)
+    std.sys.Net.set_nonblocking(listener, true)?
+    let raw = listener.borrow().raw_fd()
+    let sockets = http.SocketTransport { listener: raw }
+    let reactor = http.Reactor.open(cfg, raw, max_conns)?
+    defer reactor.close_sockets(sockets)
+
+    let shared_state = std.sync.Shared.new_mutex(move st)
+    defer std.sync.Shared.release_mutex(move shared_state)
+
+    let ws_ch: std.sync.Channel<WsHandoff> = std.sync.Channel.new(64)
+    defer std.sync.Channel.release(move ws_ch)
+    let ws_sink = ws_ch.sink()
+    defer std.sync.Sink.release(move ws_sink)
+
+    let app_state = shared_state.share()
+    defer std.sync.Shared.release_mutex(move app_state)
+
+    provide { BambooStreamApp(app_state, ws_sink) } {
+        let router = http.compile_stream_app() catch { _ => {
+            std.sync.Channel.close(ws_ch)
+            fail std.sys.io(.Invalid, "Failed to compile HTTP router")
+        } }
+        let loop_res: Result<(), std.sys.IoError> = .Ok(())
+        scope {
+            // Pre-spawned zero-latency WebSocket worker pool (no thread spawn cost on WS upgrade).
+            let workers = Vec.new_linear()
+            let wi: u64 = 0
+            while wi < 8 {
+                workers.push(fork {
+                    let my_state = shared_state.share()
+                    defer std.sync.Shared.release_mutex(move my_state)
+                    loop {
+                        let handoff = ws_ch.recv() catch { _ => break }
+                        let conn_state = my_state.share()
+                        ws_conn_loop(move conn_state, handoff.fd, handoff.buffered)
+                    }
+                })
+                wi += 1
+            }
+
+            let date = http.DateCache.new()
+            let ms = std.sys.Clock.now() / 1_000_000
+            loop_res = try {
+                while !std.tasks.scope_cancelled() {
+                    reactor.wait(ms)?
+                    let now = date.now()
+                    reactor.dispatch_stream_service_sockets(sockets, router, now)?
+                    ms = now.ms
+                }
+            }
+            std.sync.Channel.close(ws_ch)
+            for w in move workers {
+                std.tasks.Task.cancel(move w)
+            }
+        }
+        loop_res?
+    }
+}

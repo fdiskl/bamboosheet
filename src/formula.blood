@@ -1,0 +1,805 @@
+namespace bamboosheet
+
+/// Expression tokens for BambooSheet formulas.
+pub enum FTok {
+    Num(f64),
+    Str(str),
+    Bool(bool),
+    Null,
+    Ident(str),
+    Col(str),
+    NamedVal(str),
+    LParen,
+    RParen,
+    Comma,
+    Plus,
+    Minus,
+    Star,
+    Slash,
+    Percent,
+    Caret,
+    Eq,
+    Ne,
+    Lt,
+    Le,
+    Gt,
+    Ge,
+    And,
+    Or,
+    Not,
+    Amp,
+    Eof,
+}
+
+priv fn is_ident_start(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '_'
+}
+
+priv fn is_ident_cont(b: u8) -> bool {
+    is_ident_start(b) || (b >= '0' && b <= '9')
+}
+
+priv fn is_ws(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\r' || b == '\n'
+}
+
+pub fn tokenize_formula(input: str) -> Vec<FTok> fails { OpError } {
+    let s = input.trim()
+    if s.starts_with("=") {
+        s = s[1..s.len()].trim()
+    }
+    let out: Vec<FTok> = []
+    let n = s.len()
+    let i: u64 = 0
+    while i < n {
+        let b = s.byte(i)
+        if is_ws(b) { i += 1; continue }
+        if b == '(' { out.push(.LParen); i += 1; continue }
+        if b == ')' { out.push(.RParen); i += 1; continue }
+        if b == ',' { out.push(.Comma); i += 1; continue }
+        if b == '+' { out.push(.Plus); i += 1; continue }
+        if b == '-' { out.push(.Minus); i += 1; continue }
+        if b == '/' { out.push(.Slash); i += 1; continue }
+        if b == '%' { out.push(.Percent); i += 1; continue }
+        if b == '^' { out.push(.Caret); i += 1; continue }
+        if b == '*' {
+            if i + 1 < n && s.byte(i + 1) == '*' {
+                out.push(.Caret); i += 2
+            } else {
+                out.push(.Star); i += 1
+            }
+            continue
+        }
+        if b == '=' {
+            if i + 1 < n && s.byte(i + 1) == '=' { i += 2 } else { i += 1 }
+            out.push(.Eq); continue
+        }
+        if b == '!' {
+            if i + 1 < n && s.byte(i + 1) == '=' { out.push(.Ne); i += 2 }
+            else { out.push(.Not); i += 1 }
+            continue
+        }
+        if b == '<' {
+            if i + 1 < n && s.byte(i + 1) == '=' { out.push(.Le); i += 2 }
+            else if i + 1 < n && s.byte(i + 1) == '>' { out.push(.Ne); i += 2 }
+            else { out.push(.Lt); i += 1 }
+            continue
+        }
+        if b == '>' {
+            if i + 1 < n && s.byte(i + 1) == '=' { out.push(.Ge); i += 2 }
+            else { out.push(.Gt); i += 1 }
+            continue
+        }
+        if b == '&' {
+            if i + 1 < n && s.byte(i + 1) == '&' { out.push(.And); i += 2 }
+            else { out.push(.Amp); i += 1 }
+            continue
+        }
+        if b == '|' {
+            if i + 1 < n && s.byte(i + 1) == '|' { out.push(.Or); i += 2 }
+            else { out.push(.Or); i += 1 }
+            continue
+        }
+        if b == '[' {
+            let start = i + 1
+            i += 1
+            while i < n && s.byte(i) != ']' { i += 1 }
+            if i >= n { fail op_err("Unclosed '[' in formula.") }
+            out.push(.Col(s[start..i].clone()))
+            i += 1
+            continue
+        }
+        if b == '$' {
+            let start = i + 1
+            i += 1
+            while i < n && is_ident_cont(s.byte(i)) { i += 1 }
+            if i == start { fail op_err("Expected a name after '$' in formula.") }
+            out.push(.NamedVal(s[start..i].clone()))
+            continue
+        }
+        if b == '"' || b == '\'' {
+            let q = b
+            i += 1
+            let buf = std.bytes.Bytes.new()
+            while i < n && s.byte(i) != q {
+                if s.byte(i) == '\\' && i + 1 < n {
+                    i += 1
+                    let e = s.byte(i)
+                    if e == 'n' { buf.push_byte('\n') }
+                    else if e == 't' { buf.push_byte('\t') }
+                    else { buf.push_byte(e) }
+                } else {
+                    buf.push_byte(s.byte(i))
+                }
+                i += 1
+            }
+            if i >= n { fail op_err("Unclosed string literal in formula.") }
+            i += 1
+            let lit = buf.to_str() catch { _ => "" }
+            out.push(.Str(lit))
+            continue
+        }
+        if (b >= '0' && b <= '9') || (b == '.' && i + 1 < n && s.byte(i + 1) >= '0' && s.byte(i + 1) <= '9') {
+            let start = i
+            while i < n && ((s.byte(i) >= '0' && s.byte(i) <= '9') || s.byte(i) == '.') { i += 1 }
+            if i < n && (s.byte(i) == 'e' || s.byte(i) == 'E') {
+                i += 1
+                if i < n && (s.byte(i) == '+' || s.byte(i) == '-') { i += 1 }
+                while i < n && s.byte(i) >= '0' && s.byte(i) <= '9' { i += 1 }
+            }
+            let num_s = s[start..i].clone()
+            let v = std.num.parse_f64(num_s) catch { _ => {
+                fail op_err("Invalid number '${num_s}' in formula.")
+            } }
+            out.push(.Num(v))
+            continue
+        }
+        if is_ident_start(b) {
+            let start = i
+            while i < n && is_ident_cont(s.byte(i)) { i += 1 }
+            let word = s[start..i].clone()
+            let low = std.text.ascii_lower_str(word)
+            if low == "and" { out.push(.And) }
+            else if low == "or" { out.push(.Or) }
+            else if low == "not" { out.push(.Not) }
+            else if low == "true" { out.push(.Bool(true)) }
+            else if low == "false" { out.push(.Bool(false)) }
+            else if low == "null" || low == "none" || low == "blank" { out.push(.Null) }
+            else { out.push(.Ident(word)) }
+            continue
+        }
+        fail op_err("Unexpected character in formula at position ${i + 1}.")
+    }
+    out.push(.Eof)
+    out
+}
+
+/// AST node stored flat inside a Vec arena (zero recursive heap traps).
+pub enum FExpr {
+    Lit(Cell),
+    ColRef(str),
+    ValRef(str),
+    Unary { op: str, arg: u64 },
+    Bin { op: str, lhs: u64, rhs: u64 },
+    Call { name: str, args: Vec<u64> },
+}
+
+pub struct FProgram {
+    pub nodes: Vec<FExpr>,
+    pub root: u64,
+    pub source: str,
+}
+
+struct FParser {
+    toks: Vec<FTok>,
+    pos: u64,
+    nodes: Vec<FExpr>,
+}
+
+priv fn FParser.peek(p: FParser) -> FTok {
+    if p.pos < p.toks.len() { p.toks[p.pos].clone() } else { .Eof }
+}
+
+priv fn FParser.advance(mut p: FParser) -> FTok {
+    let t = p.peek()
+    if p.pos < p.toks.len() { p.pos += 1 }
+    t
+}
+
+priv fn FParser.push_node(mut p: FParser, move n: FExpr) -> u64 {
+    let id = p.nodes.len()
+    p.nodes.push(n)
+    id
+}
+
+pub fn parse_formula(input: str) -> FProgram fails { OpError } {
+    let toks = tokenize_formula(input)?
+    let p = FParser { toks, pos: 0, nodes: [] }
+    let root = p.parse_or()?
+    if !(p.peek() is .Eof) {
+        fail op_err("Unexpected extra token in formula.")
+    }
+    FProgram { nodes: p.nodes, root, source: input.trim().clone() }
+}
+
+priv fn FParser.parse_or(mut p: FParser) -> u64 fails { OpError } {
+    let left = p.parse_and()?
+    loop {
+        if p.peek() is .Or {
+            let _ = p.advance()
+            let right = p.parse_and()?
+            left = p.push_node(.Bin { op: "or", lhs: left, rhs: right })
+            continue
+        }
+        break
+    }
+    left
+}
+
+priv fn FParser.parse_and(mut p: FParser) -> u64 fails { OpError } {
+    let left = p.parse_cmp()?
+    loop {
+        if p.peek() is .And {
+            let _ = p.advance()
+            let right = p.parse_cmp()?
+            left = p.push_node(.Bin { op: "and", lhs: left, rhs: right })
+            continue
+        }
+        break
+    }
+    left
+}
+
+priv fn FParser.parse_cmp(mut p: FParser) -> u64 fails { OpError } {
+    let left = p.parse_add()?
+    loop {
+        let op = match p.peek() {
+            .Eq => "==",
+            .Ne => "!=",
+            .Lt => "<",
+            .Le => "<=",
+            .Gt => ">",
+            .Ge => ">=",
+            _ => "",
+        }
+        if !op.is_empty() {
+            let _ = p.advance()
+            let right = p.parse_add()?
+            left = p.push_node(.Bin { op: op.clone(), lhs: left, rhs: right })
+            continue
+        }
+        break
+    }
+    left
+}
+
+priv fn FParser.parse_add(mut p: FParser) -> u64 fails { OpError } {
+    let left = p.parse_mul()?
+    loop {
+        let op = match p.peek() {
+            .Plus => "+",
+            .Minus => "-",
+            .Amp => "&",
+            _ => "",
+        }
+        if !op.is_empty() {
+            let _ = p.advance()
+            let right = p.parse_mul()?
+            left = p.push_node(.Bin { op: op.clone(), lhs: left, rhs: right })
+            continue
+        }
+        break
+    }
+    left
+}
+
+priv fn FParser.parse_mul(mut p: FParser) -> u64 fails { OpError } {
+    let left = p.parse_pow()?
+    loop {
+        let op = match p.peek() {
+            .Star => "*",
+            .Slash => "/",
+            .Percent => "%",
+            _ => "",
+        }
+        if !op.is_empty() {
+            let _ = p.advance()
+            let right = p.parse_pow()?
+            left = p.push_node(.Bin { op: op.clone(), lhs: left, rhs: right })
+            continue
+        }
+        break
+    }
+    left
+}
+
+priv fn FParser.parse_pow(mut p: FParser) -> u64 fails { OpError } {
+    let base = p.parse_unary()?
+    if p.peek() is .Caret {
+        let _ = p.advance()
+        let exp = p.parse_pow()?
+        return p.push_node(.Bin { op: "^", lhs: base, rhs: exp })
+    }
+    base
+}
+
+priv fn FParser.parse_unary(mut p: FParser) -> u64 fails { OpError } {
+    match p.peek() {
+        .Minus => {
+            let _ = p.advance()
+            let a = p.parse_unary()?
+            p.push_node(.Unary { op: "-", arg: a })
+        }
+        .Plus => {
+            let _ = p.advance()
+            p.parse_unary()?
+        }
+        .Not => {
+            let _ = p.advance()
+            let a = p.parse_unary()?
+            p.push_node(.Unary { op: "not", arg: a })
+        }
+        _ => p.parse_primary()?,
+    }
+}
+
+priv fn FParser.parse_primary(mut p: FParser) -> u64 fails { OpError } {
+    match p.advance() {
+        .Num(n) => {
+            if is_finite_f64(n) && n == n.floor() && n >= -9007199254740992.0 && n <= 9007199254740992.0 {
+                p.push_node(.Lit(.Int(n.to_i64())))
+            } else {
+                p.push_node(.Lit(.Num(n)))
+            }
+        }
+        .Str(s) => p.push_node(.Lit(.Text(s))),
+        .Bool(b) => p.push_node(.Lit(.Bool(b))),
+        .Null => p.push_node(.Lit(.Null)),
+        .Col(name) => p.push_node(.ColRef(name)),
+        .NamedVal(name) => p.push_node(.ValRef(name)),
+        .Ident(name) => {
+            if p.peek() is .LParen {
+                let _ = p.advance()
+                let args: Vec<u64> = []
+                if !(p.peek() is .RParen) {
+                    loop {
+                        args.push(p.parse_or()?)
+                        if p.peek() is .Comma {
+                            let _ = p.advance()
+                            continue
+                        }
+                        break
+                    }
+                }
+                if !(p.peek() is .RParen) {
+                    fail op_err("Expected ')' after arguments to ${name}.")
+                }
+                let _ = p.advance()
+                p.push_node(.Call { name: std.text.ascii_upper_str(name), args })
+            } else {
+                p.push_node(.ColRef(name))
+            }
+        }
+        .LParen => {
+            let inner = p.parse_or()?
+            if !(p.peek() is .RParen) {
+                fail op_err("Expected ')' in formula.")
+            }
+            let _ = p.advance()
+            inner
+        }
+        _ => fail op_err("Expected a value, column, or function in formula."),
+    }
+}
+
+priv fn cell_truthy(c: Cell) -> bool {
+    match c {
+        .Null => false,
+        .Bool(b) => b,
+        .Int(n) => n != 0,
+        .Num(f) => !is_nan_f64(f) && f != 0.0,
+        .Text(s) => !s.is_empty(),
+        .Date(s) => !s.is_empty(),
+    }
+}
+
+priv fn pow_f64(base: f64, exp: f64) -> f64 {
+    if exp == 0.0 { return 1.0 }
+    if exp == exp.floor() && exp >= -64.0 && exp <= 64.0 {
+        let neg = exp < 0.0
+        let n = (if neg { -exp } else { exp }).to_u64()
+        let res: f64 = 1.0
+        let b = base
+        let k = n
+        while k > 0 {
+            if (k & 1) == 1 { res = res * b }
+            b = b * b
+            k = k >> 1
+        }
+        return if neg { 1.0 / res } else { res }
+    }
+    if base <= 0.0 { return 0.0 / 0.0 }
+    (exp * base.ln()).exp()
+}
+
+priv fn num_or_int(x: f64) -> Cell {
+    if is_nan_f64(x) { return .Null }
+    .Num(x)
+}
+
+pub fn eval_formula_row(prog: FProgram, node_id: u64, df: DataFrame, row: u64, named: Map<str, Cell>) -> Cell fails { OpError } {
+    match prog.nodes[node_id] {
+        .Lit(c) => c.clone(),
+        .ColRef(name) => {
+            match df.find_col(name) {
+                .Some(ci) => df.columns[ci].cells[row].clone(),
+                .None => fail op_err("Unknown column '${name}' in formula."),
+            }
+        }
+        .ValRef(name) => {
+            match named.lookup(name) {
+                .Some(c) => c,
+                .None => fail op_err("Unknown named value '$${name}' in formula."),
+            }
+        }
+        .Unary { op, arg } => {
+            let v = eval_formula_row(prog, arg, df, row, named)?
+            if op == "-" {
+                match cell_to_f64(v) {
+                    .Some(x) => num_or_int(-x),
+                    .None => .Null,
+                }
+            } else {
+                .Bool(!cell_truthy(v))
+            }
+        }
+        .Bin { op, lhs, rhs } => {
+            let l = eval_formula_row(prog, lhs, df, row, named)?
+            let r = eval_formula_row(prog, rhs, df, row, named)?
+            if op == "and" { return .Bool(cell_truthy(l) && cell_truthy(r)) }
+            if op == "or" { return .Bool(cell_truthy(l) || cell_truthy(r)) }
+            if op == "&" { return .Text("${cell_to_text(l)}${cell_to_text(r)}") }
+            if op == "==" { return .Bool(cell_eq(l, r)) }
+            if op == "!=" { return .Bool(!cell_eq(l, r)) }
+            if op == "<" { return .Bool(cell_cmp(l, r) == .Less) }
+            if op == "<=" { let o = cell_cmp(l, r); return .Bool(o == .Less || o == .Equal) }
+            if op == ">" { return .Bool(cell_cmp(l, r) == .Greater) }
+            if op == ">=" { let o = cell_cmp(l, r); return .Bool(o == .Greater || o == .Equal) }
+            match (cell_to_f64(l), cell_to_f64(r)) {
+                (.Some(a), .Some(b)) => {
+                    if op == "+" { num_or_int(a + b) }
+                    else if op == "-" { num_or_int(a - b) }
+                    else if op == "*" { num_or_int(a * b) }
+                    else if op == "/" { if b == 0.0 { .Null } else { num_or_int(a / b) } }
+                    else if op == "%" { if b == 0.0 { .Null } else { num_or_int(a - (a / b).floor() * b) } }
+                    else if op == "^" { num_or_int(pow_f64(a, b)) }
+                    else { .Null }
+                }
+                _ => {
+                    if op == "+" && (!cell_is_null(l) || !cell_is_null(r)) {
+                        .Text("${cell_to_text(l)}${cell_to_text(r)}")
+                    } else {
+                        .Null
+                    }
+                }
+            }
+        }
+        .Call { name, args } => {
+            eval_formula_call(name, args, prog, df, row, named)?
+        }
+    }
+}
+
+priv fn eval_formula_call(name: str, args: [u64], prog: FProgram, df: DataFrame, row: u64, named: Map<str, Cell>) -> Cell fails { OpError } {
+    if name == "IF" {
+        if args.len < 2 { fail op_err("IF requires at least 2 arguments.") }
+        let cond = eval_formula_row(prog, args[0], df, row, named)?
+        if cell_truthy(cond) {
+            return eval_formula_row(prog, args[1], df, row, named)?
+        } else if args.len >= 3 {
+            return eval_formula_row(prog, args[2], df, row, named)?
+        } else {
+            return .Null
+        }
+    }
+    if name == "COALESCE" || name == "IFNULL" {
+        for a in args {
+            let v = eval_formula_row(prog, a, df, row, named)?
+            if !cell_is_null(v) { return v }
+        }
+        return .Null
+    }
+    let vals: Vec<Cell> = []
+    for a in args {
+        vals.push(eval_formula_row(prog, a, df, row, named)?)
+    }
+    if name == "ISBLANK" || name == "ISNA" || name == "ISNULL" {
+        if vals.len() != 1 { fail op_err("${name} takes 1 argument.") }
+        return .Bool(cell_is_null(vals[0]))
+    }
+    if name == "ABS" {
+        if vals.len() != 1 { fail op_err("ABS takes 1 argument.") }
+        return match cell_to_f64(vals[0]) { .Some(x) => num_or_int(if x < 0.0 { -x } else { x }), .None => .Null }
+    }
+    if name == "ROUND" {
+        if vals.len() < 1 { fail op_err("ROUND takes 1 or 2 arguments.") }
+        let d: i64 = if vals.len() >= 2 { (cell_to_f64(vals[1]) ?? 0.0).to_i64() } else { 0 }
+        return match cell_to_f64(vals[0]) {
+            .Some(x) => {
+                let p = pow_f64(10.0, d.to_f64())
+                num_or_int((x * p + 0.5).floor() / p)
+            }
+            .None => .Null,
+        }
+    }
+    if name == "FLOOR" {
+        if vals.len() != 1 { fail op_err("FLOOR takes 1 argument.") }
+        return match cell_to_f64(vals[0]) { .Some(x) => num_or_int(x.floor()), .None => .Null }
+    }
+    if name == "CEIL" || name == "CEILING" {
+        if vals.len() != 1 { fail op_err("${name} takes 1 argument.") }
+        return match cell_to_f64(vals[0]) { .Some(x) => num_or_int(x.ceil()), .None => .Null }
+    }
+    if name == "SQRT" {
+        if vals.len() != 1 { fail op_err("SQRT takes 1 argument.") }
+        return match cell_to_f64(vals[0]) { .Some(x) => if x < 0.0 { .Null } else { num_or_int(x.sqrt()) }, .None => .Null }
+    }
+    if name == "SUM" {
+        let s: f64 = 0.0
+        for v in vals { if cell_to_f64(v) is .Some(x) { s += x } }
+        return num_or_int(s)
+    }
+    if name == "AVG" || name == "MEAN" || name == "AVERAGE" {
+        let s: f64 = 0.0
+        let c: u64 = 0
+        for v in vals { if cell_to_f64(v) is .Some(x) { s += x; c += 1 } }
+        return if c == 0 { .Null } else { num_or_int(s / c.to_f64()) }
+    }
+    if name == "MIN" {
+        let best: Option<f64> = .None
+        for v in vals {
+            if cell_to_f64(v) is .Some(x) {
+                best = match best { .Some(b) => .Some(if x < b { x } else { b }), .None => .Some(x) }
+            }
+        }
+        return match best { .Some(b) => num_or_int(b), .None => .Null }
+    }
+    if name == "MAX" {
+        let best: Option<f64> = .None
+        for v in vals {
+            if cell_to_f64(v) is .Some(x) {
+                best = match best { .Some(b) => .Some(if x > b { x } else { b }), .None => .Some(x) }
+            }
+        }
+        return match best { .Some(b) => num_or_int(b), .None => .Null }
+    }
+    if name == "COUNT" {
+        let c: u64 = 0
+        for v in vals { if !cell_is_null(v) { c += 1 } }
+        return .Int(c.to_i64())
+    }
+    if name == "UPPER" {
+        if vals.len() != 1 { fail op_err("UPPER takes 1 argument.") }
+        return if cell_is_null(vals[0]) { .Null } else { .Text(ascii_upper_str(cell_to_text(vals[0]))) }
+    }
+    if name == "LOWER" {
+        if vals.len() != 1 { fail op_err("LOWER takes 1 argument.") }
+        return if cell_is_null(vals[0]) { .Null } else { .Text(std.text.ascii_lower_str(cell_to_text(vals[0]))) }
+    }
+    if name == "TRIM" || name == "STRIP" {
+        if vals.len() != 1 { fail op_err("${name} takes 1 argument.") }
+        return if cell_is_null(vals[0]) { .Null } else { .Text(cell_to_text(vals[0]).trim()) }
+    }
+    if name == "LEN" || name == "LENGTH" {
+        if vals.len() != 1 { fail op_err("${name} takes 1 argument.") }
+        return if cell_is_null(vals[0]) { .Null } else { .Int(cell_to_text(vals[0]).len().to_i64()) }
+    }
+    if name == "CONCAT" {
+        let buf = std.bytes.Bytes.new()
+        for v in vals { buf.push_str(cell_to_text(v)) }
+        return .Text(buf.to_str() catch { _ => "" })
+    }
+    if name == "CONTAINS" {
+        if vals.len() != 2 { fail op_err("CONTAINS takes 2 arguments.") }
+        return .Bool(std.text.ascii_lower_str(cell_to_text(vals[0])).contains(std.text.ascii_lower_str(cell_to_text(vals[1]))))
+    }
+    if name == "STARTSWITH" {
+        if vals.len() != 2 { fail op_err("STARTSWITH takes 2 arguments.") }
+        return .Bool(cell_to_text(vals[0]).starts_with(cell_to_text(vals[1])))
+    }
+    if name == "ENDSWITH" {
+        if vals.len() != 2 { fail op_err("ENDSWITH takes 2 arguments.") }
+        return .Bool(cell_to_text(vals[0]).ends_with(cell_to_text(vals[1])))
+    }
+    if name == "REPLACE" {
+        if vals.len() != 3 { fail op_err("REPLACE takes 3 arguments.") }
+        return .Text(cell_to_text(vals[0]).replace(cell_to_text(vals[1]), cell_to_text(vals[2])))
+    }
+    if name == "YEAR" {
+        if vals.len() != 1 { fail op_err("YEAR takes 1 argument.") }
+        let s = cell_to_text(vals[0])
+        if s.len() >= 4 {
+            let y = std.num.parse_i64(s[0..4].clone()) catch { _ => { return .Null } }
+            return .Int(y)
+        }
+        return .Null
+    }
+    if name == "MONTH" {
+        if vals.len() != 1 { fail op_err("MONTH takes 1 argument.") }
+        let s = cell_to_text(vals[0])
+        if s.len() >= 7 && s.byte(4) == '-' {
+            let m = std.num.parse_i64(s[5..7].clone()) catch { _ => { return .Null } }
+            return .Int(m)
+        }
+        return .Null
+    }
+    if name == "DAY" {
+        if vals.len() != 1 { fail op_err("DAY takes 1 argument.") }
+        let s = cell_to_text(vals[0])
+        if s.len() >= 10 && s.byte(7) == '-' {
+            let d = std.num.parse_i64(s[8..10].clone()) catch { _ => { return .Null } }
+            return .Int(d)
+        }
+        return .Null
+    }
+    if name == "INT" {
+        if vals.len() != 1 { fail op_err("INT takes 1 argument.") }
+        return match cell_to_f64(vals[0]) { .Some(x) => .Int(x.floor().to_i64()), .None => .Null }
+    }
+    if name == "FLOAT" || name == "NUMBER" {
+        if vals.len() != 1 { fail op_err("${name} takes 1 argument.") }
+        return match cell_to_f64(vals[0]) { .Some(x) => .Num(x), .None => .Null }
+    }
+    if name == "STR" || name == "TEXT" {
+        if vals.len() != 1 { fail op_err("${name} takes 1 argument.") }
+        return if cell_is_null(vals[0]) { .Null } else { .Text(cell_to_text(vals[0])) }
+    }
+    fail op_err("Unknown function '${name}' in formula.")
+}
+
+pub fn ascii_upper_str(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        if b >= 'a' && b <= 'z' { out.push_byte(b - 32) } else { out.push_byte(b) }
+        i += 1
+    }
+    out.to_str() catch { _ => s.clone() }
+}
+
+pub fn title_case_str(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let start_word = true
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        let is_alpha = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
+        if is_alpha {
+            if start_word {
+                out.push_byte(if b >= 'a' && b <= 'z' { b - 32 } else { b })
+            } else {
+                out.push_byte(if b >= 'A' && b <= 'Z' { b + 32 } else { b })
+            }
+            start_word = false
+        } else {
+            out.push_byte(b)
+            start_word = true
+        }
+        i += 1
+    }
+    out.to_str() catch { _ => s.clone() }
+}
+
+/// Evaluate a formula across every row of `df`, returning a new `Column`.
+pub fn eval_formula_column(df: DataFrame, col_name: str, text: str, named: Map<str, Cell>) -> Column fails { OpError } {
+    let prog = parse_formula(text)?
+    let cells: Vec<Cell> = Vec.with_capacity(df.nrows)
+    let r: u64 = 0
+    while r < df.nrows {
+        cells.push(eval_formula_row(prog, prog.root, df, r, named)?)
+        r += 1
+    }
+    let kind = infer_column_kind(cells.view_of())
+    Column {
+        name: col_name.clone(),
+        kind,
+        dtype: col_kind_dtype(kind),
+        formula: .Some(text.trim().clone()),
+        was_formula: .None,
+        format: .None,
+        cells,
+    }
+}
+
+/// Generate readable pandas Python code for a formula expression.
+pub fn formula_to_pandas(prog: FProgram, node_id: u64, df_name: str) -> str {
+    match prog.nodes[node_id] {
+        .Lit(c) => match c {
+            .Null => "pd.NA",
+            .Bool(b) => if b { "True" } else { "False" },
+            .Int(n) => std.text.show(n),
+            .Num(f) => format_f64_plain(f),
+            .Text(s) => json_escape(s),
+            .Date(s) => json_escape(s),
+        },
+        .ColRef(name) => "${df_name}[${json_escape(name)}]",
+        .ValRef(name) => name.clone(),
+        .Unary { op, arg } => {
+            let a = formula_to_pandas(prog, arg, df_name)
+            if op == "-" { "(-${a})" } else { "(~${a})" }
+        }
+        .Bin { op, lhs, rhs } => {
+            let l = formula_to_pandas(prog, lhs, df_name)
+            let r = formula_to_pandas(prog, rhs, df_name)
+            if op == "and" { "(${l} & ${r})" }
+            else if op == "or" { "(${l} | ${r})" }
+            else if op == "^" { "(${l} ** ${r})" }
+            else if op == "&" { "(${l}.astype(str) + ${r}.astype(str))" }
+            else { "(${l} ${op} ${r})" }
+        }
+        .Call { name, args } => {
+            let rendered: Vec<str> = []
+            for a in args { rendered.push(formula_to_pandas(prog, a, df_name)) }
+            let joined = std.text.join(rendered, ", ")
+            if name == "IF" && rendered.len() >= 3 {
+                "np.where(${rendered[0]}, ${rendered[1]}, ${rendered[2]})"
+            } else if name == "ABS" {
+                "(${joined}).abs()"
+            } else if name == "UPPER" {
+                "(${joined}).str.upper()"
+            } else if name == "LOWER" {
+                "(${joined}).str.lower()"
+            } else if name == "TRIM" || name == "STRIP" {
+                "(${joined}).str.strip()"
+            } else if name == "LEN" {
+                "(${joined}).str.len()"
+            } else {
+                "${std.text.ascii_lower_str(name)}(${joined})"
+            }
+        }
+    }
+}
+
+/// Catalog returned by `POST /api/functions`.
+pub fn formula_functions_json() -> Json {
+    let fns: Vec<(str, str, str)> = [
+        ("IF", "cond, yes, no", "Choose a value based on a condition"),
+        ("COALESCE", "a, b, ...", "First non-blank value"),
+        ("ISBLANK", "x", "True if cell is missing"),
+        ("ABS", "x", "Absolute value"),
+        ("ROUND", "x, [digits]", "Round to digits decimal places"),
+        ("FLOOR", "x", "Round down"),
+        ("CEIL", "x", "Round up"),
+        ("SQRT", "x", "Square root"),
+        ("SUM", "a, b, ...", "Sum of arguments"),
+        ("AVG", "a, b, ...", "Average of arguments"),
+        ("MIN", "a, b, ...", "Smallest value"),
+        ("MAX", "a, b, ...", "Largest value"),
+        ("COUNT", "a, b, ...", "Count non-blank values"),
+        ("UPPER", "text", "Convert text to UPPERCASE"),
+        ("LOWER", "text", "Convert text to lowercase"),
+        ("TRIM", "text", "Remove leading/trailing spaces"),
+        ("LEN", "text", "Length in bytes"),
+        ("CONCAT", "a, b, ...", "Join text values"),
+        ("CONTAINS", "text, sub", "Case-insensitive substring check"),
+        ("STARTSWITH", "text, prefix", "Check text prefix"),
+        ("ENDSWITH", "text, suffix", "Check text suffix"),
+        ("REPLACE", "text, old, new", "Replace occurrences"),
+        ("YEAR", "date", "Year part of ISO date"),
+        ("MONTH", "date", "Month part of ISO date"),
+        ("DAY", "date", "Day part of ISO date"),
+        ("INT", "x", "Convert to whole number"),
+        ("FLOAT", "x", "Convert to decimal number"),
+        ("STR", "x", "Convert to text"),
+    ]
+    let arr: Vec<Json> = []
+    for f in fns {
+        let b = jb()
+        b.str("name", f.0)
+        b.str("args", f.1)
+        b.str("help", f.2)
+        arr.push(b.build())
+    }
+    Json.Arr(arr)
+}

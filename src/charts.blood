@@ -1,0 +1,288 @@
+namespace bamboosheet
+
+/// Pure Blood SVG chart generator with matplotlib Python code generation.
+pub struct ChartSpec {
+    pub id: i64,
+    pub label: str,
+    pub params: Json,
+    pub code: str,
+    pub drawn: bool,
+}
+
+priv fn svg_escape(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    xml.escape_text(mut out, s)
+    out.to_str() catch { _ => "" }
+}
+
+priv fn svg_attr(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    xml.escape_attr(mut out, s)
+    out.to_str() catch { _ => "" }
+}
+
+pub fn chart_code_for_params(params: Json) -> str {
+    let sheet = json_get_str(params, "sheet", "df")
+    let kind = json_get_str(params, "kind", "bar")
+    let x = json_get_str(params, "x", "")
+    let y = json_get_str(params, "y", "")
+    let title = json_get_str(params, "title", "")
+    let buf = std.bytes.Bytes.new()
+    buf.push_str("fig, ax = plt.subplots(figsize=(7, 4))\n")
+    if kind == "hist" && !x.is_empty() {
+        buf.push_str("ax.hist(${sheet}[${json_escape(x)}].dropna(), bins=16)\n")
+    } else if kind == "scatter" && !x.is_empty() && !y.is_empty() {
+        buf.push_str("ax.scatter(${sheet}[${json_escape(x)}], ${sheet}[${json_escape(y)}], alpha=0.7)\n")
+    } else if kind == "line" && !x.is_empty() && !y.is_empty() {
+        buf.push_str("ax.plot(${sheet}[${json_escape(x)}], ${sheet}[${json_escape(y)}])\n")
+    } else if kind == "pie" && !x.is_empty() {
+        buf.push_str("${sheet}[${json_escape(x)}].value_counts().head(8).plot.pie(ax=ax, autopct=\"%.0f%%\")\n")
+    } else if !x.is_empty() && !y.is_empty() {
+        let pkind = if kind == "hbar" { "barh" } else { "bar" }
+        buf.push_str("${sheet}.groupby(${json_escape(x)})[${json_escape(y)}].sum().plot.${pkind}(ax=ax)\n")
+    } else if !x.is_empty() {
+        let pkind = if kind == "hbar" { "barh" } else { "bar" }
+        buf.push_str("${sheet}[${json_escape(x)}].value_counts().head(12).plot.${pkind}(ax=ax)\n")
+    }
+    if !title.is_empty() {
+        buf.push_str("ax.set_title(${json_escape(title)})\n")
+    }
+    buf.push_str("fig.tight_layout()\n")
+    buf.to_str() catch { _ => "" }
+}
+
+pub fn render_chart_svg(df: DataFrame, params: Json, theme: str, width: u64, height: u64) -> str {
+    let dark = theme == "dark"
+    let bg = if dark { "#1a1d24" } else { "#ffffff" }
+    let fg = if dark { "#e8ecf2" } else { "#1f2937" }
+    let muted = if dark { "#8b95a5" } else { "#6b7280" }
+    let grid = if dark { "#2c3240" } else { "#e5e7eb" }
+    let accent = if dark { "#58a6ff" } else { "#2563eb" }
+
+    let kind = json_get_str(params, "kind", "bar")
+    let x_name = json_get_str(params, "x", "")
+    let y_name = json_get_str(params, "y", "")
+    let title = json_get_str(params, "title", "")
+    if title.is_empty() {
+        title = if !y_name.is_empty() { "${y_name} by ${x_name}" } else { x_name.clone() }
+    }
+
+    let w = width.to_f64()
+    let h = height.to_f64()
+    let pad_l = 64.0
+    let pad_r = 24.0
+    let pad_t = 48.0
+    let pad_b = 58.0
+    let pw = w - pad_l - pad_r
+    let ph = h - pad_t - pad_b
+
+    let svg = std.bytes.Bytes.new()
+    svg.push_str("<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 ${width} ${height}\" width=\"${width}\" height=\"${height}\" font-family=\"system-ui,-apple-system,sans-serif\">")
+    svg.push_str("<rect width=\"100%\" height=\"100%\" fill=\"${bg}\" rx=\"6\"/>")
+    svg.push_str("<text x=\"${(w / 2.0).to_i64()}\" y=\"28\" text-anchor=\"middle\" font-size=\"15\" font-weight=\"600\" fill=\"${fg}\">${svg_escape(title)}</text>")
+
+    let x_idx_opt = df.find_col(x_name)
+    if x_idx_opt is .None && df.columns.len() > 0 {
+        x_idx_opt = .Some(0)
+    }
+    let y_idx_opt: Option<u64> = if y_name.is_empty() { .None } else { df.find_col(y_name) }
+
+    if x_idx_opt is .None {
+        svg.push_str("<text x=\"${(w / 2.0).to_i64()}\" y=\"${(h / 2.0).to_i64()}\" text-anchor=\"middle\" font-size=\"13\" fill=\"${muted}\">Select a column to plot.</text></svg>")
+        return svg.to_str() catch { _ => "" }
+    }
+    let xi = x_idx_opt ?? 0
+
+    if kind == "scatter" && y_idx_opt is .Some(yi) {
+        let pts: Vec<(f64, f64)> = []
+        let r: u64 = 0
+        while r < df.nrows && pts.len() < 2000 {
+            match (cell_to_f64(df.columns[xi].cells[r]), cell_to_f64(df.columns[yi].cells[r])) {
+                (.Some(xv), .Some(yv)) => {
+                    if is_finite_f64(xv) && is_finite_f64(yv) { pts.push((xv, yv)) }
+                }
+                _ => {}
+            }
+            r += 1
+        }
+        if !pts.is_empty() {
+            let xmn = pts[0].0
+            let xmx = pts[0].0
+            let ymn = pts[0].1
+            let ymx = pts[0].1
+            for pt in pts {
+                if pt.0 < xmn { xmn = pt.0 }
+                if pt.0 > xmx { xmx = pt.0 }
+                if pt.1 < ymn { ymn = pt.1 }
+                if pt.1 > ymx { ymx = pt.1 }
+            }
+            let xs = if xmx == xmn { 1.0 } else { xmx - xmn }
+            let ys = if ymx == ymn { 1.0 } else { ymx - ymn }
+            draw_axes(mut svg, pad_l, pad_t, pw, ph, grid, fg, muted, ymn, ymx)
+            for pt in pts {
+                let cx = pad_l + (pt.0 - xmn) / xs * pw
+                let cy = pad_t + ph - (pt.1 - ymn) / ys * ph
+                svg.push_str("<circle cx=\"${cx.to_i64()}\" cy=\"${cy.to_i64()}\" r=\"3.5\" fill=\"${accent}\" fill-opacity=\"0.72\"/>")
+            }
+        }
+    } else if kind == "hist" {
+        let vals: Vec<f64> = []
+        for c in df.columns[xi].cells {
+            if cell_to_f64(c) is .Some(v) && is_finite_f64(v) { vals.push(v) }
+        }
+        if !vals.is_empty() {
+            let mn = vals[0]
+            let mx = vals[0]
+            for v in vals { if v < mn { mn = v }; if v > mx { mx = v } }
+            let span = if mx == mn { 1.0 } else { mx - mn }
+            let nbins: u64 = 16
+            let bins: Vec<u64> = Vec.filled(nbins, 0)
+            for v in vals {
+                let idx_f = (v - mn) / span * nbins.to_f64()
+                let idx = if idx_f < 0.0 { 0 } else { std.num.min(idx_f.floor().to_u64(), nbins - 1) }
+                bins[idx] = bins[idx] + 1
+            }
+            let max_c: u64 = 1
+            for b in bins { if b > max_c { max_c = b } }
+            draw_axes(mut svg, pad_l, pad_t, pw, ph, grid, fg, muted, 0.0, max_c.to_f64())
+            let bw = pw / nbins.to_f64()
+            let i: u64 = 0
+            while i < nbins {
+                let bh = bins[i].to_f64() / max_c.to_f64() * ph
+                let bx = pad_l + i.to_f64() * bw + 1.0
+                let by = pad_t + ph - bh
+                let bwidth = std.num.max(bw - 2.0, 1.0)
+                svg.push_str("<rect x=\"${bx.to_i64()}\" y=\"${by.to_i64()}\" width=\"${bwidth.to_i64()}\" height=\"${bh.to_i64()}\" fill=\"${accent}\" rx=\"2\"/>")
+                i += 1
+            }
+        }
+    } else {
+        // Grouped bar / line / pie
+        let agg: Map<str, f64> = Map.new()
+        let order: Vec<str> = []
+        let r: u64 = 0
+        while r < df.nrows {
+            let k = cell_to_text(df.columns[xi].cells[r])
+            if k.is_empty() { k = "(blank)" }
+            let inc = match y_idx_opt {
+                .Some(yi) => cell_to_f64(df.columns[yi].cells[r]) ?? 0.0,
+                .None => 1.0,
+            }
+            if !agg.contains(k) {
+                order.push(k.clone())
+                agg.insert(k, inc)
+            } else {
+                agg.insert(k.clone(), (agg.lookup(k) ?? 0.0) + inc)
+            }
+            r += 1
+        }
+        let pairs: Vec<(str, f64)> = []
+        for k in order {
+            pairs.push((k.clone(), agg.lookup(k) ?? 0.0))
+        }
+        if kind != "line" {
+            pairs.sort_by { a, b => if a.1 > b.1 { .Less } else if a.1 < b.1 { .Greater } else { .Equal } }
+        }
+        let cap = std.num.min(pairs.len(), if kind == "line" { 60 } else { 14 })
+        if cap > 0 {
+            let mx: f64 = 0.0
+            let mn: f64 = 0.0
+            let sum_all: f64 = 0.0
+            let i: u64 = 0
+            while i < cap {
+                let v = pairs[i].1
+                if v > mx { mx = v }
+                if v < mn { mn = v }
+                if v > 0.0 { sum_all += v }
+                i += 1
+            }
+            if mx == mn { mx = mn + 1.0 }
+            if kind == "line" {
+                draw_axes(mut svg, pad_l, pad_t, pw, ph, grid, fg, muted, mn, mx)
+                let path = std.bytes.Bytes.new()
+                let j: u64 = 0
+                while j < cap {
+                    let px = pad_l + if cap > 1 { j.to_f64() / (cap - 1).to_f64() * pw } else { pw / 2.0 }
+                    let py = pad_t + ph - (pairs[j].1 - mn) / (mx - mn) * ph
+                    path.push_str(if j == 0 { "M" } else { "L" })
+                    path.push_str("${px.to_i64()},${py.to_i64()} ")
+                    j += 1
+                }
+                let d_str = path.to_str() catch { _ => "" }
+                svg.push_str("<path d=\"${svg_attr(d_str)}\" fill=\"none\" stroke=\"${accent}\" stroke-width=\"2.5\"/>")
+            } else if kind == "pie" && sum_all > 0.0 {
+                let colors: Vec<str> = ["#2563eb", "#10b981", "#f59e0b", "#ef4444", "#8b5cf6", "#06b6d4", "#ec4899", "#84cc16"]
+                let cx = w * 0.36
+                let cy = h * 0.54
+                let rad = std.num.min(pw, ph) * 0.38
+                let angle: f64 = 0.0
+                let k: u64 = 0
+                let pie_n = std.num.min(cap, 8)
+                while k < pie_n {
+                    let v = std.num.max(pairs[k].1, 0.0)
+                    let frac = v / sum_all
+                    let a2 = angle + frac * 6.283185307179586
+                    let x1 = cx + rad * angle.cos()
+                    let y1 = cy + rad * angle.sin()
+                    let x2 = cx + rad * a2.cos()
+                    let y2 = cy + rad * a2.sin()
+                    let large: i64 = if frac > 0.5 { 1 } else { 0 }
+                    let col = colors[k % colors.len()]
+                    svg.push_str("<path d=\"M${cx.to_i64()},${cy.to_i64()} L${x1.to_i64()},${y1.to_i64()} A${rad.to_i64()},${rad.to_i64()} 0 ${large} 1 ${x2.to_i64()},${y2.to_i64()} Z\" fill=\"${col}\" stroke=\"${bg}\" stroke-width=\"1.5\"/>")
+                    let ly = pad_t + 20.0 + k.to_f64() * 20.0
+                    let lx = w * 0.66
+                    svg.push_str("<rect x=\"${lx.to_i64()}\" y=\"${(ly - 10.0).to_i64()}\" width=\"12\" height=\"12\" rx=\"2\" fill=\"${col}\"/>")
+                    svg.push_str("<text x=\"${(lx + 18.0).to_i64()}\" y=\"${ly.to_i64()}\" font-size=\"11\" fill=\"${fg}\">${svg_escape(truncate_utf8(pairs[k].0, 18))}</text>")
+                    angle = a2
+                    k += 1
+                }
+            } else {
+                draw_axes(mut svg, pad_l, pad_t, pw, ph, grid, fg, muted, 0.0, mx)
+                let bw = pw / cap.to_f64()
+                let j: u64 = 0
+                while j < cap {
+                    let v = std.num.max(pairs[j].1, 0.0)
+                    let bh = v / mx * ph
+                    let bx = pad_l + j.to_f64() * bw + bw * 0.12
+                    let by = pad_t + ph - bh
+                    let bwidth = std.num.max(bw * 0.76, 2.0)
+                    svg.push_str("<rect x=\"${bx.to_i64()}\" y=\"${by.to_i64()}\" width=\"${bwidth.to_i64()}\" height=\"${bh.to_i64()}\" fill=\"${accent}\" rx=\"3\"/>")
+                    let lbl = truncate_utf8(pairs[j].0, 10)
+                    svg.push_str("<text x=\"${(bx + bwidth / 2.0).to_i64()}\" y=\"${(pad_t + ph + 16.0).to_i64()}\" text-anchor=\"middle\" font-size=\"10\" fill=\"${muted}\">${svg_escape(lbl)}</text>")
+                    j += 1
+                }
+            }
+        }
+    }
+
+    svg.push_str("</svg>")
+    svg.to_str() catch { _ => "" }
+}
+
+priv fn draw_axes(mut svg: std.bytes.Bytes, x: f64, y: f64, w: f64, h: f64, grid: str, fg: str, muted: str, ymn: f64, ymx: f64) {
+    let i: u64 = 0
+    while i <= 4 {
+        let t = i.to_f64() / 4.0
+        let gy = y + h - t * h
+        let val = ymn + (ymx - ymn) * t
+        svg.push_str("<line x1=\"${x.to_i64()}\" y1=\"${gy.to_i64()}\" x2=\"${(x + w).to_i64()}\" y2=\"${gy.to_i64()}\" stroke=\"${grid}\" stroke-width=\"1\"/>")
+        svg.push_str("<text x=\"${(x - 8.0).to_i64()}\" y=\"${(gy + 4.0).to_i64()}\" text-anchor=\"end\" font-size=\"10\" fill=\"${muted}\">${svg_escape(format_axis_num(val))}</text>")
+        i += 1
+    }
+    svg.push_str("<line x1=\"${x.to_i64()}\" y1=\"${y.to_i64()}\" x2=\"${x.to_i64()}\" y2=\"${(y + h).to_i64()}\" stroke=\"${fg}\" stroke-opacity=\"0.35\" stroke-width=\"1\"/>")
+    svg.push_str("<line x1=\"${x.to_i64()}\" y1=\"${(y + h).to_i64()}\" x2=\"${(x + w).to_i64()}\" y2=\"${(y + h).to_i64()}\" stroke=\"${fg}\" stroke-opacity=\"0.35\" stroke-width=\"1\"/>")
+}
+
+priv fn format_axis_num(v: f64) -> str {
+    let av = if v < 0.0 { -v } else { v }
+    if av >= 1000000.0 { return "${(v / 1000000.0).to_i64()}M" }
+    if av >= 1000.0 { return "${(v / 1000.0).to_i64()}k" }
+    if av >= 10.0 { return "${v.to_i64()}" }
+    format_f64_plain((v * 100.0).floor() / 100.0)
+}
+
+pub fn chart_data_uri(svg: str) -> str {
+    let bs = std.bytes.of_str(svg)
+    let b64 = std.enc.base64_str(bs.view_of(), .Standard)
+    "data:image/svg+xml;base64,${b64}"
+}

@@ -1,9 +1,42 @@
 // Shared application state and the one place where document-changing calls go through.
-import { mutate, upload, call, ApiError } from './api.js';
+import { mutate, upload, call, ApiError, fillColumns, setViewHintProvider } from './api.js';
 import * as toast from './toast.js';
 import { effectText, effectWarnings, kindsOf, stepOf } from './effects.js';
 
 export const ctx = { state: null, sheetName: null, functions: [], grid: null, selection: null, effects: new Map() };
+
+const NO_VIEW_MUTATIONS = new Set(['set_format', 'set_x_row', 'view_set', 'open_editor', 'editor_reload', 'chart_add', 'chart_delete', 'chart_update', 'chart_edit']);
+
+setViewHintProvider((name, body) => {
+  if (NO_VIEW_MUTATIONS.has(name)) return null;
+  const g = ctx.grid;
+  if (!g || !g.info || !ctx.sheetName) return null;
+  const sheet = (body && body.sheet) || ctx.sheetName;
+  // Fast path: 1-cell / small-range edit sends ONLY the affected rows & columns.
+  if (name === 'op' && body && body.op === 'set_cells' && body.params && Array.isArray(body.params.values) && body.params.values.length) {
+    const r0 = Math.max(0, body.params.row | 0);
+    const nr = body.params.values.length;
+    const c0 = Math.max(0, body.params.col | 0);
+    const nc = Array.isArray(body.params.values[0]) ? body.params.values[0].length : 1;
+    if (nr <= 20 && nc <= 20) {
+      const hint = { sheet, start: r0, count: nr };
+      if (g.nCols > 200) { hint.c0 = c0; hint.c1 = Math.min(g.nCols, c0 + nc); }
+      return hint;
+    }
+  }
+  const r = g.range || { first: 0, last: 40, c0: 0, c1: 12 };
+  const start = Math.max(0, (r.first | 0) - 4);
+  const count = Math.min(200, Math.max(40, ((r.last | 0) - start + 8)));
+  const hint = { sheet, start, count };
+  if (g.nCols > 200) {
+    const w = (Math.max(r.c0 | 0, g.F | 0) / 60) | 0;
+    hint.c0 = w * 60;
+    hint.c1 = Math.min(g.nCols, (w + 1) * 60);
+  }
+  const cols = g.shownCols();
+  if (cols.length) hint.cols = cols;
+  return hint;
+});
 
 const listeners = {};
 export function on(evt, fn) { (listeners[evt] ||= []).push(fn); }
@@ -19,8 +52,13 @@ export function applyState(st, fromMutation) {
   if (fromMutation && st.select && names.includes(st.select)) ctx.sheetName = st.select;
   else if (!names.includes(ctx.sheetName)) { if (ctx.sheetName) ctx.lostSheet = ctx.sheetName; ctx.sheetName = names[0] ?? null; }
   else if (ctx.lostSheet && names.includes(ctx.lostSheet) && fromMutation) { ctx.sheetName = ctx.lostSheet; ctx.lostSheet = null; }
+  if (st._rows || st._profiles) {
+    ctx.grid?.queueSeed(st._sheet || ctx.sheetName, st._rows, st._profiles);
+  }
   emit('state', { state: st, sheetChanged: prevSheet !== ctx.sheetName, fromMutation });
 }
+
+export { fillColumns };
 
 export function setSheet(name) {
   if (name === ctx.sheetName) return;

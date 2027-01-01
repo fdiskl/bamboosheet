@@ -1,0 +1,360 @@
+namespace bamboosheet
+
+/// Minimal pure-Blood XLSX writer using the `zip` and `xml` packages.
+pub fn encode_xlsx_bytes(sheets: [DataFrame]) -> Vec<u8> fails { OpError } {
+    let arch = zip.Archive.new()
+
+    // [Content_Types].xml
+    let ct = std.bytes.Bytes.new()
+    ct.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>")
+    ct.push_str("<Types xmlns=\"http://schemas.openxmlformats.org/package/2006/content-types\">")
+    ct.push_str("<Default Extension=\"rels\" ContentType=\"application/vnd.openxmlformats-package.relationships+xml\"/>")
+    ct.push_str("<Default Extension=\"xml\" ContentType=\"application/xml\"/>")
+    ct.push_str("<Override PartName=\"/xl/workbook.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml\"/>")
+    ct.push_str("<Override PartName=\"/xl/styles.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.styles+xml\"/>")
+    let i: u64 = 0
+    while i < sheets.len {
+        let idx = i + 1
+        ct.push_str("<Override PartName=\"/xl/worksheets/sheet${idx}.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml\"/>")
+        i += 1
+    }
+    ct.push_str("</Types>")
+    put_zip_bytes(mut arch, "[Content_Types].xml", move ct)?
+
+    // _rels/.rels
+    let rels = std.bytes.Bytes.new()
+    rels.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>")
+    rels.push_str("<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\">")
+    rels.push_str("<Relationship Id=\"rId1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument\" Target=\"xl/workbook.xml\"/>")
+    rels.push_str("</Relationships>")
+    put_zip_bytes(mut arch, "_rels/.rels", move rels)?
+
+    // xl/workbook.xml
+    let wb = std.bytes.Bytes.new()
+    wb.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>")
+    wb.push_str("<workbook xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\" xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\"><sheets>")
+    i = 0
+    while i < sheets.len {
+        let idx = i + 1
+        wb.push_str("<sheet name=\"")
+        xml.escape_attr(mut wb, truncate_utf8(sheets[i].name, 31))
+        wb.push_str("\" sheetId=\"${idx}\" r:id=\"rId${idx}\"/>")
+        i += 1
+    }
+    wb.push_str("</sheets></workbook>")
+    put_zip_bytes(mut arch, "xl/workbook.xml", move wb)?
+
+    // xl/_rels/workbook.xml.rels
+    let wbrels = std.bytes.Bytes.new()
+    wbrels.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>")
+    wbrels.push_str("<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\">")
+    i = 0
+    while i < sheets.len {
+        let idx = i + 1
+        wbrels.push_str("<Relationship Id=\"rId${idx}\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet\" Target=\"worksheets/sheet${idx}.xml\"/>")
+        i += 1
+    }
+    let style_rid = sheets.len + 1
+    wbrels.push_str("<Relationship Id=\"rId${style_rid}\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles\" Target=\"styles.xml\"/>")
+    wbrels.push_str("</Relationships>")
+    put_zip_bytes(mut arch, "xl/_rels/workbook.xml.rels", move wbrels)?
+
+    // xl/styles.xml
+    let st = std.bytes.Bytes.new()
+    st.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>")
+    st.push_str("<styleSheet xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\">")
+    st.push_str("<fonts count=\"1\"><font><sz val=\"11\"/><name val=\"Calibri\"/></font></fonts>")
+    st.push_str("<fills count=\"1\"><fill><patternFill patternType=\"none\"/></fill></fills>")
+    st.push_str("<borders count=\"1\"><border><left/><right/><top/><bottom/><diagonal/></border></borders>")
+    st.push_str("<cellStyleXfs count=\"1\"><xf numFmtId=\"0\" fontId=\"0\" fillId=\"0\" borderId=\"0\"/></cellStyleXfs>")
+    st.push_str("<cellXfs count=\"1\"><xf numFmtId=\"0\" fontId=\"0\" fillId=\"0\" borderId=\"0\" xfId=\"0\"/></cellXfs>")
+    st.push_str("</styleSheet>")
+    put_zip_bytes(mut arch, "xl/styles.xml", move st)?
+
+    // Worksheets
+    i = 0
+    while i < sheets.len {
+        let idx = i + 1
+        let ws = encode_worksheet_xml(sheets[i])
+        put_zip_bytes(mut arch, "xl/worksheets/sheet${idx}.xml", move ws)?
+        i += 1
+    }
+
+    arch.to_bytes()
+}
+
+priv fn put_zip_bytes(mut arch: zip.Archive, path: str, move b: std.bytes.Bytes) fails { OpError } {
+    let v = std.bytes.Bytes.into_vec(move b)
+    arch.put(path, v.view_of(), .Deflated) catch { e => {
+        fail op_err("Could not create Excel archive: ${std.text.show(e)}")
+    } }
+}
+
+priv fn col_letters(col_idx: u64) -> str {
+    let buf: Vec<u8> = []
+    let n = col_idx + 1
+    while n > 0 {
+        let rem = (n - 1) % 26
+        buf.push((65 + rem).to_u8())
+        n = (n - 1) / 26
+    }
+    let out = std.bytes.Bytes.with_capacity(buf.len())
+    let k = buf.len()
+    while k > 0 {
+        k -= 1
+        out.push_byte(buf[k])
+    }
+    out.to_str() catch { _ => "A" }
+}
+
+priv fn encode_worksheet_xml(df: DataFrame) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    out.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>")
+    out.push_str("<worksheet xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\"><sheetData>")
+    // Header row
+    out.push_str("<row r=\"1\">")
+    let c: u64 = 0
+    while c < df.columns.len() {
+        let ref_s = "${col_letters(c)}1"
+        out.push_str("<c r=\"${ref_s}\" t=\"inlineStr\"><is><t>")
+        xml.escape_text(mut out, df.columns[c].name)
+        out.push_str("</t></is></c>")
+        c += 1
+    }
+    out.push_str("</row>")
+    // Data rows
+    let r: u64 = 0
+    while r < df.nrows {
+        let excel_row = r + 2
+        out.push_str("<row r=\"${excel_row}\">")
+        c = 0
+        while c < df.columns.len() {
+            let cell = df.columns[c].cells[r]
+            if !cell_is_null(cell) {
+                let ref_s = "${col_letters(c)}${excel_row}"
+                match cell {
+                    .Int(n) => out.push_str("<c r=\"${ref_s}\"><v>${n}</v></c>"),
+                    .Num(f) => {
+                        if is_finite_f64(f) {
+                            out.push_str("<c r=\"${ref_s}\"><v>${format_f64_plain(f)}</v></c>")
+                        } else {
+                            out.push_str("<c r=\"${ref_s}\" t=\"inlineStr\"><is><t>${format_f64_plain(f)}</t></is></c>")
+                        }
+                    }
+                    .Bool(b) => {
+                        let bv = if b { "1" } else { "0" }
+                        out.push_str("<c r=\"${ref_s}\" t=\"b\"><v>${bv}</v></c>")
+                    }
+                    .Text(s) => {
+                        out.push_str("<c r=\"${ref_s}\" t=\"inlineStr\"><is><t>")
+                        xml.escape_text(mut out, s)
+                        out.push_str("</t></is></c>")
+                    }
+                    .Date(s) => {
+                        out.push_str("<c r=\"${ref_s}\" t=\"inlineStr\"><is><t>")
+                        xml.escape_text(mut out, s)
+                        out.push_str("</t></is></c>")
+                    }
+                    .Null => {}
+                }
+            }
+            c += 1
+        }
+        out.push_str("</row>")
+        r += 1
+    }
+    out.push_str("</sheetData></worksheet>")
+    out
+}
+
+/// Minimal pure-Blood XLSX reader (shared strings, inline strings, numeric/bool cells).
+pub fn parse_xlsx_bytes(data: [u8], base_name: str) -> DataFrame fails { OpError } {
+    let arch = zip.Archive.from_bytes(data) catch { e => {
+        fail op_err("Could not open Excel archive: ${std.text.show(e)}")
+    } }
+    let opts = zip.Options.default()
+    let shared: Vec<str> = []
+    if arch.find("xl/sharedStrings.xml") is .Some(_) {
+        let ss_bytes = arch.bytes("xl/sharedStrings.xml", opts) catch { _ => [] }
+        shared = parse_shared_strings(ss_bytes.view_of())
+    }
+    let sheet_path = "xl/worksheets/sheet1.xml"
+    if arch.find(sheet_path) is .None {
+        fail op_err("The Excel file has no worksheet data.")
+    }
+    let ws_bytes = arch.bytes(sheet_path, opts) catch { e => {
+        fail op_err("Could not read worksheet: ${std.text.show(e)}")
+    } }
+    parse_worksheet_xml(ws_bytes.view_of(), shared.view_of(), base_name)
+}
+
+priv fn xml_slice_str(buf: [u8], a: u64, b: u64) -> str {
+    if b <= a || b > buf.len { return "" }
+    xml.decode(buf[a..b])
+}
+
+priv fn parse_shared_strings(data: [u8]) -> Vec<str> {
+    let out: Vec<str> = []
+    let sc = xml.Scanner.new()
+    sc.push(data)
+    sc.finish()
+    let in_si = false
+    let in_t = false
+    let cur = std.bytes.Bytes.new()
+    loop {
+        let step = sc.next() catch { _ => break }
+        match step {
+            .Token { token } => {
+                let buf = sc.buffer()
+                let tname = if token.kind == .StartTag || token.kind == .EndTag || token.kind == .EmptyTag {
+                    xml_slice_str(buf, token.local_start, token.name_end)
+                } else { "" }
+                if token.kind == .StartTag && tname == "si" { in_si = true; cur.clear() }
+                else if token.kind == .EndTag && tname == "si" {
+                    out.push(cur.to_str() catch { _ => "" })
+                    in_si = false
+                } else if token.kind == .StartTag && tname == "t" && in_si { in_t = true }
+                else if token.kind == .EndTag && tname == "t" { in_t = false }
+                else if (token.kind == .Text || token.kind == .Cdata) && in_si && in_t {
+                    cur.push_str(xml_slice_str(buf, token.body_start, token.body_end))
+                }
+                continue
+            }
+            _ => break,
+        }
+    }
+    out
+}
+
+priv fn col_index_from_ref(ref_s: str) -> u64 {
+    let acc: u64 = 0
+    let i: u64 = 0
+    while i < ref_s.len() {
+        let b = ref_s.byte(i)
+        if b >= 'A' && b <= 'Z' {
+            acc = acc * 26 + (b - 'A').to_u64() + 1
+        } else if b >= 'a' && b <= 'z' {
+            acc = acc * 26 + (b - 'a').to_u64() + 1
+        } else {
+            break
+        }
+        i += 1
+    }
+    if acc == 0 { 0 } else { acc - 1 }
+}
+
+priv fn parse_worksheet_xml(data: [u8], shared: [str], name: str) -> DataFrame {
+    let rows_map: Vec<Vec<str>> = []
+    let max_cols: u64 = 0
+    let sc = xml.Scanner.new()
+    sc.push(data)
+    sc.finish()
+    let cur_row: Vec<str> = []
+    let in_row = false
+    let cur_col: u64 = 0
+    let cur_type = ""
+    let in_val = false
+    let val_buf = std.bytes.Bytes.new()
+    loop {
+        let step = sc.next() catch { _ => break }
+        match step {
+            .Token { token } => {
+                let buf = sc.buffer()
+                let tname = if token.kind == .StartTag || token.kind == .EndTag || token.kind == .EmptyTag {
+                    xml_slice_str(buf, token.local_start, token.name_end)
+                } else { "" }
+                if token.kind == .StartTag && tname == "row" {
+                    in_row = true
+                    cur_row = []
+                    cur_col = 0
+                } else if token.kind == .EndTag && tname == "row" && in_row {
+                    if cur_row.len() > max_cols { max_cols = cur_row.len() }
+                    rows_map.push(cur_row)
+                    cur_row = []
+                    in_row = false
+                } else if token.kind == .StartTag && tname == "c" && in_row {
+                    cur_type = ""
+                    let attrs = token.attrs(buf)
+                    loop {
+                        match attrs.next(buf) {
+                            .Some(a) => {
+                                if a.named(buf, "r") {
+                                    cur_col = col_index_from_ref(a.value(buf))
+                                } else if a.named(buf, "t") {
+                                    cur_type = a.value(buf)
+                                }
+                                continue
+                            }
+                            .None => break,
+                        }
+                    }
+                    val_buf.clear()
+                } else if token.kind == .EndTag && tname == "c" && in_row {
+                    let raw = val_buf.to_str() catch { _ => "" }
+                    let final_s = if cur_type == "s" {
+                        let idx = std.num.parse_u64(raw.trim()) catch { _ => std.u64.MAX }
+                        if idx < shared.len { shared[idx].clone() } else { "" }
+                    } else if cur_type == "b" {
+                        if raw.trim() == "1" { "true" } else { "false" }
+                    } else {
+                        raw
+                    }
+                    while cur_row.len() <= cur_col { cur_row.push("") }
+                    cur_row[cur_col] = final_s
+                    cur_col += 1
+                    val_buf.clear()
+                } else if token.kind == .StartTag && (tname == "v" || tname == "t") && in_row {
+                    in_val = true
+                } else if token.kind == .EndTag && (tname == "v" || tname == "t") {
+                    in_val = false
+                } else if (token.kind == .Text || token.kind == .Cdata) && in_val {
+                    val_buf.push_str(xml_slice_str(buf, token.body_start, token.body_end))
+                }
+                continue
+            }
+            _ => break,
+        }
+    }
+    if rows_map.is_empty() || max_cols == 0 {
+        return DataFrame.empty(name)
+    }
+    let header_row = rows_map[0]
+    let headers: Vec<str> = []
+    let c: u64 = 0
+    while c < max_cols {
+        let h = if c < header_row.len() && !header_row[c].trim().is_empty() {
+            header_row[c].trim()
+        } else {
+            "column_${c + 1}"
+        }
+        headers.push(h)
+        c += 1
+    }
+    let nrows = rows_map.len() - 1
+    let cols: Vec<Column> = Vec.with_capacity(max_cols)
+    c = 0
+    while c < max_cols {
+        let col_vals: Vec<str> = Vec.with_capacity(nrows)
+        let r: u64 = 1
+        while r < rows_map.len() {
+            if c < rows_map[r].len() {
+                col_vals.push(rows_map[r][c].clone())
+            } else {
+                col_vals.push("")
+            }
+            r += 1
+        }
+        cols.push(Column.from_strings(headers[c], col_vals.view_of()))
+        c += 1
+    }
+    DataFrame {
+        name: name.clone(),
+        columns: cols,
+        nrows,
+        filters: [],
+        view: Json.Obj([]),
+        x_row: .None,
+        source_path: .None,
+        rev: 1,
+    }
+}

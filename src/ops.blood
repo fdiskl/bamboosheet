@@ -1,0 +1,1073 @@
+namespace bamboosheet
+
+/// Result of running a spreadsheet operation: human label, pandas code, and optional sheet selection.
+pub struct OpResult {
+    pub label: str,
+    pub code: str,
+    pub select: Option<str>,
+    pub notice: Option<str>,
+}
+
+priv fn resolve_col(df: DataFrame, params: Json, key: str) -> u64 fails { OpError } {
+    match json_obj_get(params, key) {
+        .Some(v) => match df.col_index_from_json(v) {
+            .Some(ci) => ci,
+            .None => fail op_err("Column not found for '${key}'."),
+        },
+        .None => fail op_err("Missing column parameter '${key}'."),
+    }
+}
+
+priv fn resolve_cols(df: DataFrame, params: Json, key: str) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for item in json_get_arr(params, key) {
+        if df.col_index_from_json(item) is .Some(ci) {
+            out.push(ci)
+        }
+    }
+    out
+}
+
+priv fn find_sheet(sheets: [DataFrame], name: str) -> Option<u64> {
+    let i: u64 = 0
+    while i < sheets.len {
+        if sheets[i].name == name { return .Some(i) }
+        i += 1
+    }
+    .None
+}
+
+priv fn unique_sheet_name(sheets: [DataFrame], base: str) -> str {
+    let clean = sheet_name_from_path(base)
+    if find_sheet(sheets, clean) is .None { return clean }
+    let k: u64 = 2
+    loop {
+        let cand = "${clean}_${k}"
+        if find_sheet(sheets, cand) is .None { return cand }
+        k += 1
+        continue
+    }
+}
+
+priv fn next_filter_id(df: DataFrame) -> i64 {
+    let mx: i64 = 0
+    for f in df.filters {
+        if f.id > mx { mx = f.id }
+    }
+    mx + 1
+}
+
+/// Apply an operation directly to `sheets` and `named`, returning generated pandas code & label.
+pub fn apply_op(
+    op_name: str,
+    sheet_opt: Option<str>,
+    params: Json,
+    mut sheets: Vec<DataFrame>,
+    mut named: Map<str, Cell>,
+) -> OpResult fails { OpError } {
+    // Named value ops do not require a sheet
+    if op_name == "set_value" {
+        let name = json_get_str(params, "name", "").trim()
+        if name.is_empty() { fail op_err("Give the named value a name.") }
+        let raw = json_get_str(params, "value", "")
+        let val = parse_cell_str(raw)
+        named.insert(name.clone(), val)
+        return OpResult { label: "Set value ${name}", code: "${name} = ${raw}", select: .None, notice: .None }
+    }
+    if op_name == "delete_value" {
+        let name = json_get_str(params, "name", "").trim()
+        let _ = named.remove(name)
+        return OpResult { label: "Delete value ${name}", code: "del ${name}", select: .None, notice: .None }
+    }
+    if op_name == "rename_value" {
+        let old = json_get_str(params, "old", "").trim()
+        let nw = json_get_str(params, "name", "").trim()
+        if nw.is_empty() { fail op_err("Give the value a new name.") }
+        if named.remove(old) is .Some(v) { named.insert(nw.clone(), v) }
+        return OpResult { label: "Rename ${old} to ${nw}", code: "${nw} = ${old}; del ${old}", select: .None, notice: .None }
+    }
+    if op_name == "new_sheet" {
+        let raw_name = json_get_str(params, "name", "sheet")
+        let sname = unique_sheet_name(sheets.view_of(), raw_name)
+        let nrows_i = json_get_i64(params, "rows", 10)
+        let ncols_i = json_get_i64(params, "cols", 3)
+        let nrows: u64 = if nrows_i < 0 { 0 } else { nrows_i.to_u64() }
+        let ncols: u64 = if ncols_i < 1 { 1 } else { ncols_i.to_u64() }
+        let cols: Vec<Column> = []
+        let c: u64 = 0
+        while c < ncols {
+            let cells: Vec<Cell> = Vec.filled(nrows, .Null)
+            cols.push(Column {
+                name: "col_${c + 1}",
+                kind: .Text,
+                dtype: "str",
+                formula: .None,
+                was_formula: .None,
+                format: .None,
+                cells,
+            })
+            c += 1
+        }
+        sheets.push(DataFrame {
+            name: sname.clone(),
+            columns: cols,
+            nrows,
+            filters: [],
+            view: Json.Obj([]),
+            x_row: .None,
+            source_path: .None,
+            rev: 1,
+        })
+        return OpResult { label: "New sheet ${sname}", code: "${sname} = pd.DataFrame(index=range(${nrows}))", select: .Some(sname), notice: .None }
+    }
+
+    // All remaining ops require a valid target sheet
+    let sname = match sheet_opt {
+        .Some(s) => s.clone(),
+        .None => if !sheets.is_empty() { sheets[0].name.clone() } else { fail op_err("Open a sheet first.") },
+    }
+    let si = match find_sheet(sheets.view_of(), sname) {
+        .Some(idx) => idx,
+        .None => fail op_err("There is no sheet named '${sname}'."),
+    }
+
+    if op_name == "duplicate_sheet" {
+        let base = json_get_str(params, "name", "${sname}_copy")
+        let nw = unique_sheet_name(sheets.view_of(), base)
+        let copy_df = sheets[si].clone()
+        copy_df.name = nw.clone()
+        copy_df.rev += 1
+        sheets.push(copy_df)
+        return OpResult { label: "Duplicate ${sname}", code: "${nw} = ${sname}.copy()", select: .Some(nw), notice: .None }
+    }
+    if op_name == "rename_sheet" {
+        let nw = sheet_name_from_path(json_get_str(params, "name", sname))
+        if nw != sname && find_sheet(sheets.view_of(), nw) is .Some(_) {
+            fail op_err("A sheet named '${nw}' already exists.")
+        }
+        let old = sheets[si].name.clone()
+        sheets[si].name = nw.clone()
+        sheets[si].rev += 1
+        return OpResult { label: "Rename sheet ${old} to ${nw}", code: "${nw} = ${old}; del ${old}", select: .Some(nw), notice: .None }
+    }
+    if op_name == "delete_sheet" {
+        if sheets.len() <= 1 {
+            fail op_err("Cannot delete the last sheet.")
+        }
+        let removed = sheets[si].name.clone()
+        let next_sheets: Vec<DataFrame> = []
+        let k: u64 = 0
+        while k < sheets.len() {
+            if k != si { next_sheets.push(sheets[k].clone()) }
+            k += 1
+        }
+        sheets = next_sheets
+        let sel = sheets[0].name.clone()
+        return OpResult { label: "Delete sheet ${removed}", code: "del ${removed}", select: .Some(sel), notice: .None }
+    }
+
+    // Mutating operations on sheets[si]
+    if op_name == "set_cells" {
+        let row = json_get_i64(params, "row", -1)
+        let col = json_get_i64(params, "col", -1)
+        let values = json_get_arr(params, "values")
+        if !values.is_empty() && row >= 0 && col >= 0 {
+            let r0 = row.to_u64()
+            let c0 = col.to_u64()
+            let max_c: u64 = c0
+            let ri: u64 = 0
+            while ri < values.len() {
+                let target_r = r0 + ri
+                while target_r >= sheets[si].nrows {
+                    append_blank_row(mut sheets[si])
+                }
+                match values[ri] {
+                    Json.Arr(row_arr) => {
+                        let ci: u64 = 0
+                        while ci < row_arr.len() {
+                            let tc = c0 + ci
+                            if tc < sheets[si].columns.len() {
+                                let cell = json_to_cell(row_arr[ci])
+                                sheets[si].columns[tc].cells[target_r] = cell
+                                if tc + 1 > max_c { max_c = tc + 1 }
+                            }
+                            ci += 1
+                        }
+                    }
+                    other => {
+                        if c0 < sheets[si].columns.len() {
+                            sheets[si].columns[c0].cells[target_r] = json_to_cell(other)
+                            if c0 + 1 > max_c { max_c = c0 + 1 }
+                        }
+                    }
+                }
+                ri += 1
+            }
+            let c = c0
+            while c < max_c && c < sheets[si].columns.len() {
+                sheets[si].columns[c].recompute_kind()
+                sheets[si].columns[c].cached_profile = .None
+                c += 1
+            }
+            sheets[si].rev += 1
+            return OpResult { label: "Edit cells", code: "# updated cells in ${sname}", select: .None, notice: .None }
+        }
+        let text = json_get_str(params, "text", "")
+        if row >= 0 && col >= 0 && col.to_u64() < sheets[si].columns.len() && row.to_u64() < sheets[si].nrows {
+            let ci = col.to_u64()
+            let ri = row.to_u64()
+            sheets[si].columns[ci].cells[ri] = parse_cell_str(text)
+            sheets[si].columns[ci].recompute_kind()
+            sheets[si].columns[ci].cached_profile = .None
+            sheets[si].rev += 1
+            let cname = sheets[si].columns[ci].name.clone()
+            return OpResult { label: "Edit ${cname}[${ri}]", code: "${sname}.loc[${ri}, ${json_escape(cname)}] = ${json_escape(text)}", select: .None, notice: .None }
+        }
+        fail op_err("Invalid cell coordinates.")
+    }
+
+    if op_name == "rename_column" {
+        let ci = resolve_col(sheets[si], params, "col")?
+        let old = sheets[si].columns[ci].name.clone()
+        let nw = json_get_str(params, "name", "").trim()
+        if nw.is_empty() { fail op_err("Give the column a name.") }
+        sheets[si].columns[ci].name = nw.clone()
+        sheets[si].rev += 1
+        return OpResult {
+            label: "Rename ${old} to ${nw}",
+            code: "${sname} = ${sname}.rename(columns={${json_escape(old)}: ${json_escape(nw)}})",
+            select: .None,
+            notice: .None,
+        }
+    }
+
+    if op_name == "delete_columns" {
+        let to_del = resolve_cols(sheets[si], params, "cols")
+        if to_del.is_empty() { fail op_err("Select at least one column to delete.") }
+        let names: Vec<str> = []
+        let kept: Vec<Column> = []
+        let i: u64 = 0
+        while i < sheets[si].columns.len() {
+            let drop_it = false
+            for d in to_del { if d == i { drop_it = true; break } }
+            if drop_it { names.push(json_escape(sheets[si].columns[i].name)) }
+            else { kept.push(sheets[si].columns[i].clone()) }
+            i += 1
+        }
+        sheets[si].columns = kept
+        sheets[si].rev += 1
+        let joined = std.text.join(names, ", ")
+        return OpResult {
+            label: "Delete ${names.len()} column(s)",
+            code: "${sname} = ${sname}.drop(columns=[${joined}])",
+            select: .None,
+            notice: .None,
+        }
+    }
+
+    if op_name == "keep_columns" {
+        let keep = resolve_cols(sheets[si], params, "cols")
+        if keep.is_empty() { fail op_err("Select at least one column to keep.") }
+        let names: Vec<str> = []
+        let kept: Vec<Column> = []
+        for idx in keep {
+            names.push(json_escape(sheets[si].columns[idx].name))
+            kept.push(sheets[si].columns[idx].clone())
+        }
+        sheets[si].columns = kept
+        sheets[si].rev += 1
+        let joined = std.text.join(names, ", ")
+        return OpResult {
+            label: "Keep ${names.len()} column(s)",
+            code: "${sname} = ${sname}[[${joined}]]",
+            select: .None,
+            notice: .None,
+        }
+    }
+
+    if op_name == "duplicate_column" {
+        let ci = resolve_col(sheets[si], params, "col")?
+        let src_name = sheets[si].columns[ci].name.clone()
+        let nw = sheets[si].unique_col_name(json_get_str(params, "name", "${src_name}_copy"))
+        let copy_col = sheets[si].columns[ci].clone()
+        copy_col.name = nw.clone()
+        sheets[si].columns.push(copy_col)
+        sheets[si].rev += 1
+        return OpResult {
+            label: "Duplicate ${src_name}",
+            code: "${sname}[${json_escape(nw)}] = ${sname}[${json_escape(src_name)}]",
+            select: .None,
+            notice: .None,
+        }
+    }
+
+    if op_name == "move_column" {
+        let from_i = resolve_col(sheets[si], params, "col")?
+        let to_i_raw = json_get_i64(params, "to", 0)
+        let n = sheets[si].columns.len()
+        if n == 0 { fail op_err("Sheet has no columns.") }
+        let to_i: u64 = if to_i_raw < 0 { 0 } else { std.num.min(to_i_raw.to_u64(), n - 1) }
+        let moved = sheets[si].columns[from_i].clone()
+        let mname = moved.name.clone()
+        let reordered: Vec<Column> = []
+        let i: u64 = 0
+        while i < n {
+            if i != from_i { reordered.push(sheets[si].columns[i].clone()) }
+            i += 1
+        }
+        let final_cols: Vec<Column> = []
+        let j: u64 = 0
+        let inserted = false
+        while j < reordered.len() {
+            if j == to_i { final_cols.push(moved.clone()); inserted = true }
+            final_cols.push(reordered[j].clone())
+            j += 1
+        }
+        if !inserted { final_cols.push(moved) }
+        sheets[si].columns = final_cols
+        sheets[si].rev += 1
+        return OpResult {
+            label: "Move ${mname}",
+            code: "# moved ${mname} to position ${to_i}",
+            select: .None,
+            notice: .None,
+        }
+    }
+
+    if op_name == "add_column" {
+        let raw_name = json_get_str(params, "name", "new_column")
+        let cname = sheets[si].unique_col_name(raw_name)
+        let formula = json_get_str(params, "formula", "").trim()
+        if !formula.is_empty() {
+            let col = eval_formula_column(sheets[si], cname, formula, named)?
+            let prog = parse_formula(formula)?
+            let py_expr = formula_to_pandas(prog, prog.root, sname)
+            sheets[si].columns.push(col)
+            sheets[si].rev += 1
+            return OpResult {
+                label: "Add ${cname} = ${formula}",
+                code: "${sname}[${json_escape(cname)}] = ${py_expr}",
+                select: .None,
+                notice: .None,
+            }
+        }
+        let fill_v = json_get_str(params, "value", "")
+        let cell = parse_cell_str(fill_v)
+        let cells: Vec<Cell> = Vec.filled(sheets[si].nrows, cell)
+        let kind = infer_column_kind(cells.view_of())
+        sheets[si].columns.push(Column {
+            name: cname.clone(),
+            kind,
+            dtype: col_kind_dtype(kind),
+            formula: .None,
+            was_formula: .None,
+            format: .None,
+            cells,
+        })
+        sheets[si].rev += 1
+        return OpResult {
+            label: "Add column ${cname}",
+            code: "${sname}[${json_escape(cname)}] = ${json_escape(fill_v)}",
+            select: .None,
+            notice: .None,
+        }
+    }
+
+    if op_name == "set_column" {
+        let ci = resolve_col(sheets[si], params, "col")?
+        let cname = sheets[si].columns[ci].name.clone()
+        let formula = json_get_str(params, "formula", "").trim()
+        if formula.is_empty() { fail op_err("Enter a formula for ${cname}.") }
+        let col = eval_formula_column(sheets[si], cname, formula, named)?
+        let prog = parse_formula(formula)?
+        let py_expr = formula_to_pandas(prog, prog.root, sname)
+        sheets[si].columns[ci] = col
+        sheets[si].rev += 1
+        return OpResult {
+            label: "Formula on ${cname}",
+            code: "${sname}[${json_escape(cname)}] = ${py_expr}",
+            select: .None,
+            notice: .None,
+        }
+    }
+
+    if op_name == "insert_rows" {
+        let at_raw = json_get_i64(params, "at", sheets[si].nrows.to_i64())
+        let count_raw = json_get_i64(params, "count", 1)
+        let count: u64 = if count_raw < 1 { 1 } else { count_raw.to_u64() }
+        let at: u64 = if at_raw < 0 { 0 } else { std.num.min(at_raw.to_u64(), sheets[si].nrows) }
+        let ci: u64 = 0
+        while ci < sheets[si].columns.len() {
+            let old = sheets[si].columns[ci].cells.clone()
+            let nc: Vec<Cell> = Vec.with_capacity(old.len() + count)
+            let r: u64 = 0
+            while r < at { nc.push(old[r].clone()); r += 1 }
+            let k: u64 = 0
+            while k < count { nc.push(.Null); k += 1 }
+            while r < old.len() { nc.push(old[r].clone()); r += 1 }
+            sheets[si].columns[ci].cells = nc
+            ci += 1
+        }
+        sheets[si].nrows += count
+        sheets[si].rev += 1
+        return OpResult { label: "Insert ${count} row(s)", code: "# inserted ${count} row(s) at ${at} in ${sname}", select: .None, notice: .None }
+    }
+
+    if op_name == "delete_rows" {
+        let rows_list = json_get_i64_list(params, "rows")
+        let r0 = json_get_opt_i64(params, "row0")
+        let r1 = json_get_opt_i64(params, "row1")
+        let keep: Vec<u64> = []
+        let r: u64 = 0
+        while r < sheets[si].nrows {
+            let drop_it = false
+            if r0 is .Some(a) && r1 is .Some(b) {
+                if r.to_i64() >= a && r.to_i64() <= b { drop_it = true }
+            }
+            for ri in rows_list {
+                if ri >= 0 && ri.to_u64() == r { drop_it = true; break }
+            }
+            if !drop_it { keep.push(r) }
+            r += 1
+        }
+        let removed = sheets[si].nrows - keep.len()
+        sheets[si] = sheets[si].subset_rows(keep.view_of())
+        return OpResult { label: "Delete ${removed} row(s)", code: "${sname} = ${sname}.drop(index=...)", select: .None, notice: .None }
+    }
+
+    if op_name == "fill_down" {
+        let r0 = std.num.max(json_get_i64(params, "row0", 0), 0).to_u64()
+        let r1 = std.num.min(std.num.max(json_get_i64(params, "row1", sheets[si].nrows.to_i64() - 1), 0).to_u64() + 1, sheets[si].nrows)
+        let c0 = std.num.max(json_get_i64(params, "col0", 0), 0).to_u64()
+        let c1 = std.num.min(std.num.max(json_get_i64(params, "col1", sheets[si].columns.len().to_i64() - 1), 0).to_u64() + 1, sheets[si].columns.len())
+        let c = c0
+        while c < c1 {
+            if r0 < r1 {
+                let src = sheets[si].columns[c].cells[r0].clone()
+                let r = r0 + 1
+                while r < r1 {
+                    sheets[si].columns[c].cells[r] = src.clone()
+                    r += 1
+                }
+                sheets[si].columns[c].cached_profile = .None
+            }
+            c += 1
+        }
+        sheets[si].rev += 1
+        return OpResult { label: "Fill down", code: "# filled down in ${sname}", select: .None, notice: .None }
+    }
+
+    if op_name == "sort" {
+        let cols_arr = json_get_arr(params, "cols")
+        let ci: u64 = 0
+        let desc = json_get_bool(params, "desc", false) || !json_get_bool(params, "asc", true)
+        if !cols_arr.is_empty() {
+            let first = cols_arr[0]
+            if sheets[si].col_index_from_json(first) is .Some(idx) {
+                ci = idx
+            } else if json_obj_get(first, "col") is .Some(cv) {
+                ci = sheets[si].col_index_from_json(cv) ?? 0
+                desc = json_get_bool(first, "desc", desc)
+            }
+        } else {
+            ci = resolve_col(sheets[si], params, "col")?
+        }
+        let cname = sheets[si].columns[ci].name.clone()
+        let idxs: Vec<u64> = Vec.with_capacity(sheets[si].nrows)
+        let r: u64 = 0
+        while r < sheets[si].nrows { idxs.push(r); r += 1 }
+        let sort_cells = sheets[si].columns[ci].cells.clone()
+        idxs.sort_by { a, b =>
+            let ord = cell_cmp(sort_cells[a], sort_cells[b])
+            if desc {
+                match ord { .Less => .Greater, .Greater => .Less, .Equal => .Equal }
+            } else {
+                ord
+            }
+        }
+        sheets[si] = sheets[si].subset_rows(idxs.view_of())
+        let asc_py = if desc { "False" } else { "True" }
+        return OpResult {
+            label: "Sort by ${cname}",
+            code: "${sname} = ${sname}.sort_values(${json_escape(cname)}, ascending=${asc_py})",
+            select: .None,
+            notice: .None,
+        }
+    }
+
+    if op_name == "filter" {
+        let ci = resolve_col(sheets[si], params, "col")?
+        let cname = sheets[si].columns[ci].name.clone()
+        let cond = std.text.ascii_lower_str(json_get_str(params, "op", json_get_str(params, "cond", "eq")))
+        let val_s = json_get_str(params, "value", "")
+        let val_cell = parse_cell_str(val_s)
+        let in_vals = json_get_str_list(params, "values")
+        let keep: Vec<u64> = []
+        let r: u64 = 0
+        while r < sheets[si].nrows {
+            let cell = sheets[si].columns[ci].cells[r]
+            let ok = eval_filter_cond(cell, cond, val_s, val_cell, in_vals.view_of())
+            if ok { keep.push(r) }
+            r += 1
+        }
+        let fid = next_filter_id(sheets[si])
+        let lbl = "${cname} ${cond} ${val_s}".trim()
+        sheets[si] = sheets[si].subset_rows(keep.view_of())
+        sheets[si].filters.push(FilterChip { id: fid, label: lbl.clone(), col: .Some(ci) })
+        return OpResult {
+            label: "Filter ${lbl}",
+            code: "${sname} = ${sname}[${sname}[${json_escape(cname)}] ${cond} ${json_escape(val_s)}]",
+            select: .None,
+            notice: .None,
+        }
+    }
+
+    if op_name == "drop_duplicates" {
+        let cols = resolve_cols(sheets[si], params, "cols")
+        let check_all = cols.is_empty()
+        let seen: Set<str> = Set.new()
+        let keep: Vec<u64> = []
+        let r: u64 = 0
+        while r < sheets[si].nrows {
+            let key = std.bytes.Bytes.new()
+            if check_all {
+                for col in sheets[si].columns {
+                    key.push_str(cell_to_text(col.cells[r]))
+                    key.push_byte(31)
+                }
+            } else {
+                for ci in cols {
+                    key.push_str(cell_to_text(sheets[si].columns[ci].cells[r]))
+                    key.push_byte(31)
+                }
+            }
+            let ks = key.to_str() catch { _ => "" }
+            if seen.insert(ks) { keep.push(r) }
+            r += 1
+        }
+        let removed = sheets[si].nrows - keep.len()
+        sheets[si] = sheets[si].subset_rows(keep.view_of())
+        return OpResult {
+            label: "Drop duplicates (${removed})",
+            code: "${sname} = ${sname}.drop_duplicates()",
+            select: .None,
+            notice: .Some("Removed ${removed} duplicate row(s)."),
+        }
+    }
+
+    if op_name == "drop_missing" {
+        let cols = resolve_cols(sheets[si], params, "cols")
+        let check_all = cols.is_empty()
+        let keep: Vec<u64> = []
+        let r: u64 = 0
+        while r < sheets[si].nrows {
+            let has_na = false
+            if check_all {
+                for col in sheets[si].columns {
+                    if cell_is_null(col.cells[r]) { has_na = true; break }
+                }
+            } else {
+                for ci in cols {
+                    if cell_is_null(sheets[si].columns[ci].cells[r]) { has_na = true; break }
+                }
+            }
+            if !has_na { keep.push(r) }
+            r += 1
+        }
+        let removed = sheets[si].nrows - keep.len()
+        sheets[si] = sheets[si].subset_rows(keep.view_of())
+        return OpResult {
+            label: "Drop missing rows (${removed})",
+            code: "${sname} = ${sname}.dropna()",
+            select: .None,
+            notice: .Some("Removed ${removed} row(s) with missing values."),
+        }
+    }
+
+    if op_name == "fill_missing" {
+        let ci = resolve_col(sheets[si], params, "col")?
+        let cname = sheets[si].columns[ci].name.clone()
+        let how = std.text.ascii_lower_str(json_get_str(params, "how", "value"))
+        let fill_cell: Cell = if how == "mean" {
+            let s: f64 = 0.0
+            let cnt: u64 = 0
+            for c in sheets[si].columns[ci].cells {
+                if cell_to_f64(c) is .Some(v) && is_finite_f64(v) { s += v; cnt += 1 }
+            }
+            if cnt > 0 { .Num(s / cnt.to_f64()) } else { .Null }
+        } else if how == "median" {
+            let nums: Vec<f64> = []
+            for c in sheets[si].columns[ci].cells {
+                if cell_to_f64(c) is .Some(v) && is_finite_f64(v) { nums.push(v) }
+            }
+            if nums.is_empty() {
+                .Null
+            } else {
+                nums.sort_by { a, b => if a < b { .Less } else if a > b { .Greater } else { .Equal } }
+                let m = if nums.len() % 2 == 1 { nums[nums.len() / 2] } else { (nums[nums.len() / 2 - 1] + nums[nums.len() / 2]) / 2.0 }
+                .Num(m)
+            }
+        } else {
+            parse_cell_str(json_get_str(params, "value", "0"))
+        }
+        let filled: u64 = 0
+        let last: Cell = .Null
+        let r: u64 = 0
+        while r < sheets[si].nrows {
+            if how == "ffill" {
+                if cell_is_null(sheets[si].columns[ci].cells[r]) {
+                    if !cell_is_null(last) { sheets[si].columns[ci].cells[r] = last.clone(); filled += 1 }
+                } else {
+                    last = sheets[si].columns[ci].cells[r].clone()
+                }
+            } else if cell_is_null(sheets[si].columns[ci].cells[r]) {
+                sheets[si].columns[ci].cells[r] = fill_cell.clone()
+                filled += 1
+            }
+            r += 1
+        }
+        sheets[si].columns[ci].recompute_kind()
+        sheets[si].columns[ci].cached_profile = .None
+        sheets[si].rev += 1
+        return OpResult {
+            label: "Fill missing in ${cname}",
+            code: "${sname}[${json_escape(cname)}] = ${sname}[${json_escape(cname)}].fillna(${json_escape(how)})",
+            select: .None,
+            notice: .Some("Filled ${filled} missing value(s)."),
+        }
+    }
+
+    if op_name == "text" {
+        let ci = resolve_col(sheets[si], params, "col")?
+        let cname = sheets[si].columns[ci].name.clone()
+        let action = std.text.ascii_lower_str(json_get_str(params, "action", json_get_str(params, "op", "strip")))
+        let r: u64 = 0
+        while r < sheets[si].nrows {
+            let cell = sheets[si].columns[ci].cells[r]
+            if !cell_is_null(cell) {
+                let s = cell_to_text(cell)
+                let out = if action == "upper" { ascii_upper_str(s) }
+                else if action == "lower" { std.text.ascii_lower_str(s) }
+                else if action == "title" { title_case_str(s) }
+                else if action == "strip" || action == "trim" { s.trim() }
+                else { s }
+                sheets[si].columns[ci].cells[r] = .Text(out)
+            }
+            r += 1
+        }
+        sheets[si].columns[ci].recompute_kind()
+        sheets[si].columns[ci].cached_profile = .None
+        sheets[si].rev += 1
+        return OpResult {
+            label: "Text ${action} on ${cname}",
+            code: "${sname}[${json_escape(cname)}] = ${sname}[${json_escape(cname)}].str.${action}()",
+            select: .None,
+            notice: .None,
+        }
+    }
+
+    if op_name == "replace" {
+        let ci = resolve_col(sheets[si], params, "col")?
+        let cname = sheets[si].columns[ci].name.clone()
+        let old = json_get_str(params, "old", json_get_str(params, "find", ""))
+        let nw = json_get_str(params, "new", json_get_str(params, "replace", ""))
+        let r: u64 = 0
+        while r < sheets[si].nrows {
+            let cell = sheets[si].columns[ci].cells[r]
+            if !cell_is_null(cell) {
+                let s = cell_to_text(cell).replace(old, nw)
+                sheets[si].columns[ci].cells[r] = parse_cell_str(s)
+            }
+            r += 1
+        }
+        sheets[si].columns[ci].recompute_kind()
+        sheets[si].columns[ci].cached_profile = .None
+        sheets[si].rev += 1
+        return OpResult {
+            label: "Replace in ${cname}",
+            code: "${sname}[${json_escape(cname)}] = ${sname}[${json_escape(cname)}].astype(str).str.replace(${json_escape(old)}, ${json_escape(nw)}, regex=False)",
+            select: .None,
+            notice: .None,
+        }
+    }
+
+    if op_name == "tidy_names" {
+        let i: u64 = 0
+        while i < sheets[si].columns.len() {
+            let clean = sheet_name_from_path(sheets[si].columns[i].name)
+            sheets[si].columns[i].name = clean
+            i += 1
+        }
+        sheets[si].rev += 1
+        return OpResult { label: "Tidy column names", code: "${sname}.columns = ${sname}.columns.str.strip().str.lower().str.replace(r'[^a-z0-9]+', '_', regex=True)", select: .None, notice: .None }
+    }
+
+    if op_name == "change_type" {
+        let ci = resolve_col(sheets[si], params, "col")?
+        let cname = sheets[si].columns[ci].name.clone()
+        let target = std.text.ascii_lower_str(json_get_str(params, "to", json_get_str(params, "kind", "text")))
+        let r: u64 = 0
+        while r < sheets[si].nrows {
+            let c = sheets[si].columns[ci].cells[r]
+            if !cell_is_null(c) {
+                let converted: Cell = if target == "number" || target == "float" {
+                    match cell_to_f64(c) { .Some(v) => .Num(v), .None => .Null }
+                } else if target == "int" || target == "integer" {
+                    match cell_to_f64(c) { .Some(v) => .Int(v.floor().to_i64()), .None => .Null }
+                } else if target == "bool" || target == "boolean" {
+                    let low = std.text.ascii_lower_str(cell_to_text(c).trim())
+                    .Bool(low == "true" || low == "1" || low == "yes")
+                } else if target == "date" {
+                    .Date(cell_to_text(c))
+                } else {
+                    .Text(cell_to_text(c))
+                }
+                sheets[si].columns[ci].cells[r] = converted
+            }
+            r += 1
+        }
+        sheets[si].columns[ci].recompute_kind()
+        sheets[si].columns[ci].cached_profile = .None
+        sheets[si].rev += 1
+        return OpResult {
+            label: "Change ${cname} to ${target}",
+            code: "${sname}[${json_escape(cname)}] = ${sname}[${json_escape(cname)}].astype(${json_escape(target)})",
+            select: .None,
+            notice: .None,
+        }
+    }
+
+    if op_name == "use_row_as_header" {
+        let row_i = json_get_i64(params, "row", 0)
+        if row_i < 0 || row_i.to_u64() >= sheets[si].nrows { fail op_err("Row index out of range.") }
+        let ri = row_i.to_u64()
+        let keep: Vec<u64> = []
+        let r: u64 = ri + 1
+        while r < sheets[si].nrows { keep.push(r); r += 1 }
+        let ci: u64 = 0
+        while ci < sheets[si].columns.len() {
+            let hdr = cell_to_text(sheets[si].columns[ci].cells[ri]).trim()
+            if !hdr.is_empty() { sheets[si].columns[ci].name = hdr }
+            ci += 1
+        }
+        sheets[si] = sheets[si].subset_rows(keep.view_of())
+        return OpResult { label: "Use row ${ri + 1} as header", code: "${sname}.columns = ${sname}.iloc[${ri}]; ${sname} = ${sname}.iloc[${ri + 1}:].reset_index(drop=True)", select: .None, notice: .None }
+    }
+
+    if op_name == "group" {
+        let by_idx = resolve_col(sheets[si], params, "by")?
+        let val_idx_opt: Option<u64> = match json_obj_get(params, "col") {
+            .Some(v) => sheets[si].col_index_from_json(v),
+            .None => .None,
+        }
+        let agg = std.text.ascii_lower_str(json_get_str(params, "agg", "count"))
+        let by_name = sheets[si].columns[by_idx].name.clone()
+        let order: Vec<str> = []
+        let buckets: Map<str, Vec<f64>> = Map.new()
+        let counts: Map<str, u64> = Map.new()
+        let r: u64 = 0
+        while r < sheets[si].nrows {
+            let k = cell_to_text(sheets[si].columns[by_idx].cells[r])
+            if !counts.contains(k) {
+                order.push(k.clone())
+                counts.insert(k.clone(), 0)
+                buckets.insert(k.clone(), [])
+            }
+            counts.insert(k.clone(), (counts.lookup(k) ?? 0) + 1)
+            if val_idx_opt is .Some(vi) {
+                if cell_to_f64(sheets[si].columns[vi].cells[r]) is .Some(num) && is_finite_f64(num) {
+                    let b = buckets.lookup(k) ?? []
+                    b.push(num)
+                    buckets.insert(k, b)
+                }
+            }
+            r += 1
+        }
+        let key_cells: Vec<Cell> = []
+        let agg_cells: Vec<Cell> = []
+        for k in order {
+            key_cells.push(.Text(k.clone()))
+            let c = counts.lookup(k) ?? 0
+            let vals = buckets.lookup(k) ?? []
+            if agg == "count" || vals.is_empty() {
+                agg_cells.push(.Int(c.to_i64()))
+            } else {
+                let s: f64 = 0.0
+                let mn = vals[0]
+                let mx = vals[0]
+                for v in vals { s += v; if v < mn { mn = v }; if v > mx { mx = v } }
+                let res = if agg == "sum" { s }
+                else if agg == "mean" || agg == "avg" { s / vals.len().to_f64() }
+                else if agg == "min" { mn }
+                else if agg == "max" { mx }
+                else { c.to_f64() }
+                agg_cells.push(.Num(res))
+            }
+        }
+        let out_name = unique_sheet_name(sheets.view_of(), "${sname}_grouped")
+        let agg_col_name = match val_idx_opt {
+            .Some(vi) => "${sheets[si].columns[vi].name}_${agg}",
+            .None => "count",
+        }
+        let out_df = DataFrame {
+            name: out_name.clone(),
+            columns: [
+                Column { name: by_name.clone(), kind: .Text, dtype: "str", formula: .None, was_formula: .None, format: .None, cells: key_cells },
+                Column { name: agg_col_name.clone(), kind: .Number, dtype: "float64", formula: .None, was_formula: .None, format: .None, cells: agg_cells },
+            ],
+            nrows: order.len(),
+            filters: [],
+            view: Json.Obj([]),
+            x_row: .None,
+            source_path: .None,
+            rev: 1,
+        }
+        sheets.push(out_df)
+        return OpResult {
+            label: "Group by ${by_name} (${agg})",
+            code: "${out_name} = ${sname}.groupby(${json_escape(by_name)}).${agg}().reset_index()",
+            select: .Some(out_name),
+            notice: .None,
+        }
+    }
+
+    if op_name == "value_counts" {
+        let ci = resolve_col(sheets[si], params, "col")?
+        let cname = sheets[si].columns[ci].name.clone()
+        let counts: Map<str, u64> = Map.new()
+        for c in sheets[si].columns[ci].cells {
+            if !cell_is_null(c) {
+                let t = cell_to_text(c)
+                counts.insert(t.clone(), (counts.lookup(t) ?? 0) + 1)
+            }
+        }
+        let pairs: Vec<(str, u64)> = []
+        for k in counts.keys_view() { pairs.push((k.clone(), counts.lookup(k) ?? 0)) }
+        pairs.sort_by { a, b => if a.1 > b.1 { .Less } else if a.1 < b.1 { .Greater } else { .Equal } }
+        let kc: Vec<Cell> = []
+        let cc: Vec<Cell> = []
+        for p in pairs { kc.push(.Text(p.0.clone())); cc.push(.Int(p.1.to_i64())) }
+        let out_name = unique_sheet_name(sheets.view_of(), "${cname}_counts")
+        sheets.push(DataFrame {
+            name: out_name.clone(),
+            columns: [
+                Column { name: cname.clone(), kind: .Text, dtype: "str", formula: .None, was_formula: .None, format: .None, cells: kc },
+                Column { name: "count", kind: .Int, dtype: "int64", formula: .None, was_formula: .None, format: .None, cells: cc },
+            ],
+            nrows: pairs.len(),
+            filters: [],
+            view: Json.Obj([]),
+            x_row: .None,
+            source_path: .None,
+            rev: 1,
+        })
+        return OpResult {
+            label: "Value counts of ${cname}",
+            code: "${out_name} = ${sname}[${json_escape(cname)}].value_counts().reset_index()",
+            select: .Some(out_name),
+            notice: .None,
+        }
+    }
+
+    if op_name == "describe" {
+        let stat_names: Vec<str> = ["count", "mean", "std", "min", "max"]
+        let cols_out: Vec<Column> = [Column {
+            name: "stat",
+            kind: .Text,
+            dtype: "str",
+            formula: .None,
+            was_formula: .None,
+            format: .None,
+            cells: [.Text("count"), .Text("mean"), .Text("std"), .Text("min"), .Text("max")],
+        }]
+        for col in sheets[si].columns {
+            if col.kind == .Number || col.kind == .Int {
+                let nums: Vec<f64> = []
+                for c in col.cells {
+                    if cell_to_f64(c) is .Some(v) && is_finite_f64(v) { nums.push(v) }
+                }
+                if !nums.is_empty() {
+                    let s: f64 = 0.0
+                    let mn = nums[0]
+                    let mx = nums[0]
+                    for v in nums { s += v; if v < mn { mn = v }; if v > mx { mx = v } }
+                    let mean = s / nums.len().to_f64()
+                    let vs: f64 = 0.0
+                    for v in nums { let d = v - mean; vs += d * d }
+                    let sd = if nums.len() > 1 { (vs / (nums.len() - 1).to_f64()).sqrt() } else { 0.0 }
+                    cols_out.push(Column {
+                        name: col.name.clone(),
+                        kind: .Number,
+                        dtype: "float64",
+                        formula: .None,
+                        was_formula: .None,
+                        format: .None,
+                        cells: [.Num(nums.len().to_f64()), .Num(mean), .Num(sd), .Num(mn), .Num(mx)],
+                    })
+                }
+            }
+        }
+        let out_name = unique_sheet_name(sheets.view_of(), "${sname}_describe")
+        sheets.push(DataFrame {
+            name: out_name.clone(),
+            columns: cols_out,
+            nrows: stat_names.len(),
+            filters: [],
+            view: Json.Obj([]),
+            x_row: .None,
+            source_path: .None,
+            rev: 1,
+        })
+        return OpResult {
+            label: "Describe ${sname}",
+            code: "${out_name} = ${sname}.describe().reset_index()",
+            select: .Some(out_name),
+            notice: .None,
+        }
+    }
+
+    if op_name == "transpose" {
+        let old_df = sheets[si].clone()
+        let out_cols: Vec<Column> = []
+        let row_labels: Vec<Cell> = []
+        for col in old_df.columns { row_labels.push(.Text(col.name.clone())) }
+        out_cols.push(Column { name: "column", kind: .Text, dtype: "str", formula: .None, was_formula: .None, format: .None, cells: row_labels })
+        let max_r = std.num.min(old_df.nrows, 200)
+        let r: u64 = 0
+        while r < max_r {
+            let col_cells: Vec<Cell> = []
+            for col in old_df.columns { col_cells.push(col.cells[r].clone()) }
+            out_cols.push(Column { name: "row_${r}", kind: .Text, dtype: "str", formula: .None, was_formula: .None, format: .None, cells: col_cells })
+            r += 1
+        }
+        sheets[si] = DataFrame {
+            name: old_df.name,
+            columns: out_cols,
+            nrows: old_df.columns.len(),
+            filters: [],
+            view: Json.Obj([]),
+            x_row: .None,
+            source_path: .None,
+            rev: old_df.rev + 1,
+        }
+        return OpResult { label: "Transpose ${sname}", code: "${sname} = ${sname}.T.reset_index()", select: .None, notice: .None }
+    }
+
+    if op_name == "reduce_memory" || op_name == "reset_index" {
+        sheets[si].rev += 1
+        return OpResult { label: op_name.clone(), code: "${sname} = ${sname}.reset_index(drop=True)", select: .None, notice: .None }
+    }
+
+    if op_name == "split_column" {
+        let ci = resolve_col(sheets[si], params, "col")?
+        let cname = sheets[si].columns[ci].name.clone()
+        let sep = json_get_str(params, "sep", ",")
+        let left_cells: Vec<Cell> = []
+        let right_cells: Vec<Cell> = []
+        for c in sheets[si].columns[ci].cells {
+            if cell_is_null(c) {
+                left_cells.push(.Null)
+                right_cells.push(.Null)
+            } else {
+                let s = cell_to_text(c)
+                let f = s.find(sep) catch { _ => std.u64.MAX }
+                if f < s.len() {
+                    left_cells.push(.Text(s[0..f].trim()))
+                    right_cells.push(.Text(s[f + sep.len()..s.len()].trim()))
+                } else {
+                    left_cells.push(.Text(s))
+                    right_cells.push(.Null)
+                }
+            }
+        }
+        let n1 = sheets[si].unique_col_name("${cname}_1")
+        let n2 = sheets[si].unique_col_name("${cname}_2")
+        sheets[si].columns.push(Column { name: n1.clone(), kind: .Text, dtype: "str", formula: .None, was_formula: .None, format: .None, cells: left_cells })
+        sheets[si].columns.push(Column { name: n2.clone(), kind: .Text, dtype: "str", formula: .None, was_formula: .None, format: .None, cells: right_cells })
+        sheets[si].rev += 1
+        return OpResult {
+            label: "Split ${cname}",
+            code: "${sname}[[${json_escape(n1)}, ${json_escape(n2)}]] = ${sname}[${json_escape(cname)}].str.split(${json_escape(sep)}, n=1, expand=True)",
+            select: .None,
+            notice: .None,
+        }
+    }
+
+    if op_name == "merge_values" {
+        let ci = resolve_col(sheets[si], params, "col")?
+        let cname = sheets[si].columns[ci].name.clone()
+        let target = json_get_str(params, "to", json_get_str(params, "target", ""))
+        let from_vals = json_get_str_list(params, "values")
+        let r: u64 = 0
+        while r < sheets[si].nrows {
+            let t = cell_to_text(sheets[si].columns[ci].cells[r])
+            for fv in from_vals {
+                if t == fv {
+                    sheets[si].columns[ci].cells[r] = .Text(target.clone())
+                    break
+                }
+            }
+            r += 1
+        }
+        sheets[si].columns[ci].cached_profile = .None
+        sheets[si].rev += 1
+        return OpResult { label: "Merge values in ${cname}", code: "${sname}[${json_escape(cname)}] = ${sname}[${json_escape(cname)}].replace(..., ${json_escape(target)})", select: .None, notice: .None }
+    }
+
+    fail op_err("Operation '${op_name}' is not yet implemented in the Blood experiment.")
+}
+
+pub fn append_blank_row(mut df: DataFrame) {
+    let ci: u64 = 0
+    while ci < df.columns.len() {
+        df.columns[ci].cells.push(.Null)
+        df.columns[ci].cached_profile = .None
+        ci += 1
+    }
+    df.nrows += 1
+}
+
+pub fn json_to_cell(j: Json) -> Cell {
+    match j {
+        .Null => .Null,
+        .Bool(b) => .Bool(b),
+        .Int(n) => .Int(n),
+        .Num(f) => .Num(f),
+        .Str(s) => parse_cell_str(s),
+        other => .Text(json_encode(other)),
+    }
+}
+
+priv fn eval_filter_cond(cell: Cell, cond: str, val_s: str, val_cell: Cell, in_vals: [str]) -> bool {
+    if cond == "is_null" || cond == "blank" || cond == "missing" { return cell_is_null(cell) }
+    if cond == "not_null" || cond == "not_blank" { return !cell_is_null(cell) }
+    if cond == "in" {
+        let t = cell_to_text(cell)
+        for v in in_vals { if t == v { return true } }
+        return false
+    }
+    if cond == "not_in" {
+        let t = cell_to_text(cell)
+        for v in in_vals { if t == v { return false } }
+        return true
+    }
+    if cond == "contains" {
+        return std.text.ascii_lower_str(cell_to_text(cell)).contains(std.text.ascii_lower_str(val_s))
+    }
+    if cond == "not_contains" {
+        return !std.text.ascii_lower_str(cell_to_text(cell)).contains(std.text.ascii_lower_str(val_s))
+    }
+    if cond == "startswith" {
+        return std.text.ascii_lower_str(cell_to_text(cell)).starts_with(std.text.ascii_lower_str(val_s))
+    }
+    if cond == "endswith" {
+        return std.text.ascii_lower_str(cell_to_text(cell)).ends_with(std.text.ascii_lower_str(val_s))
+    }
+    if cond == "eq" || cond == "==" || cond == "=" { return cell_eq(cell, val_cell) }
+    if cond == "ne" || cond == "!=" { return !cell_eq(cell, val_cell) }
+    if cond == "gt" || cond == ">" { return cell_cmp(cell, val_cell) == .Greater }
+    if cond == "gte" || cond == ">=" { let o = cell_cmp(cell, val_cell); return o == .Greater || o == .Equal }
+    if cond == "lt" || cond == "<" { return cell_cmp(cell, val_cell) == .Less }
+    if cond == "lte" || cond == "<=" { let o = cell_cmp(cell, val_cell); return o == .Less || o == .Equal }
+    cell_eq(cell, val_cell)
+}

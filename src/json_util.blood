@@ -1,0 +1,467 @@
+namespace bamboosheet
+
+/// Dynamic JSON value tree backed by `std.json.Cursor` for request parsing
+/// and strict JSON emission (no NaN / Infinity).
+pub enum Json {
+    Null,
+    Bool(bool),
+    Int(i64),
+    Num(f64),
+    Str(str),
+    Arr(Vec<Json>),
+    Obj(Vec<(str, Json)>),
+}
+
+pub fn json_obj_empty() -> Json {
+    Json.Obj([])
+}
+
+pub fn json_obj_get(j: Json, key: str) -> Option<Json> {
+    match j {
+        Json.Obj(entries) => {
+            for e in entries {
+                if e.0 == key {
+                    return .Some(e.1.clone())
+                }
+            }
+            .None
+        }
+        _ => .None,
+    }
+}
+
+pub fn json_obj_set(mut j: Json, key: str, move val: Json) {
+    let old = std.mem.replace(mut j, Json.Null)
+    match move old {
+        Json.Obj(entries) => {
+            let i: u64 = 0
+            while i < entries.len() {
+                if entries[i].0 == key {
+                    entries[i] = (key.clone(), val)
+                    j = Json.Obj(entries)
+                    return
+                }
+                i += 1
+            }
+            entries.push((key.clone(), val))
+            j = Json.Obj(entries)
+        }
+        _ => {
+            let entries: Vec<(str, Json)> = [(key.clone(), val)]
+            j = Json.Obj(entries)
+        }
+    }
+}
+
+pub fn json_as_str(j: Json) -> Option<str> {
+    match j {
+        Json.Str(s) => .Some(s.clone()),
+        _ => .None,
+    }
+}
+
+pub fn json_as_bool(j: Json) -> Option<bool> {
+    match j {
+        Json.Bool(b) => .Some(b),
+        _ => .None,
+    }
+}
+
+pub fn json_as_i64(j: Json) -> Option<i64> {
+    match j {
+        Json.Int(n) => .Some(n),
+        Json.Num(f) => {
+            if is_finite_f64(f) && f == f.floor() && f >= -9007199254740992.0 && f <= 9007199254740992.0 {
+                .Some(f.to_i64())
+            } else {
+                .None
+            }
+        }
+        _ => .None,
+    }
+}
+
+pub fn json_as_f64(j: Json) -> Option<f64> {
+    match j {
+        Json.Int(n) => .Some(n.to_f64()),
+        Json.Num(f) => .Some(f),
+        _ => .None,
+    }
+}
+
+pub fn json_as_arr(j: Json) -> Option<Vec<Json>> {
+    match j {
+        Json.Arr(xs) => .Some(xs.clone()),
+        _ => .None,
+    }
+}
+
+pub fn json_as_obj(j: Json) -> Option<Vec<(str, Json)>> {
+    match j {
+        Json.Obj(xs) => .Some(xs.clone()),
+        _ => .None,
+    }
+}
+
+pub fn json_is_null(j: Json) -> bool {
+    match j {
+        Json.Null => true,
+        _ => false,
+    }
+}
+
+pub fn json_get_str(j: Json, key: str, fallback: str) -> str {
+    match json_obj_get(j, key) {
+        .Some(v) => json_as_str(v) ?? fallback.clone(),
+        .None => fallback.clone(),
+    }
+}
+
+pub fn json_get_opt_str(j: Json, key: str) -> Option<str> {
+    match json_obj_get(j, key) {
+        .Some(v) => json_as_str(v),
+        .None => .None,
+    }
+}
+
+pub fn json_get_i64(j: Json, key: str, fallback: i64) -> i64 {
+    match json_obj_get(j, key) {
+        .Some(v) => json_as_i64(v) ?? fallback,
+        .None => fallback,
+    }
+}
+
+pub fn json_get_opt_i64(j: Json, key: str) -> Option<i64> {
+    match json_obj_get(j, key) {
+        .Some(v) => json_as_i64(v),
+        .None => .None,
+    }
+}
+
+pub fn json_get_f64(j: Json, key: str, fallback: f64) -> f64 {
+    match json_obj_get(j, key) {
+        .Some(v) => json_as_f64(v) ?? fallback,
+        .None => fallback,
+    }
+}
+
+pub fn json_get_bool(j: Json, key: str, fallback: bool) -> bool {
+    match json_obj_get(j, key) {
+        .Some(v) => json_as_bool(v) ?? fallback,
+        .None => fallback,
+    }
+}
+
+pub fn json_get_opt_bool(j: Json, key: str) -> Option<bool> {
+    match json_obj_get(j, key) {
+        .Some(v) => json_as_bool(v),
+        .None => .None,
+    }
+}
+
+pub fn json_get_obj(j: Json, key: str) -> Json {
+    match json_obj_get(j, key) {
+        .Some(Json.Obj(xs)) => Json.Obj(xs),
+        _ => Json.Obj([]),
+    }
+}
+
+pub fn json_get_arr(j: Json, key: str) -> Vec<Json> {
+    match json_obj_get(j, key) {
+        .Some(Json.Arr(xs)) => xs,
+        _ => [],
+    }
+}
+
+pub fn json_get_str_list(j: Json, key: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for item in json_get_arr(j, key) {
+        if json_as_str(item) is .Some(s) {
+            out.push(s)
+        }
+    }
+    out
+}
+
+pub fn json_get_i64_list(j: Json, key: str) -> Vec<i64> {
+    let out: Vec<i64> = []
+    for item in json_get_arr(j, key) {
+        if json_as_i64(item) is .Some(n) {
+            out.push(n)
+        }
+    }
+    out
+}
+
+pub fn is_nan_f64(x: f64) -> bool {
+    x != x
+}
+
+pub fn is_finite_f64(x: f64) -> bool {
+    x == x && x != 1.0 / 0.0 && x != -1.0 / 0.0
+}
+
+pub fn format_f64(x: f64) -> str {
+    if is_nan_f64(x) {
+        return "null"
+    }
+    if x == 1.0 / 0.0 {
+        return "\"inf\""
+    }
+    if x == -1.0 / 0.0 {
+        return "\"-inf\""
+    }
+    if x == 0.0 {
+        return "0"
+    }
+    let s = std.text.show(x)
+    // Ensure plain decimal formatting looks clean (strip trailing .0 only when integer? Keep float as-is for precision)
+    s
+}
+
+pub fn format_f64_plain(x: f64) -> str {
+    if is_nan_f64(x) {
+        return ""
+    }
+    if x == 1.0 / 0.0 {
+        return "inf"
+    }
+    if x == -1.0 / 0.0 {
+        return "-inf"
+    }
+    if x == 0.0 {
+        return "0"
+    }
+    std.text.show(x)
+}
+
+pub fn parse_json_bytes(raw: [u8]) -> Json fails { std.json.Bad } {
+    if raw.len == 0 {
+        return Json.Obj([])
+    }
+    let cur = std.json.Cursor.new(raw)
+    parse_cursor(cur)?
+}
+
+pub fn parse_json(text: str) -> Json fails { std.json.Bad } {
+    let trimmed = text.trim()
+    if trimmed.is_empty() {
+        return Json.Obj([])
+    }
+    let bs = std.bytes.of_str(trimmed)
+    parse_json_bytes(bs.view_of())?
+}
+
+priv fn parse_cursor(c: std.json.Cursor) -> Json fails { std.json.Bad } {
+    let k = c.kind()?
+    match k {
+        .Null => Json.Null,
+        .Bool => Json.Bool(c.as_bool()?),
+        .Str => Json.Str(c.as_str()?),
+        .Number => {
+            let raw_bytes = c.raw()?
+            let raw_s = std.text.from_utf8_slice(raw_bytes) catch { _ => "0" }
+            if !raw_s.contains(".") && !raw_s.contains("e") && !raw_s.contains("E") {
+                let iv = std.num.parse_i64(raw_s) catch { _ => {
+                    return Json.Num(c.as_f64()?)
+                } }
+                Json.Int(iv)
+            } else {
+                Json.Num(c.as_f64()?)
+            }
+        }
+        .Array => {
+            let out: Vec<Json> = []
+            let it = c
+            loop {
+                match it.next_elem()? {
+                    .Some(elem) => {
+                        out.push(parse_cursor(elem)?)
+                        continue
+                    }
+                    .None => break,
+                }
+            }
+            Json.Arr(out)
+        }
+        .Object => {
+            let out: Vec<(str, Json)> = []
+            let it = c
+            loop {
+                match it.next_field()? {
+                    .Some(f) => {
+                        let key = std.text.from_utf8_slice(f.key_raw) catch { _ => "" }
+                        out.push((key, parse_cursor(f.value)?))
+                        continue
+                    }
+                    .None => break,
+                }
+            }
+            Json.Obj(out)
+        }
+    }
+}
+
+pub fn json_push_f64(mut out: std.bytes.Bytes, x: f64) {
+    if is_nan_f64(x) {
+        out.push_str("null")
+    } else if x == 1.0 / 0.0 {
+        out.push_str("\"inf\"")
+    } else if x == -1.0 / 0.0 {
+        out.push_str("\"-inf\"")
+    } else if x == 0.0 {
+        out.push_byte('0')
+    } else {
+        out.push_str(std.text.show(x))
+    }
+}
+
+pub fn json_push_str(mut out: std.bytes.Bytes, s: str) {
+    out.push_byte('"')
+    let bytes: [u8] = s
+    let n = bytes.len
+    let start: u64 = 0
+    let i: u64 = 0
+    while i < n {
+        let b = bytes[i]
+        if b >= 32 && b != '"' && b != '\\' {
+            i += 1
+            continue
+        }
+        if i > start {
+            out.push_bytes(bytes[start..i])
+        }
+        if b == '"' {
+            out.push_str("\\\"")
+        } else if b == '\\' {
+            out.push_str("\\\\")
+        } else if b == '\n' {
+            out.push_str("\\n")
+        } else if b == '\r' {
+            out.push_str("\\r")
+        } else if b == '\t' {
+            out.push_str("\\t")
+        } else if b == 8 {
+            out.push_str("\\b")
+        } else if b == 12 {
+            out.push_str("\\f")
+        } else {
+            out.push_str("\\u00")
+            out.push_byte(std.enc.hex_digit_lower((b.to_u64() >> 4) & 0xf))
+            out.push_byte(std.enc.hex_digit_lower(b.to_u64() & 0xf))
+        }
+        i += 1
+        start = i
+    }
+    if n > start {
+        out.push_bytes(bytes[start..n])
+    }
+    out.push_byte('"')
+}
+
+pub fn json_escape(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    json_push_str(mut out, s)
+    out.to_str() catch { _ => "\"\"" }
+}
+
+pub fn json_encode_into(j: Json, mut out: std.bytes.Bytes) {
+    match j {
+        Json.Null => out.push_str("null"),
+        Json.Bool(b) => out.push_str(if b { "true" } else { "false" }),
+        Json.Int(n) => out.push_i64(n),
+        Json.Num(f) => json_push_f64(mut out, f),
+        Json.Str(s) => json_push_str(mut out, s),
+        Json.Arr(xs) => {
+            out.push_byte('[')
+            let i: u64 = 0
+            while i < xs.len() {
+                if i > 0 {
+                    out.push_byte(',')
+                }
+                json_encode_into(xs[i], mut out)
+                i += 1
+            }
+            out.push_byte(']')
+        }
+        Json.Obj(entries) => {
+            out.push_byte('{')
+            let i: u64 = 0
+            while i < entries.len() {
+                if i > 0 {
+                    out.push_byte(',')
+                }
+                json_push_str(mut out, entries[i].0)
+                out.push_byte(':')
+                json_encode_into(entries[i].1, mut out)
+                i += 1
+            }
+            out.push_byte('}')
+        }
+    }
+}
+
+pub fn json_encode(j: Json) -> str {
+    let out = std.bytes.Bytes.new()
+    json_encode_into(j, mut out)
+    out.to_str() catch { _ => "null" }
+}
+
+/// Helper to build a JSON object literal ergonomically.
+pub struct JsonBuilder {
+    entries: Vec<(str, Json)>,
+}
+
+pub fn jb() -> JsonBuilder {
+    JsonBuilder { entries: [] }
+}
+
+pub fn JsonBuilder.null(mut b: JsonBuilder, key: str) {
+    b.entries.push((key.clone(), Json.Null))
+}
+
+pub fn JsonBuilder.bool(mut b: JsonBuilder, key: str, v: bool) {
+    b.entries.push((key.clone(), Json.Bool(v)))
+}
+
+pub fn JsonBuilder.int(mut b: JsonBuilder, key: str, v: i64) {
+    b.entries.push((key.clone(), Json.Int(v)))
+}
+
+pub fn JsonBuilder.u64(mut b: JsonBuilder, key: str, v: u64) {
+    if v <= 9007199254740992 {
+        b.entries.push((key.clone(), Json.Int(v.to_i64())))
+    } else {
+        b.entries.push((key.clone(), Json.Str(std.text.show(v))))
+    }
+}
+
+pub fn JsonBuilder.num(mut b: JsonBuilder, key: str, v: f64) {
+    b.entries.push((key.clone(), Json.Num(v)))
+}
+
+pub fn JsonBuilder.str(mut b: JsonBuilder, key: str, v: str) {
+    b.entries.push((key.clone(), Json.Str(v.clone())))
+}
+
+pub fn JsonBuilder.opt_str(mut b: JsonBuilder, key: str, v: Option<str>) {
+    match v {
+        .Some(s) => b.entries.push((key.clone(), Json.Str(s.clone()))),
+        .None => b.entries.push((key.clone(), Json.Null)),
+    }
+}
+
+pub fn JsonBuilder.opt_i64(mut b: JsonBuilder, key: str, v: Option<i64>) {
+    match v {
+        .Some(n) => b.entries.push((key.clone(), Json.Int(n))),
+        .None => b.entries.push((key.clone(), Json.Null)),
+    }
+}
+
+pub fn JsonBuilder.val(mut b: JsonBuilder, key: str, move v: Json) {
+    b.entries.push((key.clone(), v))
+}
+
+pub fn JsonBuilder.build(move b: JsonBuilder) -> Json {
+    Json.Obj(b.entries)
+}

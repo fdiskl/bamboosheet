@@ -1,0 +1,346 @@
+namespace bamboosheet
+
+/// Detect delimiter from the first few lines of a CSV/TSV file.
+pub fn detect_delimiter(data: [u8]) -> u8 {
+    let limit = std.num.min(data.len, 8192)
+    let c_comma: u64 = 0
+    let c_semi: u64 = 0
+    let c_tab: u64 = 0
+    let c_pipe: u64 = 0
+    let in_q = false
+    let i: u64 = 0
+    let lines: u64 = 0
+    while i < limit && lines < 10 {
+        let b = data[i]
+        if b == '"' {
+            in_q = !in_q
+        } else if !in_q {
+            if b == ',' { c_comma += 1 }
+            else if b == ';' { c_semi += 1 }
+            else if b == '\t' { c_tab += 1 }
+            else if b == '|' { c_pipe += 1 }
+            else if b == '\n' { lines += 1 }
+        }
+        i += 1
+    }
+    let best_d: u8 = ','
+    let best_c = c_comma
+    if c_tab > best_c { best_d = '\t'; best_c = c_tab }
+    if c_semi > best_c { best_d = ';'; best_c = c_semi }
+    if c_pipe > best_c { best_d = '|'; best_c = c_pipe }
+    best_d
+}
+
+/// Convert a file path stem into a clean Python/sheet identifier.
+pub fn sheet_name_from_path(path: str) -> str {
+    let base = path
+    // Strip directory
+    let i: u64 = path.len()
+    while i > 0 {
+        i -= 1
+        let ch = path.byte(i)
+        if ch == '/' || ch == '\\' {
+            base = path[i + 1..path.len()]
+            break
+        }
+    }
+    // Strip extension
+    let dot: Option<u64> = .None
+    let j: u64 = base.len()
+    while j > 0 {
+        j -= 1
+        if base.byte(j) == '.' {
+            dot = .Some(j)
+            break
+        }
+    }
+    let stem = match dot {
+        .Some(d) => if d > 0 { base[0..d] } else { base },
+        .None => base,
+    }
+    let out = std.bytes.Bytes.new()
+    let k: u64 = 0
+    while k < stem.len() {
+        let b = stem.byte(k)
+        if (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_' {
+            out.push_byte(b)
+        } else {
+            out.push_byte('_')
+        }
+        k += 1
+    }
+    let s = out.to_str() catch { _ => "sheet" }
+    let trimmed = s.trim()
+    if trimmed.is_empty() { return "sheet" }
+    let first = trimmed.byte(0)
+    if first >= '0' && first <= '9' {
+        return "t_${trimmed}"
+    }
+    std.text.ascii_lower_str(trimmed)
+}
+
+/// Decode a CSV/TSV byte buffer into a DataFrame using the `csv` package.
+pub fn parse_csv_bytes(data: [u8], name: str, delim_opt: Option<u8>, has_header: bool, max_rows: Option<u64>) -> DataFrame fails { OpError } {
+    let bom = csv.bom_len(data)
+    let body = data[bom..data.len]
+    let delim = delim_opt ?? detect_delimiter(body)
+    let opts = csv.Options.rfc4180()
+    opts.delimiter = delim
+    let cur = csv.Cursor.new(0, 1)
+    let rec = csv.OwnedRecord.new()
+
+    let headers: Vec<str> = []
+    let col_data: Vec<Vec<str>> = []
+    let nrows: u64 = 0
+    let first = true
+
+    loop {
+        let step = cur.next_record(body, opts, mut rec) catch { e => {
+            fail op_err("Could not read CSV: ${std.text.show(e)}")
+        } }
+        match step {
+            .None => break,
+            .Some(_) => {
+                let nfields = rec.len()
+                if first && has_header {
+                    first = false
+                    let i: u64 = 0
+                    while i < nfields {
+                        let raw_h = std.text.from_utf8_slice(rec.field(i)) catch { _ => "" }
+                        let h = raw_h.trim()
+                        if h.is_empty() { h = "column_${i + 1}" }
+                        // deduplicate header
+                        let cand = h.clone()
+                        let dup: u64 = 2
+                        loop {
+                            let exists = false
+                            for prev in headers {
+                                if prev == cand { exists = true; break }
+                            }
+                            if !exists { break }
+                            cand = "${h}_${dup}"
+                            dup += 1
+                            continue
+                        }
+                        headers.push(cand)
+                        col_data.push([])
+                        i += 1
+                    }
+                    continue
+                }
+                first = false
+                if max_rows is .Some(mr) && nrows >= mr {
+                    break
+                }
+                while col_data.len() < nfields {
+                    let idx = col_data.len() + 1
+                    headers.push("column_${idx}")
+                    col_data.push([])
+                    // Backfill nulls for previous rows
+                    let pr: u64 = 0
+                    while pr < nrows {
+                        col_data[col_data.len() - 1].push("")
+                        pr += 1
+                    }
+                }
+                let ci: u64 = 0
+                while ci < col_data.len() {
+                    if ci < nfields {
+                        let val = std.text.from_utf8_slice(rec.field(ci)) catch { _ => "" }
+                        col_data[ci].push(val)
+                    } else {
+                        col_data[ci].push("")
+                    }
+                    ci += 1
+                }
+                nrows += 1
+                continue
+            }
+        }
+    }
+
+    let columns: Vec<Column> = Vec.with_capacity(headers.len())
+    let i: u64 = 0
+    while i < headers.len() {
+        columns.push(Column.from_strings(headers[i], col_data[i].view_of()))
+        i += 1
+    }
+    DataFrame {
+        name: name.clone(),
+        columns,
+        nrows,
+        filters: [],
+        view: Json.Obj([]),
+        x_row: .None,
+        source_path: .None,
+        rev: 1,
+    }
+}
+
+/// Write a DataFrame to CSV or TSV bytes using `csv.needs_quotes`.
+pub fn encode_csv_bytes(df: DataFrame, delim: u8) -> Vec<u8> {
+    let opts = csv.Options.rfc4180()
+    opts.delimiter = delim
+    let out = std.bytes.Bytes.new()
+    let ci: u64 = 0
+    while ci < df.columns.len() {
+        if ci > 0 { out.push_byte(delim) }
+        push_csv_field(mut out, df.columns[ci].name, opts)
+        ci += 1
+    }
+    out.push_byte('\n')
+    let r: u64 = 0
+    while r < df.nrows {
+        let c: u64 = 0
+        while c < df.columns.len() {
+            if c > 0 { out.push_byte(delim) }
+            push_csv_field(mut out, cell_to_text(df.columns[c].cells[r]), opts)
+            c += 1
+        }
+        out.push_byte('\n')
+        r += 1
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn push_csv_field(mut out: std.bytes.Bytes, s: str, opts: csv.Options) {
+    let bs = std.bytes.of_str(s)
+    if csv.needs_quotes(bs.view_of(), opts) {
+        out.push_byte('"')
+        let i: u64 = 0
+        while i < s.len() {
+            let b = s.byte(i)
+            if b == '"' { out.push_byte('"') }
+            out.push_byte(b)
+            i += 1
+        }
+        out.push_byte('"')
+    } else {
+        out.push_str(s)
+    }
+}
+
+/// Parse a JSON array of objects (or JSON Lines) into a DataFrame.
+pub fn parse_json_table(data: [u8], name: str) -> DataFrame fails { OpError } {
+    let text = std.text.from_utf8_slice(data) catch { _ => {
+        fail op_err("The JSON file is not valid UTF-8.")
+    } }
+    let trimmed = text.trim()
+    let rows_j: Vec<Json> = []
+    if trimmed.starts_with("[") {
+        let j = parse_json(trimmed) catch { _ => { fail op_err("Could not parse JSON array.") } }
+        match j {
+            Json.Arr(xs) => rows_j = xs,
+            _ => fail op_err("Expected a JSON array of objects."),
+        }
+    } else {
+        // Try JSONL
+        for line in trimmed.lines() {
+            let lt = line.trim()
+            if lt.is_empty() { continue }
+            let j = parse_json(lt) catch { _ => { fail op_err("Could not parse JSON line.") } }
+            rows_j.push(j)
+        }
+    }
+    let headers: Vec<str> = []
+    let hmap: Map<str, u64> = Map.new()
+    for row in rows_j {
+        match row {
+            Json.Obj(entries) => {
+                for e in entries {
+                    if !hmap.contains(e.0) {
+                        hmap.insert(e.0.clone(), headers.len())
+                        headers.push(e.0.clone())
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    let cols_cells: Vec<Vec<Cell>> = Vec.with_capacity(headers.len())
+    let hi: u64 = 0
+    while hi < headers.len() {
+        cols_cells.push(Vec.with_capacity(rows_j.len()))
+        hi += 1
+    }
+    for row in rows_j {
+        let ci: u64 = 0
+        while ci < headers.len() {
+            let v = match json_obj_get(row, headers[ci]) {
+                .Some(Json.Null) => Cell.Null,
+                .Some(Json.Bool(b)) => Cell.Bool(b),
+                .Some(Json.Int(n)) => Cell.Int(n),
+                .Some(Json.Num(f)) => Cell.Num(f),
+                .Some(Json.Str(s)) => parse_cell_str(s),
+                .Some(other) => Cell.Text(json_encode(other)),
+                .None => Cell.Null,
+            }
+            cols_cells[ci].push(v)
+            ci += 1
+        }
+    }
+    let columns: Vec<Column> = Vec.with_capacity(headers.len())
+    let k: u64 = 0
+    while k < headers.len() {
+        let kind = infer_column_kind(cols_cells[k].view_of())
+        columns.push(Column {
+            name: headers[k].clone(),
+            kind,
+            dtype: col_kind_dtype(kind),
+            formula: .None,
+            was_formula: .None,
+            format: .None,
+            cells: cols_cells[k].clone(),
+        })
+        k += 1
+    }
+    DataFrame {
+        name: name.clone(),
+        columns,
+        nrows: rows_j.len(),
+        filters: [],
+        view: Json.Obj([]),
+        x_row: .None,
+        source_path: .None,
+        rev: 1,
+    }
+}
+
+/// Encode a DataFrame as a JSON array of objects.
+pub fn encode_json_table(df: DataFrame) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_byte('[')
+    let r: u64 = 0
+    while r < df.nrows {
+        if r > 0 { out.push_byte(',') }
+        out.push_byte('{')
+        let c: u64 = 0
+        while c < df.columns.len() {
+            if c > 0 { out.push_byte(',') }
+            json_push_str(mut out, df.columns[c].name)
+            out.push_byte(':')
+            json_encode_into(cell_to_json(df.columns[c].cells[r], 0), mut out)
+            c += 1
+        }
+        out.push_byte('}')
+        r += 1
+    }
+    out.push_byte(']')
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Detect file format from extension.
+pub fn file_ext_lower(path: str) -> str {
+    let i = path.len()
+    while i > 0 {
+        i -= 1
+        let b = path.byte(i)
+        if b == '.' {
+            return std.text.ascii_lower_str(path[i..path.len()].clone())
+        }
+        if b == '/' || b == '\\' {
+            break
+        }
+    }
+    ""
+}

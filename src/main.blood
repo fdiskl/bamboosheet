@@ -1,0 +1,76 @@
+namespace bamboosheet
+
+/// Entry point: bamboosheet [files...] [--port N] [--no-browser] [--static DIR]
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc } {
+        let args = std.os.args()
+        let port: u16 = 0
+        let static_dir = "bamboosheet/static"
+        let sample_path = "bamboosheet/data/sales.csv"
+        let files: Vec<str> = []
+        let i: u64 = 0
+        while i < args.len() {
+            let a = args[i]
+            if a == "--port" && i + 1 < args.len() {
+                i += 1
+                let parsed = std.num.parse_u64(args[i]) catch { _ => 0 }
+                if parsed <= 65535 { port = parsed.to_u16() }
+            } else if a == "--static" && i + 1 < args.len() {
+                i += 1
+                static_dir = args[i].clone()
+            } else if a == "--sample-path" && i + 1 < args.len() {
+                i += 1
+                sample_path = args[i].clone()
+            } else if a == "--no-browser" {
+                // accepted for CLI parity with Python version
+            } else if a == "--help" || a == "-h" {
+                std.sys.Stdio.eprintln("usage: bamboosheet [files...] [--port N] [--no-browser] [--static DIR]")
+                return 0
+            } else if !a.starts_with("-") {
+                files.push(a.clone())
+            }
+            i += 1
+        }
+
+        let cwd = std.sys.Env.var("PWD") ?? "."
+        let session = Session.new(cwd, static_dir, sample_path)
+        let status: u8 = 0
+        let idx: u64 = 0
+        while idx < files.len() {
+            let _ = session.open_file(files[idx], idx == 0) catch { e => {
+                std.sys.Stdio.eprintln("bamboosheet: ${e.message}")
+                status = 2
+                Json.Null
+            } }
+            idx += 1
+        }
+        if files.is_empty() && (std.sys.Fs.exists(sample_path) ?? false) {
+            let _ = session.load_sample(true) catch { _ => Json.Null }
+        }
+        session.forget_history()
+
+        let token = make_token()
+        let listener = http.listen_on(0x7f000001, port) catch { e => {
+            std.sys.Stdio.eprintln("bamboosheet: cannot listen on port ${port}: ${std.text.show(e)}")
+            return 1
+        } }
+        let bound_port = std.sys.Net.local_port(listener) catch { _ => port }
+        let url = "http://127.0.0.1:${bound_port}/open/${token}"
+        session.url = url.clone()
+        std.sys.Stdio.write_out("BambooSheet (Blood) is running at ${url}  (Ctrl+C to stop)\n") catch { _ => {} }
+
+        let st = AppState.new(move session, bound_port, token)
+        let cfg = http.Config {
+            max_body: MAX_BODY,
+            max_head: 65536,
+            max_headers: 128,
+            idle_ms: 120000,
+            write_ms: 30000,
+        }
+        serve_app(move listener, move st, cfg, 64) catch { e => {
+            std.sys.Stdio.eprintln("bamboosheet: server stopped: ${std.text.show(e)}")
+            return 1
+        } }
+        status
+    }
+}

@@ -1,0 +1,1008 @@
+namespace bamboosheet
+
+/// One recorded step in the document's history.
+pub struct Step {
+    pub id: i64,
+    pub label: str,
+    pub code: str,
+    pub output: str,
+    pub op: str,
+    pub sheet: Option<str>,
+    pub params: Json,
+    pub off: bool,
+    pub source_path: Option<str>,
+}
+
+/// Optional viewport hint sent by the frontend so mutations piggyback the visible
+/// rows + column profiles in the exact same reply (zero follow-up round trips).
+pub struct ViewHint {
+    pub sheet: str,
+    pub start: i64,
+    pub count: i64,
+    pub c0: Option<i64>,
+    pub c1: Option<i64>,
+    pub cols: Vec<i64>,
+}
+
+/// Compact undo/redo record for an in-place `set_cells` edit: O(edited cells) instead of cloning whole sheets.
+pub struct CellEditDelta {
+    pub sheet_idx: u64,
+    pub changes: Vec<(u64, u64, Cell, Cell)>, // (col, row, old_cell, new_cell)
+    pub col_kinds: Vec<(u64, ColKind, str, ColKind, str)>, // (col, old_kind, old_dtype, new_kind, new_dtype)
+    pub step: Step,
+    pub old_cursor: u64,
+    pub new_cursor: u64,
+    pub old_next_step_id: i64,
+    pub new_next_step_id: i64,
+}
+
+pub enum HistoryEntry {
+    Full(Snapshot),
+    CellDelta(CellEditDelta),
+}
+
+pub struct Snapshot {
+    pub sheets: Vec<DataFrame>,
+    pub base_ver: u64,
+    pub named: Map<str, Cell>,
+    pub steps: Vec<Step>,
+    pub cursor: u64,
+    pub charts: Vec<ChartSpec>,
+    pub next_step_id: i64,
+    pub next_chart_id: i64,
+}
+
+/// Complete BambooSheet session state machine.
+pub struct Session {
+    pub sheets: Vec<DataFrame>,
+    pub base_sheets: Vec<DataFrame>,
+    pub base_versions: Vec<Vec<DataFrame>>,
+    pub base_ver: u64,
+    pub named: Map<str, Cell>,
+    pub steps: Vec<Step>,
+    pub cursor: u64,
+    pub charts: Vec<ChartSpec>,
+    pub hist: Vec<HistoryEntry>,
+    pub hist_pos: u64,
+    pub rev: u64,
+    pub next_step_id: i64,
+    pub next_chart_id: i64,
+    pub cwd: str,
+    pub title: str,
+    pub static_dir: str,
+    pub sample_path: str,
+    pub url: str,
+    pub functions_json: Vec<u8>,
+}
+
+pub fn Session.new(cwd: str, static_dir: str, sample_path: str) -> Session {
+    let fn_buf = std.bytes.Bytes.with_capacity(2048)
+    json_encode_into(formula_functions_json(), mut fn_buf)
+    let functions_json = std.bytes.Bytes.into_vec(move fn_buf)
+    let s = Session {
+        sheets: [],
+        base_sheets: [],
+        base_versions: [[]],
+        base_ver: 0,
+        named: Map.new(),
+        steps: [],
+        cursor: 0,
+        charts: [],
+        hist: [],
+        hist_pos: 0,
+        rev: 1,
+        next_step_id: 1,
+        next_chart_id: 1,
+        cwd: cwd.clone(),
+        title: "bamboosheet",
+        static_dir: static_dir.clone(),
+        sample_path: sample_path.clone(),
+        url: "",
+        functions_json,
+    }
+    s.push_history()
+    s
+}
+
+priv fn Session.record_base_version(mut s: Session) {
+    s.base_versions.push(s.base_sheets.clone())
+    s.base_ver = s.base_versions.len() - 1
+}
+
+priv fn Session.snapshot(s: Session) -> Snapshot {
+    Snapshot {
+        sheets: s.sheets.clone(),
+        base_ver: s.base_ver,
+        named: s.named.clone(),
+        steps: s.steps.clone(),
+        cursor: s.cursor,
+        charts: s.charts.clone(),
+        next_step_id: s.next_step_id,
+        next_chart_id: s.next_chart_id,
+    }
+}
+
+priv fn Session.restore(mut s: Session, move snap: Snapshot) {
+    s.sheets = snap.sheets
+    s.base_ver = snap.base_ver
+    if snap.base_ver < s.base_versions.len() {
+        s.base_sheets = s.base_versions[snap.base_ver].clone()
+    }
+    s.named = snap.named
+    s.steps = snap.steps
+    s.cursor = snap.cursor
+    s.charts = snap.charts
+    s.next_step_id = snap.next_step_id
+    s.next_chart_id = snap.next_chart_id
+    s.rev += 1
+}
+
+priv fn Session.trim_history(mut s: Session) {
+    if s.hist.len() > 80 {
+        // Ensure new hist[0] is always a Full snapshot
+        let start_idx: u64 = 1
+        while start_idx < s.hist.len() {
+            match s.hist[start_idx] {
+                .Full(_) => break,
+                .CellDelta(_) => start_idx += 1,
+            }
+        }
+        if start_idx < s.hist.len() && start_idx <= s.hist_pos {
+            let trimmed: Vec<HistoryEntry> = []
+            let i = start_idx
+            while i < s.hist.len() { trimmed.push(s.hist[i].clone()); i += 1 }
+            s.hist = trimmed
+            s.hist_pos = s.hist_pos - start_idx
+        }
+    }
+}
+
+pub fn Session.push_history(mut s: Session) {
+    while s.hist.len() > s.hist_pos + 1 {
+        let _ = s.hist.pop() catch { _ => break }
+    }
+    s.hist.push(.Full(s.snapshot()))
+    s.hist_pos = s.hist.len() - 1
+    s.trim_history()
+}
+
+priv fn Session.push_cell_delta(mut s: Session, move delta: CellEditDelta) {
+    while s.hist.len() > s.hist_pos + 1 {
+        let _ = s.hist.pop() catch { _ => break }
+    }
+    s.hist.push(.CellDelta(move delta))
+    s.hist_pos = s.hist.len() - 1
+    s.trim_history()
+}
+
+pub fn Session.forget_history(mut s: Session) {
+    s.base_versions = [s.base_sheets.clone()]
+    s.base_ver = 0
+    s.hist = [.Full(s.snapshot())]
+    s.hist_pos = 0
+}
+
+priv fn Session.replay(mut s: Session) fails { OpError } {
+    let cur_sheets = s.base_sheets.clone()
+    let cur_named: Map<str, Cell> = Map.new()
+    let limit = std.num.min(s.cursor, s.steps.len())
+    let i: u64 = 0
+    while i < limit {
+        let st = s.steps[i]
+        if !st.off && st.op != "open" && st.op != "code" {
+            let _ = apply_op(st.op, st.sheet, st.params, mut cur_sheets, mut cur_named)?
+        }
+        i += 1
+    }
+    s.sheets = cur_sheets
+    s.named = cur_named
+    s.rev += 1
+}
+
+pub fn Session.find_sheet_idx(s: Session, name: str) -> Option<u64> {
+    let i: u64 = 0
+    while i < s.sheets.len() {
+        if s.sheets[i].name == name { return .Some(i) }
+        i += 1
+    }
+    .None
+}
+
+pub fn Session.require_sheet_idx(s: Session, name: str) -> u64 fails { OpError } {
+    match s.find_sheet_idx(name) {
+        .Some(i) => i,
+        .None => fail op_err("There is no sheet named '${name}'."),
+    }
+}
+
+/// Stream complete state JSON directly into `out`, skipping `columns` for sheets whose
+/// `columns_key` matches `known[name]` and optionally piggybacking `_rows` + `_profiles`
+/// for the active viewport so the frontend needs zero follow-up round-trips.
+pub fn Session.write_state_json(
+    mut s: Session,
+    select: Option<str>,
+    notice: Option<str>,
+    known: Option<Json>,
+    vhint: Option<ViewHint>,
+    mut out: std.bytes.Bytes,
+) {
+    let sel_ok: Option<str> = match select {
+        .Some(nm) => if s.find_sheet_idx(nm) is .Some(_) { .Some(nm.clone()) } else { .None },
+        .None => .None,
+    }
+    out.push_str("{\"rev\":")
+    out.push_u64(s.rev)
+    out.push_str(",\"sheets\":[")
+    let si: u64 = 0
+    while si < s.sheets.len() {
+        if si > 0 { out.push_byte(',') }
+        let ckey = s.sheets[si].columns_key()
+        let include_cols = true
+        if known is .Some(Json.Obj(entries)) && !ckey.is_empty() {
+            let sname = s.sheets[si].name
+            for ent in entries {
+                if ent.0 == sname {
+                    if ent.1 is Json.Str(kv) && kv == ckey {
+                        include_cols = false
+                    }
+                    break
+                }
+            }
+        }
+        s.sheets[si].write_sheet_meta_json_with_key(ckey, include_cols, mut out)
+        si += 1
+    }
+    out.push_str("],\"values\":[")
+    let vi: u64 = 0
+    for name in s.named.keys_view() {
+        if s.named.lookup(name) is .Some(v) {
+            if vi > 0 { out.push_byte(',') }
+            out.push_str("{\"name\":")
+            json_push_str(mut out, name)
+            out.push_str(",\"text\":")
+            json_push_str(mut out, cell_to_text(v))
+            out.push_str(",\"value\":")
+            cell_write_json(v, 0, mut out)
+            out.push_byte('}')
+            vi += 1
+        }
+    }
+    out.push_str("],\"steps\":[")
+    let k: u64 = 0
+    while k < s.steps.len() {
+        if k > 0 { out.push_byte(',') }
+        let st = s.steps[k]
+        out.push_str("{\"id\":")
+        out.push_i64(st.id)
+        out.push_str(",\"label\":")
+        json_push_str(mut out, st.label)
+        out.push_str(",\"code\":")
+        json_push_str(mut out, st.code)
+        out.push_str(",\"output\":")
+        json_push_str(mut out, st.output)
+        out.push_str(",\"op\":")
+        json_push_str(mut out, st.op)
+        out.push_str(",\"sheet\":")
+        match st.sheet {
+            .Some(sh) => json_push_str(mut out, sh),
+            .None => out.push_str("null"),
+        }
+        out.push_str(",\"params\":")
+        json_encode_into(st.params, mut out)
+        out.push_str(",\"off\":")
+        out.push_str(if st.off { "true" } else { "false" })
+        out.push_str(",\"status\":")
+        out.push_str(if st.off { "\"off\"" } else if k < s.cursor { "\"ok\"" } else { "\"pending\"" })
+        out.push_byte('}')
+        k += 1
+    }
+    out.push_str("],\"cursor\":")
+    out.push_u64(s.cursor)
+    out.push_str(",\"at_end\":")
+    out.push_str(if s.cursor == s.steps.len() { "true" } else { "false" })
+    out.push_str(",\"charts\":[")
+    let ci: u64 = 0
+    while ci < s.charts.len() {
+        if ci > 0 { out.push_byte(',') }
+        let c = s.charts[ci]
+        out.push_str("{\"id\":")
+        out.push_i64(c.id)
+        out.push_str(",\"label\":")
+        json_push_str(mut out, c.label)
+        out.push_str(",\"code\":")
+        json_push_str(mut out, c.code)
+        out.push_str(",\"params\":")
+        json_encode_into(c.params, mut out)
+        out.push_str(",\"drawn\":")
+        out.push_str(if c.drawn { "true" } else { "false" })
+        out.push_str(",\"log_hint\":null,\"sample\":null}")
+        ci += 1
+    }
+    out.push_str("],\"saves\":[],\"can_undo\":")
+    out.push_str(if s.hist_pos > 0 { "true" } else { "false" })
+    out.push_str(",\"can_redo\":")
+    out.push_str(if s.hist_pos + 1 < s.hist.len() { "true" } else { "false" })
+    out.push_str(",\"select\":")
+    match sel_ok {
+        .Some(nm) => json_push_str(mut out, nm),
+        .None => out.push_str("null"),
+    }
+    out.push_str(",\"cwd\":")
+    json_push_str(mut out, s.cwd)
+    out.push_str(",\"title\":")
+    json_push_str(mut out, s.title)
+    out.push_str(",\"notice\":")
+    match notice {
+        .Some(nt) => json_push_str(mut out, nt),
+        .None => out.push_str("null"),
+    }
+    out.push_str(",\"unsaved\":")
+    out.push_str(if !s.steps.is_empty() { "true" } else { "false" })
+    out.push_str(",\"has_inputs\":false,\"recoverable\":false")
+
+    // Piggyback active viewport rows & profiles so frontend paints in 1 round-trip
+    if vhint is .Some(vh) {
+        let target_name = match sel_ok {
+            .Some(nm) => nm.clone(),
+            .None => if !vh.sheet.is_empty() { vh.sheet.clone() } else if !s.sheets.is_empty() { s.sheets[0].name.clone() } else { "" },
+        }
+        if !target_name.is_empty() {
+            if s.find_sheet_idx(target_name) is .Some(idx) {
+                let is_same_sheet = target_name == vh.sheet
+                let start = if is_same_sheet { vh.start } else { 0 }
+                let count = if vh.count > 0 { vh.count } else { 200 }
+                let c0: Option<i64> = if is_same_sheet { vh.c0 } else { .None }
+                let c1: Option<i64> = if is_same_sheet { vh.c1 } else { .None }
+                out.push_str(",\"_sheet\":")
+                json_push_str(mut out, target_name)
+                out.push_str(",\"_rows\":")
+                s.sheets[idx].write_rows_json(s.rev, start, count, c0, c1, mut out)
+                let pcols: Vec<i64> = if is_same_sheet && !vh.cols.is_empty() {
+                    vh.cols.clone()
+                } else {
+                    let lim = std.num.min(s.sheets[idx].columns.len(), 24)
+                    let auto_cols: Vec<i64> = Vec.with_capacity(lim)
+                    let j: u64 = 0
+                    while j < lim { auto_cols.push(j.to_i64()); j += 1 }
+                    auto_cols
+                }
+                if !pcols.is_empty() {
+                    out.push_str(",\"_profiles\":")
+                    s.sheets[idx].write_profiles_cached_json(s.rev, pcols.view_of(), mut out)
+                }
+            }
+        }
+    }
+    out.push_byte('}')
+}
+
+/// Write initial page bootstrap payload `{state, functions}` (with first visible rows & cached profiles inline)
+/// for zero-round-trip first paint on `/open/<token>`.
+pub fn Session.write_bootstrap_json(mut s: Session, mut out: std.bytes.Bytes) {
+    let vhint: Option<ViewHint> = if !s.sheets.is_empty() {
+        let ncols = s.sheets[0].columns.len()
+        let lim = std.num.min(ncols, 16)
+        let pcols: Vec<i64> = Vec.with_capacity(lim)
+        let j: u64 = 0
+        while j < lim {
+            // Warm cache once at first boot for small/medium sheets; large sheets compute lazily on demand.
+            if s.sheets[0].nrows <= 20000 && s.sheets[0].columns[j].cached_profile is .None {
+                s.sheets[0].columns[j].cached_profile = .Some(col_profile_body(s.sheets[0].columns[j]))
+            }
+            pcols.push(j.to_i64())
+            j += 1
+        }
+        let c1_opt: Option<i64> = if ncols > 200 { .Some(60) } else { .None }
+        let c0_opt: Option<i64> = if ncols > 200 { .Some(0) } else { .None }
+        .Some(ViewHint { sheet: s.sheets[0].name.clone(), start: 0, count: 60, c0: c0_opt, c1: c1_opt, cols: pcols })
+    } else {
+        .None
+    }
+    out.push_str("{\"state\":")
+    s.write_state_json(.None, .None, .None, vhint, mut out)
+    out.push_str(",\"functions\":")
+    out.push_bytes(s.functions_json.view_of())
+    out.push_byte('}')
+}
+
+pub fn Session.state_json(s: Session, select: Option<str>, notice: Option<str>) -> Json {
+    let sheets_arr: Vec<Json> = []
+    for df in s.sheets {
+        sheets_arr.push(df.sheet_meta_json())
+    }
+    let steps_arr: Vec<Json> = []
+    let k: u64 = 0
+    while k < s.steps.len() {
+        let st = s.steps[k]
+        let sb = jb()
+        sb.int("id", st.id)
+        sb.str("label", st.label)
+        sb.str("code", st.code)
+        sb.str("output", st.output)
+        sb.str("op", st.op)
+        sb.opt_str("sheet", st.sheet)
+        sb.val("params", st.params.clone())
+        sb.bool("off", st.off)
+        sb.str("status", if st.off { "off" } else if k < s.cursor { "ok" } else { "pending" })
+        steps_arr.push(sb.build())
+        k += 1
+    }
+    let charts_arr: Vec<Json> = []
+    for c in s.charts {
+        let cb = jb()
+        cb.int("id", c.id)
+        cb.str("label", c.label)
+        cb.str("code", c.code)
+        cb.val("params", c.params.clone())
+        cb.bool("drawn", c.drawn)
+        cb.null("log_hint")
+        cb.null("sample")
+        charts_arr.push(cb.build())
+    }
+    let vals_arr: Vec<Json> = []
+    for name in s.named.keys_view() {
+        if s.named.lookup(name) is .Some(v) {
+            let vb = jb()
+            vb.str("name", name)
+            vb.str("text", cell_to_text(v))
+            vb.val("value", cell_to_json(v, 0))
+            vals_arr.push(vb.build())
+        }
+    }
+    let sel_ok: Option<str> = match select {
+        .Some(nm) => if s.find_sheet_idx(nm) is .Some(_) { .Some(nm.clone()) } else { .None },
+        .None => .None,
+    }
+    let b = jb()
+    b.u64("rev", s.rev)
+    b.val("sheets", Json.Arr(sheets_arr))
+    b.val("values", Json.Arr(vals_arr))
+    b.val("steps", Json.Arr(steps_arr))
+    b.u64("cursor", s.cursor)
+    b.bool("at_end", s.cursor == s.steps.len())
+    b.val("charts", Json.Arr(charts_arr))
+    b.val("saves", Json.Arr([]))
+    b.bool("can_undo", s.hist_pos > 0)
+    b.bool("can_redo", s.hist_pos + 1 < s.hist.len())
+    b.opt_str("select", sel_ok)
+    b.str("cwd", s.cwd)
+    b.str("title", s.title)
+    b.opt_str("notice", notice)
+    b.bool("unsaved", !s.steps.is_empty())
+    b.bool("has_inputs", false)
+    b.bool("recoverable", false)
+    b.build()
+}
+
+pub fn Session.load_bytes(mut s: Session, filename: str, data: [u8], replace_doc: bool, source_path: Option<str>) -> Json fails { OpError } {
+    let ext = file_ext_lower(filename)
+    let raw_name = sheet_name_from_path(filename)
+    let df = if ext == ".tsv" || ext == ".tab" {
+        parse_csv_bytes(data, raw_name, .Some('\t'), true, .None)?
+    } else if ext == ".json" || ext == ".jsonl" || ext == ".ndjson" {
+        parse_json_table(data, raw_name)?
+    } else if ext == ".xlsx" || ext == ".xlsm" {
+        parse_xlsx_bytes(data, raw_name)?
+    } else {
+        parse_csv_bytes(data, raw_name, .None, true, .None)?
+    }
+    df.source_path = source_path.clone()
+    let base_name = df.name.clone()
+    if replace_doc {
+        s.sheets = []
+        s.base_sheets = []
+        s.steps = []
+        s.cursor = 0
+        s.charts = []
+        s.named = Map.new()
+    }
+    // Unique sheet name
+    let sname = base_name.clone()
+    let dup: u64 = 2
+    loop {
+        if s.find_sheet_idx(sname) is .None { break }
+        sname = "${base_name}_${dup}"
+        dup += 1
+        continue
+    }
+    df.name = sname.clone()
+    let py_code = if ext == ".json" || ext == ".jsonl" {
+        "${sname} = pd.read_json(${json_escape(filename)})"
+    } else if ext == ".xlsx" || ext == ".xlsm" {
+        "${sname} = pd.read_excel(${json_escape(filename)})"
+    } else {
+        "${sname} = pd.read_csv(${json_escape(filename)})"
+    }
+    s.base_sheets.push(df.clone())
+    s.record_base_version()
+    s.sheets.push(df)
+    let pb = jb()
+    pb.str("path", source_path ?? filename.clone())
+    let sid = s.next_step_id
+    s.next_step_id += 1
+    s.steps.push(Step {
+        id: sid,
+        label: "Load ${filename}",
+        code: py_code,
+        output: "",
+        op: "open",
+        sheet: .None,
+        params: pb.build(),
+        off: false,
+        source_path: source_path.clone(),
+    })
+    s.cursor = s.steps.len()
+    s.rev += 1
+    s.push_history()
+    s.state_json(.Some(sname), .None)
+}
+
+pub fn Session.open_file(mut s: Session, path: str, replace_doc: bool) -> Json needs { std.sys.Fs } fails { OpError } {
+    let resolved = if path.starts_with("/") { path.clone() } else { std.path.join(s.cwd, path) }
+    let data = std.sys.Fs.read(resolved) catch { e => {
+        fail op_err("Could not read '${resolved}': ${std.text.show(e)}")
+    } }
+    let fname = basename_of(resolved)
+    s.load_bytes(fname, data.view_of(), replace_doc, .Some(resolved))?
+}
+
+pub fn Session.load_sample(mut s: Session, replace_doc: bool) -> Json needs { std.sys.Fs } fails { OpError } {
+    let data = std.sys.Fs.read(s.sample_path) catch { e => {
+        fail op_err("Could not open sample data (${s.sample_path}): ${std.text.show(e)}")
+    } }
+    let sp = s.sample_path.clone()
+    s.load_bytes("sales.csv", data.view_of(), replace_doc, .Some(sp))?
+}
+
+/// Mutate session with `op_name` and return `(select, notice)` without allocating a `Json` state tree.
+pub fn Session.exec_op(mut s: Session, op_name: str, sheet_opt: Option<str>, params: Json) -> (Option<str>, Option<str>) fails { OpError } {
+    // Fast path: in-place O(edited cells) `set_cells` when cursor is at end & within current row bounds.
+    if op_name == "set_cells" && s.cursor == s.steps.len() {
+        let sname = match sheet_opt {
+            .Some(nm) => nm.clone(),
+            .None => if !s.sheets.is_empty() { s.sheets[0].name.clone() } else { fail op_err("Open a sheet first.") },
+        }
+        let si = s.require_sheet_idx(sname)?
+        let row = json_get_i64(params, "row", -1)
+        let col = json_get_i64(params, "col", -1)
+        let values = json_get_arr(params, "values")
+        if !values.is_empty() && row >= 0 && col >= 0 {
+            let r0 = row.to_u64()
+            let c0 = col.to_u64()
+            if r0 + values.len() <= s.sheets[si].nrows && c0 < s.sheets[si].columns.len() {
+                let changes: Vec<(u64, u64, Cell, Cell)> = []
+                let max_c: u64 = c0
+                let need_rekind: Vec<bool> = Vec.filled(s.sheets[si].columns.len(), false)
+                let ri: u64 = 0
+                while ri < values.len() {
+                    let target_r = r0 + ri
+                    match values[ri] {
+                        Json.Arr(row_arr) => {
+                            let ci: u64 = 0
+                            while ci < row_arr.len() {
+                                let tc = c0 + ci
+                                if tc < s.sheets[si].columns.len() {
+                                    let old_c = s.sheets[si].columns[tc].cells[target_r].clone()
+                                    let new_c = json_to_cell(row_arr[ci])
+                                    if target_r < 2000 && cell_kind_bucket(old_c) != cell_kind_bucket(new_c) {
+                                        need_rekind[tc] = true
+                                    }
+                                    s.sheets[si].columns[tc].cells[target_r] = new_c.clone()
+                                    changes.push((tc, target_r, old_c, new_c))
+                                    if tc + 1 > max_c { max_c = tc + 1 }
+                                }
+                                ci += 1
+                            }
+                        }
+                        other => {
+                            let old_c = s.sheets[si].columns[c0].cells[target_r].clone()
+                            let new_c = json_to_cell(other)
+                            if target_r < 2000 && cell_kind_bucket(old_c) != cell_kind_bucket(new_c) {
+                                need_rekind[c0] = true
+                            }
+                            s.sheets[si].columns[c0].cells[target_r] = new_c.clone()
+                            changes.push((c0, target_r, old_c, new_c))
+                            if c0 + 1 > max_c { max_c = c0 + 1 }
+                        }
+                    }
+                    ri += 1
+                }
+                let col_kinds: Vec<(u64, ColKind, str, ColKind, str)> = []
+                let c = c0
+                while c < max_c && c < s.sheets[si].columns.len() {
+                    let ok = s.sheets[si].columns[c].kind
+                    let od = s.sheets[si].columns[c].dtype.clone()
+                    if need_rekind[c] {
+                        s.sheets[si].columns[c].recompute_kind()
+                    }
+                    s.sheets[si].columns[c].cached_profile = .None
+                    col_kinds.push((c, ok, od, s.sheets[si].columns[c].kind, s.sheets[si].columns[c].dtype.clone()))
+                    c += 1
+                }
+                s.sheets[si].rev += 1
+                let old_cursor = s.cursor
+                let old_next_id = s.next_step_id
+                let sid = s.next_step_id
+                s.next_step_id += 1
+                let step = Step {
+                    id: sid,
+                    label: "Edit cells",
+                    code: "# updated cells in ${sname}",
+                    output: "",
+                    op: "set_cells",
+                    sheet: sheet_opt.clone(),
+                    params: params.clone(),
+                    off: false,
+                    source_path: .None,
+                }
+                s.steps.push(step.clone())
+                s.cursor = s.steps.len()
+                s.rev += 1
+                s.push_cell_delta(CellEditDelta {
+                    sheet_idx: si,
+                    changes,
+                    col_kinds,
+                    step,
+                    old_cursor,
+                    new_cursor: s.cursor,
+                    old_next_step_id: old_next_id,
+                    new_next_step_id: s.next_step_id,
+                })
+                return (.None, .None)
+            }
+        }
+    }
+
+    let next_sheets = s.sheets.clone()
+    let next_named = s.named.clone()
+    let res = apply_op(op_name, sheet_opt, params, mut next_sheets, mut next_named)?
+    s.sheets = next_sheets
+    s.named = next_named
+    let sid = s.next_step_id
+    s.next_step_id += 1
+    let step = Step {
+        id: sid,
+        label: res.label,
+        code: res.code,
+        output: "",
+        op: op_name.clone(),
+        sheet: sheet_opt.clone(),
+        params: params.clone(),
+        off: false,
+        source_path: .None,
+    }
+    while s.steps.len() > s.cursor {
+        let _ = s.steps.pop() catch { _ => break }
+    }
+    s.steps.push(step)
+    s.cursor = s.steps.len()
+    s.rev += 1
+    s.push_history()
+    (res.select, res.notice)
+}
+
+pub fn Session.add_op(mut s: Session, op_name: str, sheet_opt: Option<str>, params: Json) -> Json fails { OpError } {
+    let (sel, notice) = s.exec_op(op_name, sheet_opt, params)?
+    s.state_json(sel, notice)
+}
+
+pub fn Session.exec_formula(mut s: Session, sheet_name: str, text: str) -> (Option<str>, Option<str>) fails { OpError } {
+    let t = text.trim()
+    let eq_pos = t.find("=") catch { _ => std.u64.MAX }
+    let target_col = "calc"
+    let expr = t.clone()
+    if eq_pos < t.len() && eq_pos > 0 && !(t.starts_with("=")) {
+        target_col = t[0..eq_pos].trim()
+        expr = t[eq_pos + 1..t.len()].trim()
+    }
+    let pb = jb()
+    pb.str("name", target_col)
+    pb.str("formula", expr)
+    s.exec_op("add_column", .Some(sheet_name.clone()), pb.build())?
+}
+
+pub fn Session.apply_formula(mut s: Session, sheet_name: str, text: str) -> Json fails { OpError } {
+    let (sel, notice) = s.exec_formula(sheet_name, text)?
+    s.state_json(sel, notice)
+}
+
+pub fn Session.exec_undo(mut s: Session) {
+    if s.hist_pos == 0 { return }
+    match s.hist[s.hist_pos] {
+        .CellDelta(d) => {
+            // Reverse the delta in O(edited cells) — zero DataFrame cloning!
+            let si = d.sheet_idx
+            let i = d.changes.len()
+            while i > 0 {
+                i -= 1
+                let ch = d.changes[i]
+                s.sheets[si].columns[ch.0].cells[ch.1] = ch.2.clone()
+            }
+            for ck in d.col_kinds {
+                s.sheets[si].columns[ck.0].kind = ck.1
+                s.sheets[si].columns[ck.0].dtype = ck.2.clone()
+                s.sheets[si].columns[ck.0].cached_profile = .None
+            }
+            s.sheets[si].rev += 1
+            let _ = try s.steps.pop()
+            s.cursor = d.old_cursor
+            s.next_step_id = d.old_next_step_id
+            s.hist_pos -= 1
+            s.rev += 1
+        }
+        .Full(_) => {
+            s.hist_pos -= 1
+            s.restore_to_hist_pos()
+        }
+    }
+}
+
+priv fn Session.restore_to_hist_pos(mut s: Session) {
+    // Find nearest Full snapshot at or before hist_pos, then apply any subsequent CellDeltas
+    let base_idx = s.hist_pos
+    loop {
+        match s.hist[base_idx] {
+            .Full(snap) => {
+                s.restore(snap.clone())
+                break
+            }
+            .CellDelta(_) => {
+                if base_idx == 0 { break }
+                base_idx -= 1
+                continue
+            }
+        }
+    }
+    let idx = base_idx + 1
+    while idx <= s.hist_pos {
+        match s.hist[idx] {
+            .CellDelta(d) => {
+                let si = d.sheet_idx
+                for ch in d.changes {
+                    s.sheets[si].columns[ch.0].cells[ch.1] = ch.3.clone()
+                }
+                for ck in d.col_kinds {
+                    s.sheets[si].columns[ck.0].kind = ck.3
+                    s.sheets[si].columns[ck.0].dtype = ck.4.clone()
+                    s.sheets[si].columns[ck.0].cached_profile = .None
+                }
+                s.sheets[si].rev += 1
+                s.steps.push(d.step.clone())
+                s.cursor = d.new_cursor
+                s.next_step_id = d.new_next_step_id
+            }
+            .Full(snap) => {
+                s.restore(snap.clone())
+            }
+        }
+        idx += 1
+    }
+}
+
+pub fn Session.undo(mut s: Session) -> Json {
+    s.exec_undo()
+    s.state_json(.None, .None)
+}
+
+pub fn Session.exec_redo(mut s: Session) {
+    if s.hist_pos + 1 >= s.hist.len() { return }
+    s.hist_pos += 1
+    match s.hist[s.hist_pos] {
+        .CellDelta(d) => {
+            let si = d.sheet_idx
+            for ch in d.changes {
+                s.sheets[si].columns[ch.0].cells[ch.1] = ch.3.clone()
+            }
+            for ck in d.col_kinds {
+                s.sheets[si].columns[ck.0].kind = ck.3
+                s.sheets[si].columns[ck.0].dtype = ck.4.clone()
+                s.sheets[si].columns[ck.0].cached_profile = .None
+            }
+            s.sheets[si].rev += 1
+            s.steps.push(d.step.clone())
+            s.cursor = d.new_cursor
+            s.next_step_id = d.new_next_step_id
+            s.rev += 1
+        }
+        .Full(snap) => {
+            s.restore(snap.clone())
+        }
+    }
+}
+
+pub fn Session.redo(mut s: Session) -> Json {
+    s.exec_redo()
+    s.state_json(.None, .None)
+}
+
+pub fn Session.goto(mut s: Session, to_i: i64) -> Json fails { OpError } {
+    let target: u64 = if to_i < 0 { 0 } else { std.num.min(to_i.to_u64(), s.steps.len()) }
+    s.cursor = target
+    s.replay()?
+    s.push_history()
+    s.state_json(.None, .None)
+}
+
+pub fn Session.delete_step(mut s: Session, id: i64) -> Json fails { OpError } {
+    let next: Vec<Step> = []
+    let found = false
+    for st in s.steps {
+        if st.id == id { found = true } else { next.push(st.clone()) }
+    }
+    if !found { fail op_err("Step not found.") }
+    s.steps = next
+    if s.cursor > s.steps.len() { s.cursor = s.steps.len() }
+    s.replay()?
+    s.push_history()
+    s.state_json(.None, .None)
+}
+
+pub fn Session.step_off(mut s: Session, id: i64, off: bool) -> Json fails { OpError } {
+    let i: u64 = 0
+    while i < s.steps.len() {
+        if s.steps[i].id == id {
+            s.steps[i].off = off
+            s.replay()?
+            s.push_history()
+            return s.state_json(.None, .None)
+        }
+        i += 1
+    }
+    fail op_err("Step not found.")
+}
+
+pub fn Session.view_set(mut s: Session, sheet_name: str, view: Json) -> Json fails { OpError } {
+    let si = s.require_sheet_idx(sheet_name)?
+    s.sheets[si].view = view.clone()
+    let b = jb()
+    b.str("sheet", sheet_name)
+    b.val("view", view.clone())
+    b.build()
+}
+
+pub fn Session.add_chart(mut s: Session, params: Json) -> Json {
+    let cid = s.next_chart_id
+    s.next_chart_id += 1
+    let kind = json_get_str(params, "kind", "bar")
+    let title = json_get_str(params, "title", "")
+    let lbl = if !title.is_empty() { title } else { "${kind} chart" }
+    let code = chart_code_for_params(params)
+    s.charts.push(ChartSpec { id: cid, label: lbl, params: params.clone(), code, drawn: true })
+    s.rev += 1
+    s.push_history()
+    s.state_json(.None, .None)
+}
+
+pub fn Session.delete_chart(mut s: Session, cid: i64) -> Json {
+    let next: Vec<ChartSpec> = []
+    for c in s.charts {
+        if c.id != cid { next.push(c.clone()) }
+    }
+    s.charts = next
+    s.rev += 1
+    s.push_history()
+    s.state_json(.None, .None)
+}
+
+pub fn Session.render_chart_json(s: Session, params: Json, theme: str) -> Json fails { OpError } {
+    let sname = json_get_str(params, "sheet", if !s.sheets.is_empty() { s.sheets[0].name } else { "" })
+    let si = s.require_sheet_idx(sname)?
+    let svg = render_chart_svg(s.sheets[si], params, theme, 680, 400)
+    let b = jb()
+    b.str("image", chart_data_uri(svg))
+    b.str("svg", svg)
+    b.str("code", chart_code_for_params(params))
+    b.str("mime", "image/svg+xml")
+    b.build()
+}
+
+pub fn Session.export_script(s: Session, fmt: str) -> Json {
+    let out = std.bytes.Bytes.new()
+    if fmt == "blood" {
+        out.push_str("// Generated by BambooSheet (Blood edition)\n")
+        for st in s.steps {
+            if !st.off {
+                out.push_str("// ${st.label}\n")
+            }
+        }
+    } else {
+        out.push_str("import pandas as pd\nimport numpy as np\nimport matplotlib.pyplot as plt\n\n")
+        for st in s.steps {
+            if !st.off {
+                out.push_str("# ${st.label}\n${st.code}\n\n")
+            }
+        }
+        for c in s.charts {
+            out.push_str("# Chart: ${c.label}\n${c.code}\n")
+        }
+    }
+    let code = out.to_str() catch { _ => "" }
+    let b = jb()
+    b.str("code", code)
+    b.str("format", fmt)
+    b.build()
+}
+
+pub fn Session.ls_json(s: Session, path_opt: Option<str>) -> Json needs { std.sys.Fs } fails { OpError } {
+    let dir = match path_opt {
+        .Some(p) => if p.trim().is_empty() { s.cwd.clone() } else { p.clone() },
+        .None => s.cwd.clone(),
+    }
+    let entries = std.sys.Fs.list(dir) catch { e => {
+        fail op_err("Could not list '${dir}': ${std.text.show(e)}")
+    } }
+    let arr: Vec<Json> = []
+    for e in entries {
+        let name = e.name.clone()
+        if name.starts_with(".") { continue }
+        let eb = jb()
+        eb.str("name", name)
+        eb.str("path", std.path.join(dir, name))
+        eb.bool("dir", e.kind == .Dir)
+        eb.u64("size", 0)
+        arr.push(eb.build())
+    }
+    let parent = std.path.parent(dir) catch { _ => dir.clone() }
+    let b = jb()
+    b.str("path", dir)
+    b.str("parent", parent)
+    b.val("entries", Json.Arr(arr))
+    b.build()
+}
+
+pub fn Session.save_data_file(s: Session, sheet_name: str, path: str, overwrite: bool) -> Json needs { std.sys.Fs } fails { OpError } {
+    let si = s.require_sheet_idx(sheet_name)?
+    let target = if path.starts_with("/") { path.clone() } else { std.path.join(s.cwd, path) }
+    if (std.sys.Fs.exists(target) ?? false) && !overwrite {
+        let eb = jb()
+        eb.bool("exists", true)
+        fail conflict_err("File already exists: ${target}", eb.build())
+    }
+    let ext = file_ext_lower(target)
+    let bytes = if ext == ".tsv" || ext == ".tab" {
+        encode_csv_bytes(s.sheets[si], '\t')
+    } else if ext == ".json" {
+        encode_json_table(s.sheets[si])
+    } else if ext == ".xlsx" {
+        let one: Vec<DataFrame> = [s.sheets[si].clone()]
+        encode_xlsx_bytes(one.view_of())?
+    } else {
+        encode_csv_bytes(s.sheets[si], ',')
+    }
+    std.sys.Fs.write(target, bytes) catch { e => {
+        fail op_err("Could not save '${target}': ${std.text.show(e)}")
+    } }
+    let b = jb()
+    b.str("path", target)
+    b.u64("rows", s.sheets[si].nrows)
+    b.build()
+}
+
+pub fn Session.export_xlsx_file(s: Session, path: str, overwrite: bool) -> Json needs { std.sys.Fs } fails { OpError } {
+    let target = if path.starts_with("/") { path.clone() } else { std.path.join(s.cwd, path) }
+    if (std.sys.Fs.exists(target) ?? false) && !overwrite {
+        let eb = jb()
+        eb.bool("exists", true)
+        fail conflict_err("File already exists: ${target}", eb.build())
+    }
+    let bytes = encode_xlsx_bytes(s.sheets.view_of())?
+    std.sys.Fs.write(target, bytes) catch { e => {
+        fail op_err("Could not write Excel file '${target}': ${std.text.show(e)}")
+    } }
+    let b = jb()
+    b.str("path", target)
+    b.u64("sheets", s.sheets.len())
+    b.build()
+}
+
+pub fn basename_of(path: str) -> str {
+    let i = path.len()
+    while i > 0 {
+        i -= 1
+        let c = path.byte(i)
+        if c == '/' || c == '\\' {
+            return path[i + 1..path.len()].clone()
+        }
+    }
+    path.clone()
+}

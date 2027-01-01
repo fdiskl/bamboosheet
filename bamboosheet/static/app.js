@@ -1,7 +1,7 @@
 // Wires the pieces together: toolbar, grid, formula bar, tabs, status bar, code panel.
 import { h, add, clear, icon, fmtInt, fmtStat, debounce, isTyping, download, sortWords, filterText, fmtExact, fmtStatus, modKey, isMac } from './util.js';
 import { call, mutate, onBusy, whenIdle } from './api.js';
-import { ctx, on, applyState, setSheet, sheetInfo, runOp, mutation, uploadFile, refresh } from './ctx.js';
+import { ctx, on, applyState, setSheet, sheetInfo, runOp, mutation, uploadFile, refresh, fillColumns } from './ctx.js';
 import * as toast from './toast.js';
 import { Grid } from './grid.js';
 import { FormulaBar } from './formula.js';
@@ -199,7 +199,8 @@ async function markXRow(r) {
 // Rows that are measurements across many columns: this many number columns make a row worth drawing across.
 const wideSheet = () => !!grid.info && grid.info.columns.filter((c) => c.kind === 'number').length > 20;
 
-const statsLater = debounce(() => updateStats(), 140);
+let bootedInline = false;
+const statsLater = debounce(() => updateStats(), 0);
 let statsSeq = 0;
 
 // Actions that need one block of cells say so instead of doing something surprising.
@@ -280,8 +281,36 @@ async function updateStats() {
     const last = s.rows - 1;
     const ranges = sel.ranges.filter((x) => x.r0 <= last).map((x) => ({ row0: x.r0, row1: Math.min(x.r1, last), col0: x.c0, col1: x.c1 }));
     if (!ranges.length) { clear(el); return; }
-    const r = await call('stats', { sheet: s.name, ranges });
-    if (my !== statsSeq) return;
+    // Fast local path: compute stats directly from loaded grid cells for selections <= 20,000 cells.
+    let r = null;
+    if (ranges.length === 1) {
+      const rg = ranges[0];
+      const totalCells = (rg.row1 - rg.row0 + 1) * (rg.col1 - rg.col0 + 1);
+      if (totalCells <= 20000) {
+        let count = 0, blank = 0, nnum = 0, sum = 0, mn = Infinity, mx = -Infinity, ok = true;
+        for (let cc = rg.col0; cc <= rg.col1 && ok; cc++) {
+          for (let rr = rg.row0; rr <= rg.row1; rr++) {
+            const v = grid.getCell(rr, cc);
+            if (v === undefined) { ok = false; break; }
+            if (v === null) blank++;
+            else {
+              count++;
+              if (typeof v === 'number' && Number.isFinite(v)) {
+                sum += v; if (v < mn) mn = v; if (v > mx) mx = v; nnum++;
+              } else if (typeof v === 'boolean') {
+                const n = v ? 1 : 0;
+                sum += n; if (n < mn) mn = n; if (n > mx) mx = n; nnum++;
+              }
+            }
+          }
+        }
+        if (ok) r = { count, blank, ...(nnum > 0 ? { sum, mean: sum / nnum, min: mn, max: mx } : {}) };
+      }
+    }
+    if (!r) {
+      r = await call('stats', { sheet: s.name, ranges });
+      if (my !== statsSeq) return;
+    }
     const { sum, min, max, mean, count, blank } = r;
     clear(el);
     // A few useful decimals on screen; the exact number is in the tooltip.
@@ -477,9 +506,9 @@ function renderEditorBar(r) {
     } }, icon('refresh', 12), ' Load changes'),
     h('button', { class: 'link', type: 'button', onClick: () => { editorSkipped = r.version; renderEditorBar({ changed: false }); grid.focus(); } }, 'Not now'));
 }
-document.addEventListener('visibilitychange', () => { if (!document.hidden) checkEditor(); });
-window.addEventListener('focus', () => checkEditor());
-checkEditor();  // the page may be loaded again while a script is open
+document.addEventListener('visibilitychange', () => { if (!document.hidden && !bootedInline) checkEditor(); });
+window.addEventListener('focus', () => { if (!bootedInline) checkEditor(); });
+if (!window.__BOOT) checkEditor();  // the page may be loaded again while a script is open
 
 // ---- toolbar ------------------------------------------------------------------------------
 
@@ -621,7 +650,7 @@ on('state', ({ state, sheetChanged, fromMutation }) => {
   closePopover();
   cancelExample();
   if (sheetChanged) { endDiskFind(); findSeq++; findCount.textContent = ''; findCount.classList.remove('none'); }  // a count is about one sheet
-  if (!editorTimer) checkEditor();  // what was just opened may be a script
+  if (!editorTimer && !bootedInline) checkEditor();  // what was just opened may be a script
   if (!hintBar.hidden && hintBar.dataset.sheet !== sheetInfo()?.name) hideHint();
   grid.setSheet(s, state.rev);
   syncRowNums();
@@ -1202,6 +1231,15 @@ async function formulaColumn(f, a) {
 
 (async () => {
   try {
+    if (window.__BOOT && window.__BOOT.state) {
+      bootedInline = true;
+      const boot = window.__BOOT;
+      window.__BOOT = null;
+      ctx.functions = (boot.functions && boot.functions.functions) || [];
+      applyState(fillColumns(boot.state), false);
+      grid.focus();
+      return;
+    }
     const [st, fns] = await Promise.all([call('state'), call('functions').catch(() => ({ functions: [] }))]);
     ctx.functions = fns.functions || [];
     applyState(st, false);

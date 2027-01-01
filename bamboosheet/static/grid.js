@@ -164,11 +164,73 @@ export class Grid {
     }
     if (info) this.clampSel();
     this.layout();
+    this.consumeSeed(info, rev);
     this.rebuildFmt();
     this.clearBody();
     this.render(true);
     this.refreshFacts();
+    this.pendingSeed = null;
     if (!same) this.changed();
+  }
+
+  queueSeed(sheetName, rowsRes, profRes) {
+    this.pendingSeed = { sheetName, rowsRes, profRes };
+  }
+
+  consumeSeed(info, rev) {
+    const seed = this.pendingSeed;
+    if (!seed || !info || seed.sheetName !== info.name) return;
+    this.pendingSeed = null;
+    if (seed.rowsRes && Array.isArray(seed.rowsRes.rows)) {
+      const res = seed.rowsRes;
+      const b = (res.start / BLOCK) | 0;
+      const first = !this.blocks.size;
+      const at = res.c0 ?? 0;
+      const isPartialRows = res.rows.length < BLOCK && res.start + res.rows.length < this.rows;
+      const full = res.c0 === undefined || (at === 0 && (res.rows[0]?.length ?? this.nCols) >= this.nCols);
+      const rr = res.rev ?? rev;
+      let e2 = this.blocks.get(b);
+      if (isPartialRows && e2 && (e2.all || e2.wins.has((at / CW) | 0))) {
+        // Merge narrow delta rows into existing cached block (e.g. 1-cell edit)
+        e2.rev = rr;
+        if (full && e2.all) {
+          for (let i = 0; i < res.rows.length; i++) {
+            const target = res.start + i - e2.start;
+            if (target >= 0 && target < e2.all.length) e2.all[target] = res.rows[i];
+          }
+        } else if (!full) {
+          const w = e2.wins.get((at / CW) | 0);
+          if (w) {
+            for (let i = 0; i < res.rows.length; i++) {
+              const target = res.start + i - e2.start;
+              if (target >= 0 && target < w.rows.length && w.rows[target]) {
+                const row = res.rows[i];
+                for (let c = 0; c < row.length; c++) w.rows[target][at - w.c0 + c] = row[c];
+              }
+            }
+          }
+        }
+        this.releasePaint();
+      } else {
+        const isWholeIdx = res.index ? res.index.every((x) => /^-?\d+$/.test(x)) : true;
+        if (!e2 || e2.rev < rr || e2.start !== res.start) {
+          e2 = { rev: rr, start: res.start, index: res.index || null, whole: isWholeIdx, all: null, wins: new Map() };
+        }
+        if (full) e2.all = res.rows; else e2.wins.set((at / CW) | 0, { c0: at, rows: res.rows });
+        this.blocks.set(b, e2);
+        this.evict(b);
+        this.autosize(res.rows, at, first);
+        this.growWidths(res.rows, at);
+        this.releasePaint();
+      }
+    }
+    if (seed.profRes && Array.isArray(seed.profRes.profiles)) {
+      const pr = seed.profRes;
+      for (const p of pr.profiles) {
+        const label = info.columns[p.col]?.label;
+        if (label !== undefined) this.profiles.set(label, { rev: pr.rev ?? rev, p });
+      }
+    }
   }
 
   // ---- the view of a sheet, kept with the document (highlight rules, frozen columns, widths set by hand) -------
@@ -646,7 +708,7 @@ export class Grid {
   }
   indexLabel(r) {
     const e = this.blocks.get((r / BLOCK) | 0);
-    return e && e.index[r - e.start] !== undefined ? e.index[r - e.start] : String(r);
+    return e && e.index && e.index[r - e.start] !== undefined ? e.index[r - e.start] : String(r);
   }
   // The text of the row header, and the same with the index added once rows have moved: "7 (index 41)".
   rowText(r) { return this.showsPositions() ? String(r + 1) : this.indexLabel(r); }
@@ -805,7 +867,8 @@ export class Grid {
 
   scheduleFetch() {
     if (this.fetchTimer) return;
-    this.fetchTimer = setTimeout(() => { this.fetchTimer = null; this.fetchVisible(); }, 30);
+    this.fetchTimer = true;
+    queueMicrotask(() => { this.fetchTimer = false; this.fetchVisible(); });
   }
 
   fetchVisible() {
@@ -855,7 +918,8 @@ export class Grid {
       const at = res.c0 ?? 0, full = res.c0 === undefined || (at === 0 && res.rows[0]?.length >= this.nCols);
       let e2 = this.blocks.get(b);
       const rr = res.rev ?? rev;
-      if (!e2 || e2.rev < rr || e2.start !== res.start) e2 = { rev: rr, start: res.start, index: res.index, whole: res.index.every((x) => /^-?\d+$/.test(x)), all: null, wins: new Map() };
+      const isWholeIdx = res.index ? res.index.every((x) => /^-?\d+$/.test(x)) : true;
+      if (!e2 || e2.rev < rr || e2.start !== res.start) e2 = { rev: rr, start: res.start, index: res.index || null, whole: isWholeIdx, all: null, wins: new Map() };
       if (full) e2.all = res.rows; else e2.wins.set((at / CW) | 0, { c0: at, rows: res.rows });
       this.blocks.set(b, e2);
       if (wasPos !== this.showsPositions()) for (const [r, el] of this.rowhEls) this.paintRowHead(el, r);
@@ -899,8 +963,11 @@ export class Grid {
   // formula) may be wider than the first rows were. A number is never cut.
   growWidths(rows, c0 = 0) {
     if (!this.info) return;
-    const cs = getComputedStyle(this.root);
-    this.measure.font = `${cs.getPropertyValue('--cell-size').trim() || '12.5px'} ${cs.fontFamily}`;
+    if (!this.measureFont) {
+      const cs = getComputedStyle(this.root);
+      this.measureFont = `${cs.getPropertyValue('--cell-size').trim() || '12.5px'} ${cs.fontFamily}`;
+    }
+    this.measure.font = this.measureFont;
     let changed = false;
     const cEnd = Math.min(this.nCols, c0 + (rows[0]?.length ?? 0));
     for (let c = c0; c < cEnd; c++) {
@@ -927,8 +994,11 @@ export class Grid {
     let todo = first;
     for (let c = c0; c < cEnd && !todo; c++) todo = !this.userW.has(this.key(c)) && !this.autoW.has(this.key(c));
     if (!todo) return;
-    const cs = getComputedStyle(this.root);
-    this.measure.font = `${cs.getPropertyValue('--cell-size').trim() || '12.5px'} ${cs.fontFamily}`;
+    if (!this.measureFont) {
+      const cs = getComputedStyle(this.root);
+      this.measureFont = `${cs.getPropertyValue('--cell-size').trim() || '12.5px'} ${cs.fontFamily}`;
+    }
+    this.measure.font = this.measureFont;
     let changed = false;
     for (let c = c0; c < cEnd; c++) {
       const k = this.key(c);
@@ -1261,10 +1331,13 @@ export class Grid {
     this.tabStart = null; this.lostSel = null;
     this.sel = { ar, ac, fr, fc };
     this.clampSel();
+    const prevSL = this.scroller.scrollLeft, prevST = this.scroller.scrollTop;
     if (reveal === 'col') this.reveal(null, this.sel.fc);
     else if (reveal === 'row') this.reveal(this.sel.fr, null);
     else if (reveal) this.reveal(this.sel.fr, this.sel.fc);
-    this.paintSelection();
+    if (this.scroller.scrollLeft === prevSL && this.scroller.scrollTop === prevST) {
+      this.paintSelection();
+    }
     this.changed();
   }
 
