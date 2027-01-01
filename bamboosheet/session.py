@@ -284,6 +284,14 @@ class _Edited(NamedTuple):
     keep: bool = False  # it holds text that is not part of the document (markdown cells, say): never written over
 
 
+def _next_copy_base(stem: str) -> tuple[str, int]:
+    """Return (base_stem, first_n) for fallback copies so analysis_3_2 becomes analysis_3_3 instead of analysis_3_2_2."""
+    m = re.fullmatch(r"(.+)_(\d+)", stem)
+    if m and 2 <= int(m[2]) < 1000:
+        return m[1], int(m[2]) + 1
+    return stem, 2
+
+
 def _loses_text(data: bytes, script: str) -> bool:
     """Would writing `script` over a file that holds `data` drop a line of it? Line breaks, the settings of the view and the usual
     imports do not count."""
@@ -1631,6 +1639,10 @@ class Session:
             try:
                 before = ns
                 ns, step = self._run_step(ns, step, reg, last.pop(step.id, None))
+                if self._loading and "# fx " in step.code:
+                    synced = live.sync_marker(step.code, ns)
+                    if synced != step.code:
+                        step = replace(step, code=synced)
                 if step.info and step.info.op in COUNTED_LABELS and step.info.params is not None:
                     step = self._recounted(step, before)
             except Stopped:
@@ -3135,7 +3147,10 @@ class Session:
             for s in steps[:to]:
                 self._failed.pop(s.id, None)
             now = doc.moved(self._unmerged(head + steps[to:]), to)
+            prev = self._hist[self._pos]
             self._hist[self._pos] = now
+            if self._edited and self._edited.base is prev:
+                self._edited = self._edited._replace(base=now)
             self._set(now, ns, save=False)
             return {**self.state(), **({"stopped": stopped} if stopped else {})}
 
@@ -3213,7 +3228,10 @@ class Session:
         except _StepFailed as e:
             raise OpError(f'Step {e.j + 1} ("{doc.steps[e.j].label}") does not run, so nothing was written. {e.detail}') from None
         if steps != doc.steps:
+            prev = doc
             doc = self._hist[self._pos] = doc.moved(steps, doc.at)
+            if self._edited and self._edited.base is prev:
+                self._edited = self._edited._replace(base=doc)
         return doc, ns
 
     _POSITIONAL = re.compile(r"\.iloc\[|\.index\[|\.iat\[")
@@ -5014,15 +5032,16 @@ class Session:
         if old and data is not None:
             if _signature(old.doc) == _signature(self._doc):
                 return {"path": str(old.path)}  # nothing new here: the file stays as it is, also with changes that were not loaded yet
-            if data == old.data and not old.keep and (old.base is None or any(d is old.base for d in self._hist[: self._pos + 1])):
+            if not old.keep and (old.base is None or any(d is old.base for d in self._hist[: self._pos + 1])):
                 try:
                     return self.save_script(str(old.path), overwrite=True, with_data=True, keep_data=True)
                 except Exists as e:  # a data file was changed, or is the person's own: all goes under a new name
                     kept = e.file
         same = None if any(s.id in self._inputs for s in self._doc.steps) else self.export("py", self.cwd)["text"].encode()
+        copy_stem, copy_n = _next_copy_base(stem)
         while True:
-            p = self.cwd / f"{stem}{'' if n == 1 else f'_{n}'}.py"
-            if p.is_dir() or (p.is_file() and not os.access(p, os.R_OK)):  # taken, and not to be looked into
+            p = self.cwd / (f"{stem}.py" if n == 1 else f"{copy_stem}_{copy_n + n - 2}.py")
+            if (old and p == old.path) or p.is_dir() or (p.is_file() and not os.access(p, os.R_OK)):  # already handled, or taken and unreadable
                 kept, n = kept or p.name, n + 1
                 continue
             if same and p.is_file() and p.read_bytes() == same:  # saved from the same work before, in another session

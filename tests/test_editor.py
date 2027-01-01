@@ -36,7 +36,7 @@ def test_the_script_is_saved_next_to_the_data_and_opened(s, tmp_path, opened):
     assert p.read_text() == s.script() and not s.state()["unsaved"]
 
 
-def test_our_own_script_is_updated_but_a_changed_one_is_kept(s, tmp_path, opened):
+def test_our_own_script_is_updated_in_place_without_creating_a_new_file(s, tmp_path, opened):
     s.open_editor()
     s.add_code("c = sales * 2")
     s.open_editor()
@@ -47,7 +47,9 @@ def test_our_own_script_is_updated_but_a_changed_one_is_kept(s, tmp_path, opened
     assert opened[-1] == p and p.read_text() == "mine" and s.editor_check()["changed"]
     s.add_code("d = 1")
     out = s.open_editor()
-    assert opened[-1] == tmp_path / "sales_2.py" and p.read_text() == "mine" and out["kept"] == "sales.py"
+    assert opened[-1] == p and out["path"] == str(p) and "kept" not in out
+    assert "d = 1" in p.read_text()
+    assert [f.name for f in sorted(tmp_path.glob("*.py"))] == ["sales.py"]
 
 
 def test_a_script_that_was_there_before_is_kept(s, tmp_path, opened):
@@ -371,3 +373,38 @@ def test_an_unclosed_quote_is_said_and_the_script_is_saved(s, tmp_path, monkeypa
     monkeypatch.setenv("BAMBOOSHEET_EDITOR", '"code --wait')
     out = s.open_editor()
     assert "quote" in out["problem"] and (tmp_path / "sales.py").exists()
+
+
+def test_repeated_edit_reload_cycles_stay_on_the_same_file(s, tmp_path, opened):
+    out = s.open_editor()
+    p = tmp_path / "sales.py"
+    assert out["path"] == str(p)
+    for i in range(4):
+        p.write_text(p.read_text() + f"\n# %% From editor {i}\nx_{i} = {i}\n")
+        assert s.editor_check()["changed"]
+        s.editor_reload()
+        assert not s.editor_check()["changed"]
+        s.add_code(f"y_{i} = {i}")
+        out = s.open_editor()
+        assert out["path"] == str(p) and "kept" not in out
+    assert opened[-1] == p and [f.name for f in sorted(tmp_path.glob("*.py"))] == ["sales.py"]
+
+
+@pytest.mark.parametrize("existing,expected", [
+    ("analysis_3_2.py", "analysis_3_3.py"),
+    ("analysis_2.py", "analysis_3.py"),
+    ("analysis_3_2_2.py", "analysis_3_2_3.py"),
+    ("report_2024.py", "report_2024_2.py"),
+])
+def test_fallback_filename_does_not_compound_numeric_suffixes(tmp_path, opened, existing, expected):
+    (tmp_path / "sales.csv").write_text("a,b\n1,2\n")
+    p = tmp_path / existing
+    mine = "import pandas as pd\n\n# %% Load\nsales = pd.read_csv('sales.csv')\n\n# %% [markdown]\n# note\n"
+    p.write_text(mine)
+    s = Session(cwd=tmp_path, autosave=False)
+    s.open(str(p))
+    s.add_code("d = sales * 2")
+    out = s.open_editor()
+    assert out["path"] == str(tmp_path / expected)
+    assert out["kept"] == existing
+    assert p.read_text() == mine
